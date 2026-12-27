@@ -16,21 +16,27 @@ function applySecurityHeaders(response: Response, noStore: boolean): Response {
 	return response;
 }
 
+function matchesRoutePrefix(routeId: string | null, pathname: string, prefix: string): boolean {
+	return (
+		routeId === prefix ||
+		(routeId?.startsWith(`${prefix}/`) ?? false) ||
+		pathname === prefix ||
+		pathname.startsWith(`${prefix}/`)
+	);
+}
+
 export const handle: Handle = async ({ event, resolve }) => {
 	const pathname = event.url.pathname;
-	const reader = (event.route.id?.startsWith('/memories/') ?? false) || pathname.startsWith('/memories/');
-	// /mail and /personal (including their __data.json payloads) are never proxy-trusted:
-	// they require a configured dashboard password on every request.
-	const protectedRoute =
-		event.route.id === '/personal' ||
-		pathname === '/personal' ||
-		pathname.startsWith('/personal/') ||
-		event.route.id === '/mail' ||
-		pathname === '/mail' ||
-		pathname.startsWith('/mail/');
-	const settings = event.route.id === '/settings' || pathname === '/settings' || pathname.startsWith('/settings/');
-	const access = event.route.id === '/access' || pathname === '/access' || pathname.startsWith('/access/');
-	const api = (event.route.id?.startsWith('/api/') ?? false) || pathname.startsWith('/api/');
+	const routeId = event.route.id;
+	const reader = (routeId?.startsWith('/memories/') ?? false) || pathname.startsWith('/memories/');
+	// /access, /settings, /mail, and /personal (including subroutes, __data.json payloads,
+	// and form actions) are never proxy-trusted: they always require MEMORY_DASHBOARD_PASSWORD.
+	const settings = matchesRoutePrefix(routeId, pathname, '/settings');
+	const access = matchesRoutePrefix(routeId, pathname, '/access');
+	const mail = matchesRoutePrefix(routeId, pathname, '/mail');
+	const personal = matchesRoutePrefix(routeId, pathname, '/personal');
+	const passwordRequired = settings || access || mail || personal;
+	const api = (routeId?.startsWith('/api/') ?? false) || pathname.startsWith('/api/');
 	const password = env.MEMORY_DASHBOARD_PASSWORD;
 	if (password) {
 		const expected = 'Basic ' + Buffer.from('memory:' + password).toString('base64');
@@ -43,17 +49,20 @@ export const handle: Handle = async ({ event, resolve }) => {
 				true
 			);
 		}
-	} else if (protectedRoute) {
+	} else if (passwordRequired) {
 		return applySecurityHeaders(
-			new Response('This page requires dashboard authentication to be configured.', { status: 403 }),
+			new Response('Configure MEMORY_DASHBOARD_PASSWORD to access this page.', { status: 403 }),
 			true
 		);
-	} else if (reader && env.MEMORY_READER_TRUST_PROXY !== 'true') {
+	} else if (env.MEMORY_READER_TRUST_PROXY !== 'true') {
 		return applySecurityHeaders(
-			new Response('Configure dashboard authentication to enable source links.', { status: 403 }),
+			new Response(
+				'Configure MEMORY_DASHBOARD_PASSWORD to access Memory Hub (or set MEMORY_READER_TRUST_PROXY=true behind an authenticating proxy for overview and reader routes).',
+				{ status: 403 }
+			),
 			true
 		);
 	}
 	const response = await resolve(event);
-	return applySecurityHeaders(response, reader || protectedRoute || settings || access || api);
+	return applySecurityHeaders(response, reader || passwordRequired || api);
 };

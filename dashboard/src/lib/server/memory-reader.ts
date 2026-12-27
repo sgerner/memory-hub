@@ -4,6 +4,7 @@ import {
 	buildProvenanceDetails,
 	computeLineDiff,
 	hasSupersessionLink,
+	memoryLifecycleStatus,
 	memoryTitle,
 	normalizeAttachments,
 	normalizeHistory,
@@ -27,6 +28,16 @@ import { formatMemoryDate, parseMemoryDate } from '../provenance.ts';
 import { validateMemoryReference } from './memory-reference.ts';
 
 export type GatewayGet = <T>(path: string) => Promise<T>;
+
+export type ThreadLoadResult = {
+	thread: ThreadPage | null;
+	threadUnavailable: boolean;
+};
+
+export type AttachmentsLoadResult = {
+	attachments: Attachment[];
+	attachmentsUnavailable: boolean;
+};
 
 export type HistoryLoadResult = {
 	history: RevisionHistory | null;
@@ -55,12 +66,16 @@ export type MemoryReaderData = {
 	relatedLinks: RelatedMemoryLink[];
 	provenanceDetails: ReturnType<typeof buildProvenanceDetails>;
 	isEmail: boolean;
-	/** Present only for emails; null when the thread request failed. */
-	thread: ThreadPage | null;
-	threadUnavailable: boolean;
-	/** Present only for emails; empty when unavailable or none exist. */
-	attachments: Attachment[];
-	attachmentsUnavailable: boolean;
+	/**
+	 * Streamed email thread promise for emails so initial SSR HTML flushes
+	 * before /thread settles; null for non-emails.
+	 */
+	threadStream: Promise<ThreadLoadResult> | null;
+	/**
+	 * Streamed email attachments promise for active emails when originals are
+	 * enabled; null for non-emails, disabled originals, or inactive emails.
+	 */
+	attachmentsStream: Promise<AttachmentsLoadResult> | null;
 	/**
 	 * Streamed revision history promise when the memory has supersession links;
 	 * null for unlinked memories so no /history request is issued.
@@ -71,6 +86,8 @@ export type MemoryReaderData = {
 	 * memory detail rendering is never blocked by reverse lookups.
 	 */
 	relatedStream: Promise<RelatedLoadResult> | null;
+	/** True when ?include_inactive=true (or ?related_inactive=true) was requested for related links. */
+	includeInactiveRelated: boolean;
 	/** True when ?compare=previous was requested. */
 	comparePrevious: boolean;
 	/** Populated only when ?compare=previous is set and the memory supersedes a valid predecessor. */
@@ -134,26 +151,7 @@ export async function loadMemoryReader(
 ): Promise<MemoryReaderData> {
 	validateMemoryReference(category, id, 400);
 	const offset = parseThreadOffset(searchParams);
-	let raw: unknown;
-	let threadResult: PromiseSettledResult<unknown> | null = null;
-	let attachmentsResult: PromiseSettledResult<unknown> | null = null;
-
-	if (category === 'emails') {
-		const encodedId = enc(id);
-		const [memoryResult, settledThread, settledAttachments] = await Promise.allSettled([
-			get<unknown>(`/v1/memories/emails/${encodedId}`),
-			get<unknown>(`/v1/memories/emails/${encodedId}/thread?limit=${THREAD_LIMIT}&offset=${offset}`),
-			originals ? get<unknown>(`/v1/memories/emails/${encodedId}/attachments`) : Promise.resolve({ attachments: [] })
-		]);
-		if (memoryResult.status === 'rejected') {
-			throw memoryResult.reason;
-		}
-		raw = memoryResult.value;
-		threadResult = settledThread;
-		attachmentsResult = settledAttachments;
-	} else {
-		raw = await get<unknown>(`/v1/memories/${enc(category)}/${enc(id)}`);
-	}
+	const raw = await get<unknown>(`/v1/memories/${enc(category)}/${enc(id)}`);
 
 	const memory = normalizeMemory(raw, category, id);
 	if (memory.category !== category || memory.id !== id) {
@@ -161,22 +159,42 @@ export async function loadMemoryReader(
 	}
 	const isEmail = memory.category === 'emails';
 
-	let thread: ThreadPage | null = null;
-	let threadUnavailable = false;
-	let attachments: Attachment[] = [];
-	let attachmentsUnavailable = false;
+	let threadStream: Promise<ThreadLoadResult> | null = null;
+	if (isEmail) {
+		const threadPath = `/v1/memories/emails/${enc(memory.id)}/thread?limit=${THREAD_LIMIT}&offset=${offset}`;
+		threadStream = (async (): Promise<ThreadLoadResult> => {
+			try {
+				const rawThread = await get<unknown>(threadPath);
+				return {
+					thread: normalizeThread(rawThread, offset, THREAD_LIMIT, memory.id),
+					threadUnavailable: false
+				};
+			} catch {
+				return {
+					thread: null,
+					threadUnavailable: true
+				};
+			}
+		})();
+	}
 
-	if (isEmail && threadResult && attachmentsResult) {
-		if (threadResult.status === 'fulfilled') {
-			thread = normalizeThread(threadResult.value, offset, THREAD_LIMIT, memory.id);
-		} else {
-			threadUnavailable = true;
-		}
-		if (attachmentsResult.status === 'fulfilled') {
-			attachments = normalizeAttachments(attachmentsResult.value, memory.id);
-		} else {
-			attachmentsUnavailable = true;
-		}
+	let attachmentsStream: Promise<AttachmentsLoadResult> | null = null;
+	if (isEmail && originals && memoryLifecycleStatus(memory) === 'active') {
+		const attachmentsPath = `/v1/memories/emails/${enc(memory.id)}/attachments`;
+		attachmentsStream = (async (): Promise<AttachmentsLoadResult> => {
+			try {
+				const rawAttachments = await get<unknown>(attachmentsPath);
+				return {
+					attachments: normalizeAttachments(rawAttachments, memory.id),
+					attachmentsUnavailable: false
+				};
+			} catch {
+				return {
+					attachments: [],
+					attachmentsUnavailable: true
+				};
+			}
+		})();
 	}
 
 	let historyStream: Promise<HistoryLoadResult> | null = null;
@@ -198,7 +216,12 @@ export async function loadMemoryReader(
 		})();
 	}
 
-	const relatedPath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related`;
+	const includeInactiveRelated =
+		searchParams.get('include_inactive') === 'true' || searchParams.get('related_inactive') === 'true';
+	const relatedBasePath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related`;
+	const relatedPath = includeInactiveRelated
+		? `${relatedBasePath}?include_inactive=true`
+		: relatedBasePath;
 	const loadRelated = async (): Promise<RelatedLoadResult> => {
 		try {
 			const rawRelated = await get<unknown>(relatedPath);
@@ -258,12 +281,11 @@ export async function loadMemoryReader(
 		relatedLinks: parseRelatedLinks(memory),
 		provenanceDetails: buildProvenanceDetails(memory),
 		isEmail,
-		thread,
-		threadUnavailable,
-		attachments,
-		attachmentsUnavailable,
+		threadStream,
+		attachmentsStream,
 		historyStream,
 		relatedStream,
+		includeInactiveRelated,
 		comparePrevious,
 		previousComparison
 	};

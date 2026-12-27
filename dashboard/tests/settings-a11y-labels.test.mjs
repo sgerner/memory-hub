@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dashboardDir = path.resolve(__dirname, '..');
 const serverEntry = path.join(dashboardDir, 'build', 'index.js');
+const PASSWORD = 'settings-a11y-test-password';
+const authHeader = 'Basic ' + Buffer.from(`memory:${PASSWORD}`).toString('base64');
 
 /**
  * Find an available TCP port on 127.0.0.1.
@@ -44,7 +46,7 @@ async function waitForServer(baseUrl, proc) {
 			throw new Error(`Dashboard server exited early with code ${proc.exitCode}`);
 		}
 		try {
-			const res = await fetch(`${baseUrl}/settings`);
+			const res = await fetch(`${baseUrl}/settings`, { headers: { authorization: authHeader } });
 			if (res.ok) return;
 		} catch {
 			// Server still starting up.
@@ -149,7 +151,8 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 			ORIGIN: baseUrl,
 			MEMORY_HUB_DATA_DIR: dataDir,
 			MEMORY_INGEST_DIR: ingestDir,
-			MEMORY_OBSIDIAN_DIR: obsidianDir
+			MEMORY_OBSIDIAN_DIR: obsidianDir,
+			MEMORY_DASHBOARD_PASSWORD: PASSWORD
 		},
 		stdio: ['ignore', 'pipe', 'pipe']
 	});
@@ -162,7 +165,7 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 	try {
 		await waitForServer(baseUrl, proc);
 
-		const htmlRes = await fetch(`${baseUrl}/settings`);
+		const htmlRes = await fetch(`${baseUrl}/settings`, { headers: { authorization: authHeader } });
 		assert.equal(htmlRes.status, 200, `Expected 200 from /settings; stderr=${stderr}`);
 		const html = await htmlRes.text();
 
@@ -254,7 +257,9 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 		}
 
 		// 3. File Explorer and Vault Explorer rows (SSR-loaded via deep link) have item-specific aria-labels.
-		const browseHtmlRes = await fetch(`${baseUrl}/settings?docs_path=gdrive&obsidian_path=.`);
+		const browseHtmlRes = await fetch(`${baseUrl}/settings?docs_path=gdrive&obsidian_path=.`, {
+			headers: { authorization: authHeader }
+		});
 		assert.equal(browseHtmlRes.status, 200, `Expected 200 from deep-linked /settings; stderr=${stderr}`);
 		const browseHtml = await browseHtmlRes.text();
 

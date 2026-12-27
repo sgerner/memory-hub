@@ -9,6 +9,15 @@
 	import { fade, fly } from 'svelte/transition';
 	import { contextualActionLabel } from '$lib/a11y-links';
 	import { writeCategory } from '$lib/categories';
+	import {
+		LIFECYCLE_STATUS_VALUES,
+		MAX_PROJECT_FILTER_CHARS,
+		buildRecordsHref,
+		formatRecordsEmptyMessage,
+		parseLifecycleStatus,
+		recordsLifecycleSelectValue,
+		type RecordsLifecycleSelectValue
+	} from '$lib/memory-filters';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
 	import { memoryHref, memoryLifecycleStatus, isSupersededMemory, supersessionTarget } from '$lib/memory-reader';
 	import {
@@ -87,7 +96,7 @@
 			} else if (rowKey) {
 				pendingItems.add(rowKey);
 				if (action === 'archive' || action === 'forget') {
-					if (!data.includeInactive) {
+					if (!data.includeInactive && (!data.lifecycleStatus || data.lifecycleStatus === 'active')) {
 						optimisticHidden.add(rowKey);
 					} else {
 						optimisticLifecycle.set(rowKey, action === 'archive' ? 'archived' : 'forgotten');
@@ -106,6 +115,14 @@
 			}) => {
 				try {
 					await update({ invalidateAll: false });
+					if (action === 'recall') {
+						const returnedProject =
+							form?.operation === 'recall' && typeof form.project === 'string'
+								? form.project
+								: searchProject.trim();
+						searchProject = returnedProject;
+						if (projectInput) projectInput.value = returnedProject;
+					}
 					const target = options?.invalidate === undefined ? 'app:memories' : options.invalidate;
 					if (target && result.type === 'success') {
 						await invalidate(target);
@@ -222,8 +239,73 @@
 	let kind = $state("fact");
 	let retention = $state("normal");
 	let searchCategory = $state(untrack(() => (form?.operation === 'recall' ? (form.category ?? '') : "")));
+	let searchProject = $state(
+		untrack(() => (form?.operation === 'recall' && typeof form.project === 'string' ? form.project : ''))
+	);
+	let recordsProject = $state(untrack(() => data.project));
 	let queryInput = $state<HTMLTextAreaElement>();
+	let projectInput = $state<HTMLInputElement>();
 	let recordInput = $state<HTMLTextAreaElement>();
+
+	$effect(() => {
+		recordsProject = data.project;
+	});
+
+	$effect(() => {
+		if (form?.operation === 'recall' && typeof form.project === 'string') {
+			searchProject = form.project;
+		}
+	});
+
+	const selectedLifecycleValue = $derived<RecordsLifecycleSelectValue>(
+		recordsLifecycleSelectValue(data.lifecycleStatus, data.includeInactive)
+	);
+	const showInactiveChecked = $derived(
+		data.includeInactive || (data.lifecycleStatus !== null && data.lifecycleStatus !== 'active')
+	);
+
+	function navigateRecords(options: {
+		category?: string;
+		includeInactive?: boolean;
+		lifecycleStatus?: typeof data.lifecycleStatus;
+		project?: string;
+	}) {
+		const href = buildRecordsHref({
+			category: options.category ?? data.category,
+			includeInactive: options.includeInactive ?? data.includeInactive,
+			lifecycleStatus:
+				options.lifecycleStatus !== undefined ? options.lifecycleStatus : data.lifecycleStatus,
+			project: options.project !== undefined ? options.project : data.project
+		});
+		void goto(href, { noScroll: true, keepFocus: true });
+	}
+
+	function handleLifecycleChange(value: string) {
+		if (value === '') {
+			navigateRecords({ includeInactive: false, lifecycleStatus: null });
+			return;
+		}
+		if (value === 'all') {
+			navigateRecords({ includeInactive: true, lifecycleStatus: null });
+			return;
+		}
+		const status = parseLifecycleStatus(value);
+		navigateRecords({ includeInactive: false, lifecycleStatus: status });
+	}
+
+	function handleShowInactiveToggle() {
+		navigateRecords({ includeInactive: !showInactiveChecked, lifecycleStatus: null });
+	}
+
+	function handleRecordsProjectSubmit(event: SubmitEvent) {
+		event.preventDefault();
+		navigateRecords({ project: recordsProject.trim() });
+	}
+
+	function clearRecordsProject() {
+		recordsProject = '';
+		navigateRecords({ project: '' });
+	}
 	const categories: Record<string, { title: string; icon: 'agent' | 'mail' | 'note' | 'file' | 'code' }> = {
 		agent: { title: 'Agent', icon: 'agent' },
 		emails: { title: 'Email', icon: 'mail' },
@@ -283,38 +365,43 @@
 
 	{#if !recording}
 		<form method="POST" action="?/recall" use:enhance={makeEnhancer('recall', { invalidate: false })} aria-busy={actionBusy('recall')}
-			class="card preset-filled-surface-100-900 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400 md:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto]"
+			class="card preset-filled-surface-100-900 space-y-3 p-3 shadow-lg focus-within:ring-2 focus-within:ring-primary-400"
 			in:fly={{ y: 6, duration }}>
-			<label class="col-span-2 flex min-w-0 items-center gap-3 px-2 md:col-span-1">
-				<span class="text-surface-300"><Icon name="search" size={22}/></span>
-				<span class="sr-only">Search query</span>
-				<textarea bind:this={queryInput} id="query-input" class="field-sizing-content min-h-11 max-h-32 w-full resize-none bg-transparent py-2.5 outline-none placeholder:text-surface-300"
-					name="query" rows="1" placeholder="Search your memories…" aria-keyshortcuts="Control+K Meta+K" required
-					onkeydown={(e) => {
-						if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-							e.preventDefault();
-							if (!pendingRecall) e.currentTarget.form?.requestSubmit();
-						}
-					}}>{form?.operation === 'recall' ? form.query : ''}</textarea>
-				<kbd aria-hidden="true" class="badge preset-tonal hidden shrink-0 whitespace-nowrap select-none xl:inline-flex">{shortcutLabel}</kbd>
-			</label>
-			<select bind:value={searchCategory} id="query-category" class="select col-span-2 min-h-11 min-w-0 text-sm md:col-span-1" aria-label="Search category" name="category">
-				<option value="">All categories</option>
-				{#each data.categories as cat}<option value={cat}>{categoryInfo(cat).title}</option>{/each}
-			</select>
-			<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
-				<input id="query-explain" type="checkbox" class="checkbox" name="explain" value="true"
-					checked={form?.operation === 'recall' ? Boolean(form.explain) : false}/>
-				<span>Explain<span class="sr-only sm:not-sr-only">&nbsp;ranking</span></span>
-			</label>
-			<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
-				<input id="query-include-inactive" type="checkbox" class="checkbox" name="include_inactive" value="true"
-					checked={form?.operation === 'recall' ? Boolean(form.includeInactive) : false}/>
-				<span>Include inactive</span>
-			</label>
-			<button class="btn preset-filled-primary-400-600 col-span-2 min-h-11 font-medium md:col-span-1" type="submit" disabled={actionBusy('recall')}>
-				{actionBusy('recall') ? 'Searching…' : 'Search'} <Icon name="arrow" size={17}/>
-			</button>
+			<div class="grid grid-cols-1 items-center gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+				<label class="flex min-w-0 items-center gap-3 px-2">
+					<span class="text-surface-300"><Icon name="search" size={22}/></span>
+					<span class="sr-only">Search query</span>
+					<textarea bind:this={queryInput} id="query-input" class="field-sizing-content min-h-11 max-h-32 w-full resize-none bg-transparent py-2.5 outline-none placeholder:text-surface-300"
+						name="query" rows="1" placeholder="Search your memories…" aria-keyshortcuts="Control+K Meta+K" required
+						onkeydown={(e) => {
+							if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+								e.preventDefault();
+								if (!pendingRecall) e.currentTarget.form?.requestSubmit();
+							}
+						}}>{form?.operation === 'recall' ? form.query : ''}</textarea>
+					<kbd aria-hidden="true" class="badge preset-tonal hidden shrink-0 whitespace-nowrap select-none xl:inline-flex">{shortcutLabel}</kbd>
+				</label>
+				<button class="btn preset-filled-primary-400-600 min-h-11 font-medium" type="submit" disabled={actionBusy('recall')}>
+					{actionBusy('recall') ? 'Searching…' : 'Search'} <Icon name="arrow" size={17}/>
+				</button>
+			</div>
+			<div class="flex flex-wrap items-center gap-3 border-t border-surface-800/70 pt-3">
+				<select bind:value={searchCategory} id="query-category" class="select min-h-11 w-full min-w-0 text-sm sm:w-auto" aria-label="Search category" name="category">
+					<option value="" selected={searchCategory === ''}>All categories</option>
+					{#each data.categories as cat}<option value={cat} selected={searchCategory === cat}>{categoryInfo(cat).title}</option>{/each}
+				</select>
+				<input bind:this={projectInput} bind:value={searchProject} id="query-project" type="text" class="input min-h-11 w-full min-w-0 text-sm sm:w-48" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Project (optional)" aria-label="Project filter"/>
+				<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
+					<input id="query-explain" type="checkbox" class="checkbox" name="explain" value="true"
+						checked={form?.operation === 'recall' ? Boolean(form.explain) : false}/>
+					<span>Explain<span class="sr-only sm:not-sr-only">&nbsp;ranking</span></span>
+				</label>
+				<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
+					<input id="query-include-inactive" type="checkbox" class="checkbox" name="include_inactive" value="true"
+						checked={form?.operation === 'recall' ? Boolean(form.includeInactive) : false}/>
+					<span>Include inactive</span>
+				</label>
+			</div>
 		</form>
 	{:else}
 		<form method="POST" action="?/store" use:enhance={makeEnhancer('store')} aria-busy={actionBusy('store')} class="space-y-4" in:fly={{ y: 6, duration }}>
@@ -475,15 +562,47 @@
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<h2 id="records-heading" bind:this={recordsHeadingEl} tabindex="-1" class="text-lg font-semibold tracking-tight sm:text-2xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Recent memories</h2>
 			<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-surface-200">
-				<input type="checkbox" class="checkbox" checked={data.includeInactive}
-					onchange={() => goto(`/?category=${data.category}&inactive=${!data.includeInactive}#records`, {noScroll:true, keepFocus:true})}/>
+				<input type="checkbox" class="checkbox" checked={showInactiveChecked}
+					onchange={handleShowInactiveToggle}/>
 				Show inactive
 			</label>
+		</div>
+		<div class="mt-3 flex flex-wrap items-end gap-3">
+			<label class="flex min-w-0 flex-col gap-1 text-xs text-surface-300">
+				<span>Lifecycle status</span>
+				<select id="records-lifecycle-status" name="lifecycle_status" class="select min-h-11 min-w-0 text-sm"
+					value={selectedLifecycleValue}
+					onchange={(e) => handleLifecycleChange(e.currentTarget.value)}>
+					<option value="" selected={selectedLifecycleValue === ''}>Active only</option>
+					<option value="all" selected={selectedLifecycleValue === 'all'}>All statuses</option>
+					{#each LIFECYCLE_STATUS_VALUES as status}
+						<option value={status} selected={selectedLifecycleValue === status}>{status.charAt(0).toUpperCase() + status.slice(1)}</option>
+					{/each}
+				</select>
+			</label>
+			<form method="GET" action="/#records" onsubmit={handleRecordsProjectSubmit} class="flex min-w-0 flex-1 flex-wrap items-end gap-2 sm:flex-initial">
+				<input type="hidden" name="category" value={data.category}/>
+				{#if data.lifecycleStatus}
+					<input type="hidden" name="lifecycle_status" value={data.lifecycleStatus}/>
+				{:else}
+					<input type="hidden" name="inactive" value={String(data.includeInactive)}/>
+				{/if}
+				<label class="flex min-w-0 flex-1 flex-col gap-1 text-xs text-surface-300 sm:w-52 sm:flex-initial">
+					<span>Project</span>
+					<input id="records-project" type="text" class="input min-h-11 min-w-0 text-sm" name="project"
+						maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Filter by project…" bind:value={recordsProject}/>
+				</label>
+				<button type="submit" class="btn preset-tonal min-h-11 text-sm">Apply</button>
+				{#if data.project}
+					<button type="button" class="btn preset-tonal min-h-11 text-sm" onclick={clearRecordsProject}>Clear</button>
+				{/if}
+			</form>
 		</div>
 		<nav aria-label="Memory categories" class="mt-3 flex flex-wrap justify-between sm:justify-start sm:gap-1 border-b border-surface-800 pb-4">
 			{#each data.categories as cat}
 				<a class="btn min-h-11 px-1 text-sm font-medium sm:px-3 {data.category === cat ? 'preset-tonal-primary' : 'text-surface-200 hover:preset-tonal'}"
-					href={`/?category=${cat}&inactive=${data.includeInactive}#records`} aria-current={data.category === cat ? 'page' : undefined}
+					href={buildRecordsHref({ category: cat, includeInactive: data.includeInactive, lifecycleStatus: data.lifecycleStatus, project: data.project })}
+					aria-current={data.category === cat ? 'page' : undefined}
 					data-sveltekit-noscroll>{#if cat === 'documents'}<span class="sm:hidden">Docs</span><span class="hidden sm:inline">Documents</span>{:else}{categoryInfo(cat).title}{/if}</a>
 			{/each}
 			{#if isNavigatingRecords}
@@ -494,7 +613,7 @@
 			{#each displayedMemories as memory (memory.id)}
 				{@render entry(memory,false)}
 			{:else}
-				<p class="py-16 text-center text-surface-300">No records in {categoryInfo(data.category).title}.{!data.includeInactive ? ' Try showing inactive memories.' : ''}</p>
+				<p class="py-16 text-center text-surface-300">{formatRecordsEmptyMessage({ categoryTitle: categoryInfo(data.category).title, includeInactive: data.includeInactive, lifecycleStatus: data.lifecycleStatus, project: data.project })}</p>
 			{/each}
 		</div>
 	</section>
