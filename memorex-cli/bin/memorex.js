@@ -45,7 +45,7 @@ function usage() {
   memorex related <category> <id> [--limit <number>] [--inactive]
   memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
-  memorex supersede <category> <id> <content> [--project <name>] [--new-category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
+  memorex supersede <category> <id> <content> [--project <name>] [--new-category <category>] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex archive <category> <id> --reason <text> [--agent <name>]
   memorex forget <category> <id> --reason <text> [--agent <name>]
   memorex restore <category> <id> --reason <text> [--agent <name>]
@@ -1189,12 +1189,10 @@ async function runMemory(args, { positional, options, filterArgs }) {
         throw new Error("supersede requires category, id, and new content");
       }
       {
-        const targetCategory = options["new-category"] || "agent";
-        result = await request("/v1/memories/supersede", "POST", {
+        const payload = {
           previous_category: positional[0],
           previous_id: positional[1],
           content: positional[2],
-          category: targetCategory,
           kind: options.kind,
           importance: optionUnitInterval(options, "importance"),
           confidence: optionUnitInterval(options, "confidence"),
@@ -1203,7 +1201,11 @@ async function runMemory(args, { positional, options, filterArgs }) {
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: supersedeMetadata(options.meta, options.project),
           related_to: parseRelatedTo(options["related-to"]),
-        }, config);
+        };
+        if (options["new-category"] !== undefined) {
+          payload.category = options["new-category"];
+        }
+        result = await request("/v1/memories/supersede", "POST", payload, config);
       }
       break;
     case "archive":

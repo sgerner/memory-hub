@@ -9743,3 +9743,129 @@ def test_list_memories_lifecycle_status_and_project_filters(monkeypatch):
         asyncio.run(module.memory_list(category="agent", project="   "))
     assert exc_proj.value.status_code == 422
 
+
+def test_supersede_preserves_writable_previous_category_and_falls_back_for_synced(monkeypatch):
+    from pydantic import ValidationError
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    supersede_payloads: list[dict] = []
+
+    class CaptureSupersedeBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/supersede":
+                supersede_payloads.append(payload)
+            return await super().post(path, payload)
+
+    module.service.backend = CaptureSupersedeBackend()
+    monkeypatch.setattr(
+        module,
+        "DEFAULT_CATEGORIES",
+        ["agent", "emails", "obsidian", "documents", "code", "work", "notes"],
+    )
+
+    with TestClient(module.app) as client:
+        # Omitting category on a writable custom category preserves previous_category.
+        resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={"previous_category": "work", "previous_id": "10", "content": "updated work note"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["memory"]["category"] == "work"
+        assert supersede_payloads[-1]["category"] == "work"
+
+        # Explicit category override is preserved.
+        resp_override = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "work",
+                "previous_id": "10",
+                "content": "moved to notes",
+                "category": "notes",
+            },
+        )
+        assert resp_override.status_code == 200
+        assert resp_override.json()["memory"]["category"] == "notes"
+        assert supersede_payloads[-1]["category"] == "notes"
+
+        # Synced read-only categories fall back to agent when enabled.
+        for synced in ("emails", "obsidian", "documents", "code"):
+            resp_synced = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={"previous_category": synced, "previous_id": "20", "content": f"corrected {synced}"},
+            )
+            assert resp_synced.status_code == 200
+            assert resp_synced.json()["memory"]["category"] == "agent"
+            assert supersede_payloads[-1]["category"] == "agent"
+
+        # When agent is disabled, synced categories fall back to the first enabled writable category.
+        monkeypatch.setattr(
+            module,
+            "DEFAULT_CATEGORIES",
+            ["emails", "obsidian", "documents", "code", "notes", "work"],
+        )
+        resp_no_agent = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={"previous_category": "emails", "previous_id": "21", "content": "fallback to notes"},
+        )
+        assert resp_no_agent.status_code == 200
+        assert resp_no_agent.json()["memory"]["category"] == "notes"
+        assert supersede_payloads[-1]["category"] == "notes"
+
+        # When no writable category is enabled, omitting category fails with 422.
+        monkeypatch.setattr(
+            module,
+            "DEFAULT_CATEGORIES",
+            ["emails", "obsidian", "documents", "code"],
+        )
+        resp_none = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={"previous_category": "emails", "previous_id": "22", "content": "nowhere to write"},
+        )
+        assert resp_none.status_code == 422
+
+    # FastMCP memory_supersede follows the same default resolution and override rules.
+    monkeypatch.setattr(
+        module,
+        "DEFAULT_CATEGORIES",
+        ["agent", "emails", "obsidian", "documents", "code", "work", "notes"],
+    )
+    mcp_custom = asyncio.run(
+        module.memory_supersede(previous_category="work", previous_id="30", content="mcp work update")
+    )
+    assert mcp_custom["memory"]["category"] == "work"
+    assert supersede_payloads[-1]["category"] == "work"
+
+    mcp_override = asyncio.run(
+        module.memory_supersede(
+            previous_category="work",
+            previous_id="30",
+            content="mcp moved",
+            category="notes",
+        )
+    )
+    assert mcp_override["memory"]["category"] == "notes"
+    assert supersede_payloads[-1]["category"] == "notes"
+
+    mcp_synced = asyncio.run(
+        module.memory_supersede(previous_category="documents", previous_id="31", content="mcp doc fix")
+    )
+    assert mcp_synced["memory"]["category"] == "agent"
+    assert supersede_payloads[-1]["category"] == "agent"
+
+    monkeypatch.setattr(
+        module,
+        "DEFAULT_CATEGORIES",
+        ["emails", "obsidian", "documents", "code"],
+    )
+    with pytest.raises(ValidationError):
+        asyncio.run(
+            module.memory_supersede(previous_category="emails", previous_id="32", content="no writable")
+        )
+
+

@@ -1142,4 +1142,46 @@ test("memorex recall and context skip inferred Git project when project metadata
   }
 });
 
+test("memorex supersede omits category by default and forwards --new-category override", async () => {
+  const gateway = await startMockGateway();
+  try {
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "work",
+      "12",
+      "updated work memory",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 1);
+    assert.equal(gateway.requests[0].url, "/v1/memories/supersede");
+    assert.equal(gateway.requests[0].body.previous_category, "work");
+    assert.equal("category" in gateway.requests[0].body, false);
+
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "work",
+      "12",
+      "reclassified memory",
+      "--new-category",
+      "notes",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+
+    assert.equal(gateway.requests.length, 2);
+    assert.equal(gateway.requests[1].body.previous_category, "work");
+    assert.equal(gateway.requests[1].body.category, "notes");
+  } finally {
+    await gateway.close();
+  }
+});
+
 

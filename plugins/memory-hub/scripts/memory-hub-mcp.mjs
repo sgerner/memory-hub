@@ -836,7 +836,7 @@ server.registerTool(
       previousCategory: z.string(),
       previousId: z.string(),
       content: z.string(),
-      category: z.string().default("agent"),
+      category: z.string().optional(),
       kind: z.string().default("fact"),
       sourceAgent: z.string().optional(),
       reason: z.string().default("Superseded by a corrected or newer memory"),
@@ -853,7 +853,6 @@ server.registerTool(
       previous_category: previousCategory,
       previous_id: previousId,
       content,
-      category,
       kind,
       source_agent: resolveSourceAgent(sourceAgent),
       reason,
@@ -862,6 +861,9 @@ server.registerTool(
       confidence: confidence ?? 0.8,
       retention,
     };
+    if (category !== undefined) {
+      body.category = category;
+    }
     if (inheritProjectScope !== undefined) {
       body.inherit_project_scope = inheritProjectScope;
     }

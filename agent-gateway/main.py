@@ -333,6 +333,26 @@ PROFILES = {
     "all": DEFAULT_CATEGORIES,
 }
 LEGACY_ALL_CATEGORIES = frozenset({"agent", "emails", "obsidian", "documents", "code"})
+SYNCED_CATEGORIES = frozenset({"emails", "obsidian", "documents", "code"})
+
+
+def default_write_category(categories: list[str] | None = None) -> str | None:
+    enabled = DEFAULT_CATEGORIES if categories is None else categories
+    if "agent" in enabled:
+        return "agent"
+    for name in enabled:
+        if name not in SYNCED_CATEGORIES:
+            return name
+    return None
+
+
+def resolve_supersede_category(previous_category: str) -> str:
+    if previous_category in DEFAULT_CATEGORIES and previous_category not in SYNCED_CATEGORIES:
+        return previous_category
+    fallback = default_write_category()
+    if fallback is None:
+        raise ValueError("No writable memory category is enabled")
+    return fallback
 
 
 def canonical_profile_categories(profile: RecallProfile) -> set[str]:
@@ -1264,8 +1284,16 @@ class LifecycleReason(BaseModel):
 class MemorySupersede(MemoryStore):
     previous_category: str
     previous_id: str
+    category: str | None = None
     reason: str = Field(default="Superseded by a corrected or newer memory", max_length=500)
     inherit_project_scope: bool = True
+
+    @field_validator("category")
+    @classmethod
+    def category_is_valid(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_category(value)
 
     @field_validator("previous_category")
     @classmethod
@@ -1276,6 +1304,12 @@ class MemorySupersede(MemoryStore):
     @classmethod
     def previous_id_is_valid(cls, value: str) -> str:
         return validate_memory_id(value)
+
+    @model_validator(mode="after")
+    def resolve_default_category(self) -> "MemorySupersede":
+        if self.category is None:
+            self.category = resolve_supersede_category(self.previous_category)
+        return self
 
 
 class Backend:
@@ -2804,7 +2838,7 @@ async def memory_supersede(
     previous_category: str,
     previous_id: str,
     content: str,
-    category: str = "agent",
+    category: str | None = None,
     kind: str = "fact",
     importance: float = 0.5,
     confidence: float = 0.8,
