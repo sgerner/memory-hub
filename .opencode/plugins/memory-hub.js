@@ -260,6 +260,16 @@ function parseFilters(value) {
   });
 }
 
+function hasExplicitProjectFilter(metadata, filters) {
+  if (metadata && Object.keys(metadata).some((key) => key.toLowerCase() === "project")) {
+    return true;
+  }
+  if (Array.isArray(filters) && filters.some((entry) => typeof entry?.key === "string" && entry.key.trim().toLowerCase() === "project")) {
+    return true;
+  }
+  return false;
+}
+
 function parseCategories(value) {
   if (!value) {
     return [];
@@ -377,12 +387,16 @@ function memoryTools(worktree) {
         if (!Object.hasOwn(PROFILES, profile)) throw new Error("Invalid memory profile");
         const explicit = parseCategories(args.categories);
         const categories = explicit.length ? explicit : PROFILES[profile];
-        const scope = args.project ?? (profile === "coding" && !explicit.length ? project : configuredProject);
         const query = args.query.trim();
         if (!query || [...query].length > 1000) throw new Error("Use a query of 1 to 1000 characters");
         const minScore = parseMinScore(args.minScore);
         const metadata = objectMetadata(args.metadata);
         const parsedFilters = parseFilters(args.filters);
+        const scope = args.project ?? (
+          profile === "coding" && !explicit.length && !hasExplicitProjectFilter(metadata, parsedFilters)
+            ? project
+            : configuredProject
+        );
         const result = await gatewayRequest("/v1/recall", {
           method: "POST",
           body: {
@@ -731,7 +745,6 @@ function memoryTools(worktree) {
           previous_category: args.previousCategory,
           previous_id: args.previousId,
           content: args.content,
-          category: args.category || "agent",
           kind: args.kind || "fact",
           importance: args.importance ?? 0.5,
           confidence: args.confidence ?? 0.8,
@@ -740,6 +753,9 @@ function memoryTools(worktree) {
           reason: args.reason || "Superseded by a corrected or newer memory",
           metadata,
         };
+        if (args.category) {
+          body.category = args.category;
+        }
         if (args.inheritProjectScope !== undefined) {
           body.inherit_project_scope = args.inheritProjectScope;
         }

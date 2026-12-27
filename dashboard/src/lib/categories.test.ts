@@ -125,3 +125,15 @@ it('fixed menus and watch scopes gain enabled custom categories only', async () 
 		setMemoryCategories(original);
 	}
 });
+
+it('supersedeTargetCategory preserves writable custom categories and falls back for synced categories', async () => {
+	const { supersedeTargetCategory } = await import('./categories.ts');
+	assert.equal(supersedeTargetCategory('work', ['agent', ...SYNCED, 'work']), 'work');
+	assert.equal(supersedeTargetCategory('agent', ['agent', ...SYNCED, 'work']), 'agent');
+	for (const synced of SYNCED) {
+		assert.equal(supersedeTargetCategory(synced, ['agent', ...SYNCED, 'work']), 'agent');
+		assert.equal(supersedeTargetCategory(synced, [...SYNCED, 'notes', 'work']), 'notes');
+		assert.equal(supersedeTargetCategory(synced, SYNCED), undefined);
+	}
+	assert.equal(supersedeTargetCategory('work', [...SYNCED, 'notes', 'work']), 'work');
+});
