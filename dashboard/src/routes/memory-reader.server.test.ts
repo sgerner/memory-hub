@@ -127,6 +127,30 @@ describe('memory reader route +page.server.ts load', () => {
 		);
 	});
 
+	it('serves reader pages for custom categories and rejects disabled ones', async () => {
+		const categories = (await vite.ssrLoadModule('/src/lib/categories.ts')) as {
+			MEMORY_CATEGORIES: string[];
+			setMemoryCategories: (names: string[]) => void;
+		};
+		const previous = [...categories.MEMORY_CATEGORIES];
+		categories.setMemoryCategories(['agent', 'notes']);
+		try {
+			globalThis.fetch = (async () =>
+				json({ category: 'notes', id: 'n1', document: 'Note', metadata: {} })) as typeof fetch;
+			const data = await load({
+				params: { category: 'notes', id: 'n1' },
+				url: new URL('http://localhost/memories/notes/n1')
+			});
+			assert.equal((data.memory as { document: string }).document, 'Note');
+			await assert.rejects(
+				load({ params: { category: 'code', id: 'c1' }, url: new URL('http://localhost/memories/code/c1') }),
+				(cause: unknown) => (cause as { status?: number }).status === 400
+			);
+		} finally {
+			categories.setMemoryCategories(previous);
+		}
+	});
+
 	it('returns 400 instead of 502 for invalid category or id without calling fetch', async () => {
 		let fetchCalls = 0;
 		globalThis.fetch = (async () => {

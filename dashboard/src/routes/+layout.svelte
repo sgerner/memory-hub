@@ -2,6 +2,8 @@
 	import { page } from '$app/state';
 	import { base } from '$app/paths';
 	import { getBackupErrorSuggestion } from '$lib/backup-ui';
+	import { setMemoryCategories } from '$lib/categories';
+	import { untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import '../app.css';
 
@@ -10,7 +12,11 @@
 	import { slide } from 'svelte/transition';
 	import type { QueueStatus } from './api/queue-status/+server';
 
-	let { children } = $props();
+	let { data, children } = $props();
+	// Runs before child pages render, on the server and during hydration.
+	untrack(() => {
+		if (data?.memoryCategories) setMemoryCategories(data.memoryCategories);
+	});
 	let expanded = $state(false);
 	let queueStatus = $state<QueueStatus | null>(null);
 	let queueStatusLoading = $state(false);

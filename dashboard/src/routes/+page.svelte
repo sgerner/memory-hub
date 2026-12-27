@@ -9,7 +9,7 @@
 	import { fade, fly } from 'svelte/transition';
 	import { contextualActionLabel } from '$lib/a11y-links';
 	import { formatMemoryDate, formatProvenance, parseMemoryDate } from '$lib/provenance';
-	import { memoryHref, memoryLifecycleStatus, supersessionTarget } from '$lib/memory-reader';
+	import { memoryHref, memoryLifecycleStatus, isSupersededMemory, supersessionTarget } from '$lib/memory-reader';
 	import {
 		formatRecallDegradation,
 		formatRecallDiagnostics,
@@ -229,6 +229,7 @@
 		documents: { title: 'Documents', icon: 'file' },
 		code: { title: 'Code', icon: 'code' }
 	};
+	const categoryInfo = (name: string) => categories[name] ?? { title: name, icon: 'file' as const };
 	let shortcutLabel = $state<'⌘K' | 'Ctrl+K'>('Ctrl+K');
 	onMount(() => {
 		const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
@@ -295,7 +296,7 @@
 			</label>
 			<select bind:value={searchCategory} id="query-category" class="select col-span-2 min-h-11 min-w-0 text-sm md:col-span-1" aria-label="Search category" name="category">
 				<option value="">All categories</option>
-				{#each data.categories as cat}<option value={cat}>{categories[cat].title}</option>{/each}
+				{#each data.categories as cat}<option value={cat}>{categoryInfo(cat).title}</option>{/each}
 			</select>
 			<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
 				<input id="query-explain" type="checkbox" class="checkbox" name="explain" value="true"
@@ -343,7 +344,7 @@
 		{@const date = dateLabel(memory)}
 		{@const status = lifecycle(memory)}
 		{@const audit = auditSummary(memory)}
-		{@const isSuperseded = Boolean(String(memory.metadata?.superseded_by_id ?? '').trim())}
+		{@const isSuperseded = isSupersededMemory(memory)}
 		{@const replacement = supersessionTarget(memory, 'superseded_by')}
 		{@const scoreSummary = resolveRowScore(memory)}
 		<article class="group flex min-w-0 items-start gap-4 py-5 sm:gap-5" in:fly={{y: 5, duration}}>
@@ -480,7 +481,7 @@
 			{#each data.categories as cat}
 				<a class="btn min-h-11 px-1 text-sm font-medium sm:px-3 {data.category === cat ? 'preset-tonal-primary' : 'text-surface-200 hover:preset-tonal'}"
 					href={`/?category=${cat}&inactive=${data.includeInactive}#records`} aria-current={data.category === cat ? 'page' : undefined}
-					data-sveltekit-noscroll>{#if cat === 'documents'}<span class="sm:hidden">Docs</span><span class="hidden sm:inline">Documents</span>{:else}{categories[cat].title}{/if}</a>
+					data-sveltekit-noscroll>{#if cat === 'documents'}<span class="sm:hidden">Docs</span><span class="hidden sm:inline">Documents</span>{:else}{categoryInfo(cat).title}{/if}</a>
 			{/each}
 			{#if isNavigatingRecords}
 				<span role="status" class="ml-auto self-center text-xs text-surface-300">Loading…</span>
@@ -490,7 +491,7 @@
 			{#each displayedMemories as memory (memory.id)}
 				{@render entry(memory,false)}
 			{:else}
-				<p class="py-16 text-center text-surface-300">No records in {categories[data.category].title}.{!data.includeInactive ? ' Try showing inactive memories.' : ''}</p>
+				<p class="py-16 text-center text-surface-300">No records in {categoryInfo(data.category).title}.{!data.includeInactive ? ' Try showing inactive memories.' : ''}</p>
 			{/each}
 		</div>
 	</section>
