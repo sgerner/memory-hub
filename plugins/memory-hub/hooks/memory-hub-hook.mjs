@@ -13,6 +13,7 @@ const PROFILE_CATEGORIES = {
   all: null,
 };
 const MAX_RECALL_RESULTS = 3;
+const STRONG_MATCH_SCORE = 0.5;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
 // The Claude settings entry passes its agent name; Codex passes none.
 const HOOK_AGENT = process.argv[3] === 'claude' ? 'claude' : '';
@@ -285,6 +286,7 @@ function isTransientOperationalPrompt(prompt) {
   if (durableIntent) return false;
 
   const commandPatterns = [
+    /^(?:(?:please|yes|ok|okay)\s+)?clean(?:\s?up)?\b/,
     /^(?:run|rerun|execute|try|verify|check)\s+(?:the\s+)?(?:tests?|checks?|build|lint|formatter|format|typecheck|ci|pr|pull request|workflow|job|status)\b/,
     /^(?:npm|pnpm|yarn|bun|make|just|pytest|ruff|black|cargo|go|docker|docker compose)\s+\S+/,
     /^git\s+(?:add|commit|push|pull|fetch|merge|rebase|checkout|switch|status|log|diff|stash|reset|amend|tag)\b/,
@@ -305,9 +307,12 @@ function isTransientOperationalPrompt(prompt) {
 
 function shouldSkipRecall(prompt) {
   const promptText = String(prompt || '').trim();
-  if (!promptText || isLowInformationPrompt(promptText) || isTransientOperationalPrompt(promptText)) return true;
-  if (memoryProfile() !== 'coding') return false;
-  return !/\b(?:prior|previous(?:ly)?|history|remember|recall|earlier|last time|decisions?|conventions?|preferences?|polic(?:y|ies)|workaround|regression|root cause|diagnose|debug|investigate|troubleshoot|resume|project rules?)\b/i.test(promptText);
+  return !promptText || isLowInformationPrompt(promptText) || isTransientOperationalPrompt(promptText) ||
+    mayContainCredential(promptText);
+}
+
+function asksForHistory(prompt) {
+  return /\b(?:prior|previous(?:ly)?|history|remember|recall|earlier|last time|decisions?|conventions?|preferences?|polic(?:y|ies)|workaround|regression|root cause|diagnose|debug|investigate|troubleshoot|resume|project rules?)\b/i.test(prompt);
 }
 
 function hasDurableArtifactSignal(value) {
@@ -328,7 +333,7 @@ function isEphemeralOperationalSummary(prompt, assistantMessage) {
   return operational && statusOnly && !hasDurableArtifactSignal(`${prompt} ${assistantMessage}`);
 }
 
-// Turns are saved without review, so skip any that may quote a credential.
+// Prompts are sent and turns saved without review, so skip any that may quote a credential.
 function mayContainCredential(value) {
   return /\b(?:password|passwd|passphrase|passcode|secret|token|api[ _-]?key)\b["'`]?\s*(?:is\b|[:=])\s*\S/i.test(value) ||
     /\b(?:(?:sk|pk|rk|ghp|gho|ghs|github_pat|glpat|sbp|xox[abprs])[-_]|AKIA|AIza)[A-Za-z0-9_-]{16,}|\beyJ[\w-]+\.[\w-]+\.|\bBearer\s+[\w.~+/-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|:\/\/[^\s/:@]+:[^\s/@]+@/.test(value);
@@ -405,12 +410,16 @@ async function recallForPrompt(prompt, cwd) {
   if (!profile) return [];
   const categories = PROFILE_CATEGORIES[profile];
   const project = projectFor(profile, cwd);
+  // A coding prompt that doesn't ask about past work gets only strong matches from its own project.
+  const strongOnly = profile === 'coding' && !asksForHistory(query);
+  if (strongOnly && (!project || wordCount(query) < 6)) return [];
   const body = {
     profile,
     ...(categories ? { categories } : {}),
     ...(project ? { project } : {}),
     compact: true,
     limit: MAX_RECALL_RESULTS,
+    ...(strongOnly ? { min_score: STRONG_MATCH_SCORE } : {}),
     query,
   };
 

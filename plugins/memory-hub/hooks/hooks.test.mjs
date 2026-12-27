@@ -302,11 +302,26 @@ test('personal recall runs once per prompt and does not auto-store private conte
   assert.deepEqual(harness.requests[0].body.categories, ['agent', 'emails', 'documents', 'obsidian']);
 });
 
-test('coding ignores unrelated requests and invalid profiles never broaden scope', async (t) => {
+test('coding prompts that do not ask about past work get only strong matches from their project', async (t) => {
   const harness = await makeHarness(t);
-  await runHook(harness, codexHook, 'user-prompt-submit', { prompt: 'Sort these three items in alphabetical order.' });
-  await runHook(harness, codexHook, 'user-prompt-submit', { prompt: 'Recall previous decisions' }, { MEMORY_HUB_PROFILE: 'typo' });
-  assert.equal(harness.requests.length, 0);
+  let turn = 0;
+  const send = async (prompt, env) => {
+    harness.requests.length = 0;
+    const ids = { conversationId: `turn-${turn += 1}`, session_id: `turn-${turn}`, cwd: harness.root };
+    const transcriptPath = path.join(harness.root, `turn-${turn}.jsonl`);
+    await writeTranscript(transcriptPath, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: prompt }]);
+    await runHook(harness, codexHook, 'user-prompt-submit', { ...ids, prompt }, env);
+    await runHook(harness, antigravityHook, 'pre-invocation', { ...ids, transcriptPath }, env);
+    return harness.requests.map(({ body }) => [body.project, body.min_score]);
+  };
+  const prompt = 'Replace the homepage banner with a sitewide holiday notice';
+  assert.deepEqual(await send(prompt), [['example-project', 0.5], ['example-project', 0.5]]);
+  assert.deepEqual(await send('What did we decide earlier about the banner?'), [['example-project', undefined], ['example-project', undefined]]);
+  assert.deepEqual(await send(prompt, { MEMORY_HUB_PROJECT: '' }), []);
+  assert.deepEqual(await send('Center the page title'), []);
+  assert.deepEqual(await send('Please clean up any extra local worktrees, branches and temp files'), []);
+  assert.deepEqual(await send("Install the tool on production. The sudo password is 'example'"), []);
+  assert.deepEqual(await send('Recall previous decisions', { MEMORY_HUB_PROFILE: 'typo' }), []);
 });
 
 test('both hooks ignore stale enrichment and metadata fields while needs_enrichment is truthy and prefer enrichment_summary when False', async (t) => {
