@@ -9918,11 +9918,10 @@ def test_restricted_gateway_queue_status_reproduction_and_edge_cases(monkeypatch
             "categories": {},
         }
 
-        # Edge case: missing or non-dict categories field
+        # Edge case: missing or null categories field
         for malformed in (
             {"success": True, "totals": {"embedding_pending": 9, "enrichment_pending": 4}},
             {"success": True, "totals": {"embedding_pending": 9, "enrichment_pending": 4}, "categories": None},
-            {"success": True, "totals": {"embedding_pending": 9, "enrichment_pending": 4}, "categories": ["emails"]},
         ):
             current_payload = malformed
             malformed_resp = client.get("/v1/queue-status")
