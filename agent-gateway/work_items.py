@@ -720,12 +720,89 @@ def _normalize_update(fields, specials):
 # Item representation
 # ---------------------------------------------------------------------------
 
-def _make_base(item_id, canonical, version, created_by, updated_by, created_at, updated_at):
+_SUMMARY_COLUMNS = (
+    "id",
+    "version",
+    "title",
+    "owner",
+    "status",
+    "kind",
+    "due_date",
+    "next_step",
+    "updated_at",
+)
+_SUMMARY_COLUMNS_SQL = ", ".join(_SUMMARY_COLUMNS)
+_HISTORY_SUMMARY_SELECT = (
+    "item_id AS id, version, actor, changed_fields_json,"
+    " json_extract(snapshot_json, '$.title') AS title,"
+    " json_extract(snapshot_json, '$.owner') AS owner,"
+    " json_extract(snapshot_json, '$.status') AS status,"
+    " json_extract(snapshot_json, '$.kind') AS kind,"
+    " json_extract(snapshot_json, '$.due_date') AS due_date,"
+    " json_extract(snapshot_json, '$.next_step') AS next_step,"
+    " json_extract(snapshot_json, '$.updated_at') AS updated_at"
+)
+
+
+def _clone_evidence(evidence):
+    if not evidence:
+        return []
+    out = []
+    for entry in evidence:
+        if isinstance(entry, dict):
+            out.append(
+                {
+                    k: (
+                        list(v)
+                        if isinstance(v, list)
+                        else copy.deepcopy(v) if isinstance(v, dict) else v
+                    )
+                    for k, v in entry.items()
+                }
+            )
+        elif isinstance(entry, list):
+            out.append(copy.deepcopy(entry))
+        else:
+            out.append(entry)
+    return out
+
+
+def _make_base(
+    item_id,
+    canonical,
+    version,
+    created_by,
+    updated_by,
+    created_at,
+    updated_at,
+    *,
+    expand=True,
+):
     evidence = canonical["evidence_pointers"]
     due = canonical["due_date"]
     nxt = canonical["next_step"]
     owner = canonical["owner"]
     kind = canonical["kind"]
+    if not expand:
+        return {
+            "id": item_id,
+            "kind": kind,
+            "title": canonical["title"],
+            "description": canonical["description"],
+            "status": canonical["status"],
+            "owner": owner,
+            "due_date": due,
+            "next_step": nxt,
+            "evidence_pointers": evidence,
+            "tags": canonical["tags"],
+            "metadata": canonical["metadata"],
+            "priority": canonical["priority"],
+            "version": version,
+            "created_by": created_by,
+            "updated_by": updated_by,
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
     return {
         "id": item_id,
         "kind": kind,
@@ -740,9 +817,9 @@ def _make_base(item_id, canonical, version, created_by, updated_by, created_at, 
         "deadline": due,
         "next_step": nxt,
         "next_action": nxt,
-        "evidence_pointers": copy.deepcopy(evidence),
-        "evidence": copy.deepcopy(evidence),
-        "evidence_refs": copy.deepcopy(evidence),
+        "evidence_pointers": _clone_evidence(evidence),
+        "evidence": _clone_evidence(evidence),
+        "evidence_refs": _clone_evidence(evidence),
         "tags": list(canonical["tags"]),
         "metadata": dict(canonical["metadata"]),
         "priority": canonical["priority"],
@@ -792,7 +869,7 @@ def _expand_item(raw):
             "owner": raw["owner"],
             "due_date": raw.get("due_date"),
             "next_step": raw.get("next_step"),
-            "evidence_pointers": copy.deepcopy(evidence),
+            "evidence_pointers": evidence,
             "tags": list(raw.get("tags", [])),
             "metadata": dict(raw.get("metadata", {})),
             "priority": raw.get("priority"),
@@ -833,7 +910,7 @@ def _changed_fields(old_canonical, new_canonical):
     return [f for f in CANONICAL_FIELDS if old_canonical.get(f) != new_canonical.get(f)]
 
 
-def _row_to_item(row):
+def _row_to_item(row, *, expand=True):
     canonical = {
         "kind": row["kind"],
         "title": row["title"],
@@ -850,6 +927,7 @@ def _row_to_item(row):
     return _make_base(
         row["id"], canonical, row["version"], row["created_by"],
         row["updated_by"], row["created_at"], row["updated_at"],
+        expand=expand,
     )
 
 
@@ -990,9 +1068,9 @@ def _rollback_quietly(conn):
         pass
 
 
-def _fetch_item(conn, item_id):
+def _fetch_item(conn, item_id, *, expand=True):
     row = conn.execute("SELECT * FROM work_items WHERE id = ?", (item_id,)).fetchone()
-    return _row_to_item(row) if row is not None else None
+    return _row_to_item(row, expand=expand) if row is not None else None
 
 
 def _fetch_history(conn, item_id, version, *, expand=True):
@@ -1072,7 +1150,7 @@ def _do_create(conn, actor, canonical, client_id, idem_key, *, file_key=None, ex
                 return _wrap(stored, expand=expand)
 
         if client_id is not None:
-            existing = _fetch_item(conn, client_id)
+            existing = _fetch_item(conn, client_id, expand=expand)
             if existing is not None:
                 if _canonical_from_base(existing) != canonical:
                     _fail("work item id already exists with a different payload")
@@ -1087,14 +1165,18 @@ def _do_create(conn, actor, canonical, client_id, idem_key, *, file_key=None, ex
 
         item_id = client_id or str(uuid.uuid4())
         attempts = 0
-        while client_id is None and _fetch_item(conn, item_id) is not None:
+        while (
+            client_id is None
+            and conn.execute("SELECT 1 FROM work_items WHERE id = ?", (item_id,)).fetchone()
+            is not None
+        ):
             attempts += 1
             if attempts > 5:
                 _fail("could not allocate a work item id")
             item_id = str(uuid.uuid4())
 
         now = _utc_now()
-        item = _make_base(item_id, canonical, 1, actor, actor, now, now)
+        item = _make_base(item_id, canonical, 1, actor, actor, now, now, expand=expand)
         conn.execute(
             "INSERT INTO work_items"
             " (id, kind, title, description, status, owner, due_date, next_step,"
@@ -1140,7 +1222,7 @@ def _do_update(conn, actor, item_id, changes, expected_version, idem_key, *, fil
                 conn.execute("COMMIT")
                 return _wrap(stored, expand=expand)
 
-        current = _fetch_item(conn, item_id)
+        current = _fetch_item(conn, item_id, expand=False)
         if current is None:
             _fail("work item not found")
         if expected_version is not None and expected_version != current["version"]:
@@ -1167,6 +1249,7 @@ def _do_update(conn, actor, item_id, changes, expected_version, idem_key, *, fil
         item = _make_base(
             item_id, new_canonical, new_version,
             current["created_by"], actor, current["created_at"], now,
+            expand=expand,
         )
         cursor = conn.execute(
             "UPDATE work_items SET kind = ?, title = ?, description = ?,"
@@ -1199,14 +1282,19 @@ def _do_update(conn, actor, item_id, changes, expected_version, idem_key, *, fil
 
 
 def _do_get(conn, item_id, requested_version, *, expand=True):
-    item = _fetch_item(conn, item_id)
-    if item is None:
-        _fail("work item not found")
     if requested_version is not None:
+        exists = conn.execute(
+            "SELECT 1 FROM work_items WHERE id = ?", (item_id,)
+        ).fetchone()
+        if exists is None:
+            _fail("work item not found")
         entry = _fetch_history(conn, item_id, requested_version, expand=expand)
         if entry is None:
             _fail("version not found")
         return _wrap(entry["snapshot"], expand=expand)
+    item = _fetch_item(conn, item_id, expand=expand)
+    if item is None:
+        _fail("work item not found")
     return _wrap(item, expand=expand)
 
 
@@ -1239,7 +1327,7 @@ def _parse_sort(raw):
     _fail(f"invalid sort: {raw!r}")
 
 
-def _do_list(conn, fields, specials):
+def _do_list(conn, fields, specials, *, expand=True):
     limit, offset = _parse_pagination(specials, 50)
 
     conditions = []
@@ -1268,6 +1356,7 @@ def _do_list(conn, fields, specials):
         params.append(_normalize_owner(fields["owner"]))
 
     search = specials.get("search")
+    has_search = False
     if search is not None:
         if not isinstance(search, str):
             _fail("search must be a string")
@@ -1275,6 +1364,7 @@ def _do_list(conn, fields, specials):
         if len(term) > MAX_SEARCH_LEN:
             _fail("search is too long")
         if term:
+            has_search = True
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             pattern = f"%{escaped}%"
             conditions.append(
@@ -1329,9 +1419,7 @@ def _do_list(conn, fields, specials):
     sort_col, descending = _parse_sort(specials.get("sort"))
 
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    total = conn.execute(
-        f"SELECT COUNT(*) FROM work_items {where}", params
-    ).fetchone()[0]
+    select_cols = "*" if expand else _SUMMARY_COLUMNS_SQL
 
     direction = "DESC" if descending else "ASC"
     if sort_col == "created_at":
@@ -1339,13 +1427,36 @@ def _do_list(conn, fields, specials):
     else:
         # When searching, unary + keeps SQLite from walking the whole sort
         # index to find a few matching rows.
-        column = f"+{sort_col}" if specials.get("search") else sort_col
+        column = f"+{sort_col}" if has_search else sort_col
         order = f"{column} {direction} NULLS LAST, rowid ASC"
-    rows = conn.execute(
-        f"SELECT * FROM work_items {where} ORDER BY {order} LIMIT ? OFFSET ?",
-        [*params, limit, offset],
-    ).fetchall()
-    items = [_row_to_item(row) for row in rows]
+
+    if has_search:
+        rows = conn.execute(
+            f"SELECT {select_cols}, COUNT(*) OVER () AS _total"
+            f" FROM work_items {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        if rows:
+            total = rows[0]["_total"]
+        elif offset > 0:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM work_items {where}", params
+            ).fetchone()[0]
+        else:
+            total = 0
+    else:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM work_items {where}", params
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT {select_cols} FROM work_items {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+
+    if expand:
+        items = [_row_to_item(row) for row in rows]
+    else:
+        items = [{col: row[col] for col in _SUMMARY_COLUMNS} for row in rows]
     return {
         "items": items,
         "work_items": items,
@@ -1356,6 +1467,22 @@ def _do_list(conn, fields, specials):
         "limit": limit,
         "offset": offset,
         "has_more": offset + len(items) < total,
+    }
+
+
+def _history_summary_entry(row):
+    return {
+        "id": row["id"],
+        "version": row["version"],
+        "title": row["title"],
+        "owner": row["owner"],
+        "status": row["status"],
+        "kind": row["kind"],
+        "due_date": row["due_date"],
+        "next_step": row["next_step"],
+        "updated_at": row["updated_at"],
+        "actor": row["actor"],
+        "changed_fields": json.loads(row["changed_fields_json"]),
     }
 
 
@@ -1379,6 +1506,53 @@ def _history_entry(row, *, expand=True):
 
 
 def _do_history(conn, item_id, requested_version, specials, *, expand=True):
+    if not expand:
+        exists = conn.execute(
+            "SELECT 1 FROM work_items WHERE id = ?", (item_id,)
+        ).fetchone()
+        if exists is None:
+            _fail("work item not found")
+        limit, offset = _parse_pagination(specials, 100)
+        if requested_version is not None:
+            row = conn.execute(
+                f"SELECT {_HISTORY_SUMMARY_SELECT}"
+                " FROM work_item_history WHERE item_id = ? AND version = ?",
+                (item_id, requested_version),
+            ).fetchone()
+            if row is None:
+                _fail("version not found")
+            entries = [_history_summary_entry(row)]
+            total = 1
+        else:
+            rows = conn.execute(
+                f"SELECT {_HISTORY_SUMMARY_SELECT}, COUNT(*) OVER () AS _total"
+                " FROM work_item_history WHERE item_id = ?"
+                " ORDER BY version ASC LIMIT ? OFFSET ?",
+                (item_id, limit, offset),
+            ).fetchall()
+            if rows:
+                total = rows[0]["_total"]
+            elif offset > 0:
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM work_item_history WHERE item_id = ?",
+                    (item_id,),
+                ).fetchone()[0]
+            else:
+                total = 0
+            entries = [_history_summary_entry(row) for row in rows]
+        return {
+            "id": item_id,
+            "item": None,
+            "history": entries,
+            "versions": entries,
+            "entries": entries,
+            "items": entries,
+            "total": total,
+            "count": len(entries),
+            "limit": limit,
+            "offset": offset,
+        }
+
     item = _fetch_item(conn, item_id)
     if item is None:
         _fail("work item not found")
@@ -1524,7 +1698,7 @@ def _run_internal(db: str, actor: str, action: str, args: dict, *, expand: bool 
                 return _do_get(conn, *parsed, expand=expand)
             if action_name == "history":
                 return _do_history(conn, *parsed, expand=expand)
-            return _do_list(conn, *parsed)
+            return _do_list(conn, *parsed, expand=expand)
         except sqlite3.Error as exc:
             raise ValueError(f"database error: {exc}") from exc
     finally:

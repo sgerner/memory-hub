@@ -766,3 +766,188 @@ def test_sort_indexes_reach_existing_databases(tmp_path):
             assert index in plan and "TEMP B-TREE" not in plan, plan
     finally:
         conn.close()
+
+
+def test_for_agent_projected_queries_sql_traces_and_plans(db, monkeypatch):
+    import sqlite3
+    import work_items
+
+    first = create(
+        db,
+        title="Needle alpha",
+        description="Large body text",
+        due_date="2026-05-01",
+        next_step="Follow up",
+        evidence_pointers=[{"memory_id": "m-1", "tags": ["q1"]}],
+    )["item"]
+    create(db, title="Regular beta", due_date=None, next_step=None)
+    create(db, title="Needle gamma", due_date="2026-05-02", next_step="Review")
+    run(db, "bob", "update", {
+        "id": first["id"],
+        "expected_version": 1,
+        "status": "in_progress",
+        "next_step": "Ship patch",
+    })
+    run(db, "carol", "update", {
+        "id": first["id"],
+        "expected_version": 2,
+        "status": "done",
+        "due_date": None,
+    })
+
+    traced_sql = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(work_items.sqlite3, "connect", tracing_connect)
+
+    # 1. Unfiltered list: projected columns, no SELECT *, no window function.
+    traced_sql.clear()
+    listed = work_items.for_agent(db, "alice", "list", {"limit": 10, "sort": "-updated_at"})
+    assert listed["total"] == 3
+    assert len(listed["items"]) == 3
+    assert not any("SELECT *" in s.upper() for s in traced_sql), traced_sql
+    assert not any("OVER ()" in s.upper() for s in traced_sql), traced_sql
+
+    # 2. Search list: projected columns, single LIKE scan via COUNT(*) OVER ().
+    traced_sql.clear()
+    searched = work_items.for_agent(db, "alice", "list", {"search": "Needle", "limit": 10})
+    assert searched["total"] == 2
+    assert {i["title"] for i in searched["items"]} == {"Needle alpha", "Needle gamma"}
+    assert not any("SELECT *" in s.upper() for s in traced_sql), traced_sql
+    like_queries = [s for s in traced_sql if " LIKE " in s.upper()]
+    assert len(like_queries) == 1, traced_sql
+    assert "COUNT(*) OVER ()" in like_queries[0].upper()
+
+    # 3. Search list with 0 matches at offset 0: still a single LIKE scan.
+    traced_sql.clear()
+    empty_search = work_items.for_agent(db, "alice", "list", {"search": "NoSuchNeedle", "limit": 10})
+    assert empty_search == {"items": [], "total": 0, "offset": 0, "has_more": False}
+    assert len([s for s in traced_sql if " LIKE " in s.upper()]) == 1
+
+    # 4. Search list with offset > total: falls back to COUNT(*) for accurate total.
+    traced_sql.clear()
+    past_end = work_items.for_agent(
+        db, "alice", "list", {"search": "Needle", "limit": 10, "offset": 50}
+    )
+    assert past_end == {"items": [], "total": 2, "offset": 50, "has_more": False}
+    assert not any("SELECT *" in s.upper() for s in traced_sql), traced_sql
+
+    # 5. History: existence check via SELECT 1, projected json_extract, no SELECT *.
+    traced_sql.clear()
+    hist = work_items.for_agent(db, "alice", "history", {"id": first["id"], "limit": 10})
+    assert hist["total"] == 3
+    assert [e["version"] for e in hist["history"]] == [1, 2, 3]
+    assert [e["actor"] for e in hist["history"]] == ["alice", "bob", "carol"]
+    assert "due_date" not in hist["history"][2]
+    assert not any("SELECT *" in s.upper() for s in traced_sql), traced_sql
+    assert any("SELECT 1 FROM WORK_ITEMS" in s.upper() for s in traced_sql), traced_sql
+    hist_queries = [s for s in traced_sql if "work_item_history" in s]
+    assert len(hist_queries) == 1, hist_queries
+    assert "json_extract(snapshot_json," in hist_queries[0]
+    assert "SELECT snapshot_json" not in hist_queries[0]
+
+    # 6. History with specific version: single projected query, no SELECT *.
+    traced_sql.clear()
+    hist_v2 = work_items.for_agent(
+        db, "alice", "history", {"id": first["id"], "version": 2}
+    )
+    assert hist_v2["total"] == 1
+    assert len(hist_v2["history"]) == 1
+    assert hist_v2["history"][0]["version"] == 2
+    assert hist_v2["history"][0]["status"] == "in_progress"
+    assert hist_v2["history"][0]["actor"] == "bob"
+    assert not any("SELECT *" in s.upper() for s in traced_sql), traced_sql
+
+    # 7. History with offset > total: accurate total via fallback COUNT(*).
+    traced_sql.clear()
+    hist_past = work_items.for_agent(
+        db, "alice", "history", {"id": first["id"], "limit": 10, "offset": 50}
+    )
+    assert hist_past == {"history": [], "total": 3, "offset": 50, "has_more": False}
+    assert not any("SELECT *" in s.upper() for s in traced_sql), traced_sql
+
+    # 8. Unfiltered projected list preserves sort index plans with no TEMP B-TREE.
+    conn = work_items._connect(db)
+    try:
+        statements = []
+        conn.set_trace_callback(statements.append)
+        for sort, index in (
+            ("-updated_at", "idx_work_items_updated_at"),
+            ("due_date", "idx_work_items_due"),
+        ):
+            statements.clear()
+            work_items._do_list(conn, {}, {"sort": sort}, expand=False)
+            query = next(s for s in statements if "ORDER BY" in s)
+            assert "SELECT *" not in query.upper()
+            plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query))
+            assert index in plan and "TEMP B-TREE" not in plan, plan
+    finally:
+        conn.close()
+
+
+def test_for_agent_compact_contract_and_error_parity(db):
+    from work_items import for_agent
+
+    created = for_agent(db, "alice", "create", {
+        "kind": "commitment",
+        "title": "Compact test",
+        "description": "Body",
+        "due_date": "2026-09-01",
+        "next_step": "Start",
+        "evidence_pointers": ["memory:agent/1"],
+        "idempotency_key": "compact-create-1",
+    })
+    for alias in ("type", "assignee", "due", "deadline", "next_action", "evidence", "evidence_refs", "item"):
+        assert alias not in created
+    assert created["evidence_pointers"] == ["memory:agent/1"]
+    assert "tags" not in created and "metadata" not in created and "priority" not in created
+
+    fetched = for_agent(db, "alice", "get", {"id": created["id"]})
+    assert fetched == created
+
+    updated = for_agent(db, "bob", "update", {
+        "id": created["id"],
+        "expected_version": 1,
+        "status": "done",
+        "due_date": None,
+        "idempotency_key": "compact-update-1",
+    })
+    assert updated["version"] == 2
+    assert updated["status"] == "done"
+    assert "due_date" not in updated
+
+    v1 = for_agent(db, "alice", "get", {"id": created["id"], "version": 1})
+    assert v1 == created
+
+    with pytest.raises(ValueError, match="work item not found"):
+        for_agent(db, "alice", "history", {"id": "missing"})
+    with pytest.raises(ValueError, match="version not found"):
+        for_agent(db, "alice", "history", {"id": created["id"], "version": 99})
+    with pytest.raises(ValueError, match="work item not found"):
+        for_agent(db, "alice", "get", {"id": "missing", "version": 1})
+    with pytest.raises(ValueError, match="version not found"):
+        for_agent(db, "alice", "get", {"id": created["id"], "version": 99})
+
+
+def test_run_expanded_alias_fields_are_independent(db):
+    created = run(db, "alice", "create", {
+        "kind": "decision",
+        "title": "Alias isolation",
+        "evidence_pointers": [{"memory_id": "m-1", "tags": ["a", "b"]}],
+    })
+    for source in (
+        created["item"],
+        run(db, "alice", "get", {"id": created["id"]})["item"],
+        run(db, "alice", "list", {})["items"][0],
+        run(db, "alice", "history", {"id": created["id"]})["history"][0],
+    ):
+        source["evidence"].append("mutated")
+        source["evidence"][0]["tags"].append("mutated-tag")
+        assert source["evidence_pointers"] == [{"memory_id": "m-1", "tags": ["a", "b"]}]
+        assert source["evidence_refs"] == [{"memory_id": "m-1", "tags": ["a", "b"]}]
+
