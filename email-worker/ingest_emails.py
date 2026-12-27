@@ -3489,241 +3489,317 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
     for candidate in candidates:
         by_account.setdefault(candidate["identity"]["account"], []).append(candidate)
 
-    for account_name_group, account_candidates in by_account.items():
-        account = accounts_by_name.get(account_name_group)
-        if account is None:
-            if resume:
-                already_parked = account_name_group in parked_accounts
-                existing_ids = parked_accounts.setdefault(account_name_group, [])
-                existing_set = set(existing_ids)
-                for candidate in account_candidates:
-                    mid_str = candidate["id"]
-                    mid_int = int(mid_str)
-                    attempts.pop(mid_str, None)
-                    if mid_int not in existing_set:
-                        existing_set.add(mid_int)
-                        existing_ids.append(mid_int)
-                if not already_parked:
-                    logger.warning(
-                        "Backfill: no configured account %s; parking %s record(s)",
-                        account_name_group, len(existing_ids),
-                    )
-                stats["skipped"] += len(account_candidates)
-                continue
-            logger.warning("Backfill: no configured account %s; skipping %s record(s)",
-                           account_name_group, len(account_candidates))
-            stats["skipped"] += len(account_candidates)
-            defer(account_candidates)
-            continue
-        client_ctx = None
+    def _apply_thread_header_update(candidate_id, fields, fresh_metadata):
         try:
-            host = account["host"]
-            port = int(account.get("port") or 993)
-            use_ssl = parse_bool(account.get("ssl"), True)
-            user = account["user"]
-            password = account["password"]
-            client_ctx = open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS)
-            client = client_ctx.__enter__()
-            client.login(user, password)
+            return update_backend_thread_headers(candidate_id, fields, fresh_metadata)
         except Exception as error:
-            if client_ctx is not None:
+            logger.warning("Backfill: backend update failed for memory %s (%s)",
+                           candidate_id, type(error).__name__)
+            return False
+
+    memory_concurrency = _resolve_memory_concurrency()
+    executor_cm = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=memory_concurrency)
+        if apply_changes and memory_concurrency > 1
+        else contextlib.nullcontext(None)
+    )
+
+    with executor_cm as memory_executor:
+        for account_name_group, account_candidates in by_account.items():
+            account = accounts_by_name.get(account_name_group)
+            if account is None:
+                if resume:
+                    already_parked = account_name_group in parked_accounts
+                    existing_ids = parked_accounts.setdefault(account_name_group, [])
+                    existing_set = set(existing_ids)
+                    for candidate in account_candidates:
+                        mid_str = candidate["id"]
+                        mid_int = int(mid_str)
+                        attempts.pop(mid_str, None)
+                        if mid_int not in existing_set:
+                            existing_set.add(mid_int)
+                            existing_ids.append(mid_int)
+                    if not already_parked:
+                        logger.warning(
+                            "Backfill: no configured account %s; parking %s record(s)",
+                            account_name_group, len(existing_ids),
+                        )
+                    stats["skipped"] += len(account_candidates)
+                    continue
+                logger.warning("Backfill: no configured account %s; skipping %s record(s)",
+                               account_name_group, len(account_candidates))
+                stats["skipped"] += len(account_candidates)
+                defer(account_candidates)
+                continue
+            client_ctx = None
+            try:
+                host = account["host"]
+                port = int(account.get("port") or 993)
+                use_ssl = parse_bool(account.get("ssl"), True)
+                user = account["user"]
+                password = account["password"]
+                client_ctx = open_imap_client(host, port, ssl=use_ssl, timeout=IMAP_TIMEOUT_SECONDS)
+                client = client_ctx.__enter__()
+                client.login(user, password)
+            except Exception as error:
+                if client_ctx is not None:
+                    try:
+                        client_ctx.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                logger.warning("Backfill: could not connect account %s (%s)",
+                               account_name_group, type(error).__name__)
+                stats["skipped"] += len(account_candidates)
+                defer(account_candidates)
+                continue
+
+            try:
+                by_folder = {}
+                for candidate in account_candidates:
+                    by_folder.setdefault(candidate["identity"]["folder"], []).append(candidate)
+
+                for folder_name, folder_candidates in by_folder.items():
+                    chunks = [
+                        folder_candidates[i:i + fetch_chunk_size]
+                        for i in range(0, len(folder_candidates), fetch_chunk_size)
+                    ]
+                    for chunk in chunks:
+                        try:
+                            selected = client.select_folder(folder_name, readonly=True)
+                            uidvalidity = sanitize_str(selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
+                        except Exception as error:
+                            logger.warning("Backfill: could not select folder %s (%s)",
+                                           folder_name, type(error).__name__)
+                            stats["skipped"] += len(chunk)
+                            defer(chunk)
+                            continue
+
+                        uids = list(dict.fromkeys(
+                            c["identity"]["uid"] for c in chunk
+                            if c["identity"]["uidvalidity"]
+                            and _same_uidvalidity(c["identity"]["uidvalidity"], uidvalidity)
+                        ))
+                        try:
+                            header_map = fetch_message_headers(client, uids) if uids else {}
+                        except Exception as error:
+                            logger.warning("Backfill: header fetch failed in %s (%s)",
+                                           folder_name, type(error).__name__)
+                            stats["skipped"] += len(chunk)
+                            defer(chunk)
+                            continue
+
+                        try:
+                            selected = client.select_folder(folder_name, readonly=True)
+                            uidvalidity_after = sanitize_str(
+                                selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
+                        except Exception as error:
+                            logger.warning("Backfill: UIDVALIDITY re-check failed in %s (%s)",
+                                           folder_name, type(error).__name__)
+                            stats["skipped"] += len(chunk)
+                            defer(chunk)
+                            continue
+                        if not (uidvalidity.isdigit() and int(uidvalidity) > 0 and _same_uidvalidity(uidvalidity, uidvalidity_after)):
+                            logger.warning("Backfill: UIDVALIDITY changed in %s; skipping chunk", folder_name)
+                            stats["skipped"] += len(chunk)
+                            defer(chunk)
+                            continue
+
+                        chunk_ready = []
+                        for candidate in chunk:
+                            identity = candidate["identity"]
+                            summary = None
+                            live_uid = identity["uid"]
+                            epoch_matches = bool(identity["uidvalidity"]) and _same_uidvalidity(
+                                uidvalidity_after, identity["uidvalidity"])
+                            if epoch_matches:
+                                summary = header_map.get(live_uid) or header_map.get(str(live_uid))
+                                if summary:
+                                    if identity["message_id"]:
+                                        if normalize_message_id(summary.get("message_id")) != identity["message_id"]:
+                                            summary = None
+                                    elif not _matches_legacy_header_fingerprint(summary, candidate["metadata"]):
+                                        summary = None
+                            if summary is None:
+                                # An old UID is unsafe after UIDVALIDITY changes (or if
+                                # the legacy row has no epoch). Resolve by exact
+                                # Message-ID, or by a three-field legacy fingerprint.
+                                try:
+                                    if identity["message_id"]:
+                                        criteria = [
+                                            "HEADER", "Message-ID", f"<{identity['message_id']}>"
+                                        ]
+                                    else:
+                                        criteria = [
+                                            "HEADER", "Subject", sanitize_str(candidate["metadata"].get("subject")),
+                                            "HEADER", "From", sanitize_str(candidate["metadata"].get("sender")),
+                                        ]
+                                    found_uids = client.search(criteria)
+                                    found_uids = list(dict.fromkeys(int(found) for found in found_uids))
+                                    if len(found_uids) > 250:
+                                        stats["skipped"] += 1
+                                        continue
+                                    found_headers = fetch_message_headers(client, found_uids) if found_uids else {}
+                                    if any(not found_headers.get(uid) for uid in found_uids):
+                                        raise RuntimeError("Incomplete header search results")
+                                    matches = []
+                                    for found_uid in found_uids:
+                                        found_summary = found_headers.get(found_uid)
+                                        if not found_summary:
+                                            continue
+                                        if identity["message_id"]:
+                                            verified = normalize_message_id(found_summary.get("message_id")) == identity["message_id"]
+                                        else:
+                                            verified = _matches_legacy_header_fingerprint(
+                                                found_summary, candidate["metadata"])
+                                        if verified:
+                                            matches.append((found_uid, found_summary))
+                                    selected = client.select_folder(folder_name, readonly=True)
+                                    validity_check = sanitize_str(
+                                        selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
+                                    if not _same_uidvalidity(validity_check, uidvalidity_after):
+                                        raise RuntimeError("UIDVALIDITY changed during reconciliation")
+                                    if len(matches) == 1:
+                                        live_uid, summary = matches[0]
+                                except Exception as error:
+                                    logger.warning("Backfill: Message-ID reconciliation failed for memory %s (%s)",
+                                                   candidate["id"], type(error).__name__)
+                                    stats["skipped"] += 1
+                                    if isinstance(error, ValueError) or str(error) == "Incomplete header search results":
+                                        defer_deterministic(candidate, error)
+                                    else:
+                                        defer([candidate])
+                                    continue
+                            if summary is None or int(summary.get("uid", -1)) != live_uid:
+                                stats["skipped"] += 1
+                                attempts.pop(candidate["id"], None)
+                                continue
+                            live_identity = {
+                                "account": identity["account"],
+                                "folder": folder_name,
+                                "uid": str(live_uid),
+                                "uidvalidity": uidvalidity_after,
+                            }
+                            identity_changed = (
+                                identity["uid"] != live_uid
+                                or not identity["uidvalidity"]
+                                or not _same_uidvalidity(identity["uidvalidity"], uidvalidity_after)
+                            )
+                            identity_fields = live_identity if identity_changed else {}
+                            live_message_id = normalize_message_id(summary.get("message_id"))
+                            if not identity["message_id"] and live_message_id:
+                                identity_fields = {**identity_fields, "message_id": live_message_id}
+                            fields = {
+                                **identity_fields,
+                                **thread_metadata_fields(summary),
+                            }
+
+                            if not apply_changes:
+                                stats["would_update"] += 1
+                                logger.info("Backfill dry-run: would update memory %s (%s %s UID %s)",
+                                            candidate["id"], account_name_group, folder_name, identity["uid"])
+                                continue
+
+                            chunk_ready.append({
+                                "candidate": candidate,
+                                "summary": summary,
+                                "fields": fields,
+                                "fresh": candidate.pop("_fresh_record", None),
+                                "deferred": False,
+                            })
+
+                        if not chunk_ready:
+                            continue
+
+                        # Apply path: batch re-check candidates that do not already carry
+                        # _fresh_record from the retry path, in slices of at most 250 IDs.
+                        needs_recheck = [item for item in chunk_ready if item["fresh"] is None]
+                        for start in range(0, len(needs_recheck), 250):
+                            batch_slice = needs_recheck[start:start + 250]
+                            batch_ids = [item["candidate"]["id"] for item in batch_slice]
+                            try:
+                                records_by_id = fetch_backend_memories_by_ids(
+                                    batch_ids, include_document=False
+                                )
+                            except Exception as error:
+                                logger.warning(
+                                    "Backfill: backend batch re-check failed for %s record(s) (%s)",
+                                    len(batch_slice), type(error).__name__,
+                                )
+                                stats["skipped"] += len(batch_slice)
+                                defer([item["candidate"] for item in batch_slice])
+                                for item in batch_slice:
+                                    item["deferred"] = True
+                                continue
+                            for item in batch_slice:
+                                item["fresh"] = records_by_id.get(item["candidate"]["id"])
+
+                        to_update = []
+                        for item in chunk_ready:
+                            if item["deferred"]:
+                                continue
+                            candidate = item["candidate"]
+                            identity = candidate["identity"]
+                            summary = item["summary"]
+                            fresh = item["fresh"]
+                            fresh_metadata = fresh.get("metadata") if isinstance(fresh, dict) else None
+                            if (
+                                fresh is None
+                                or not is_active_memory_metadata(fresh_metadata)
+                                or not _backfill_identity_matches(identity, fresh_metadata)
+                                or (not identity["message_id"] and
+                                    not _matches_legacy_header_fingerprint(summary, fresh_metadata))
+                                or sanitize_str(fresh_metadata.get("thread_headers_version")).strip()
+                                == str(THREAD_HEADERS_VERSION)
+                            ):
+                                stats["skipped"] += 1
+                                attempts.pop(candidate["id"], None)
+                                continue
+                            to_update.append((candidate, item["fields"], fresh_metadata))
+
+                        if not to_update:
+                            continue
+
+                        if memory_executor is not None:
+                            futures = [
+                                (
+                                    candidate,
+                                    memory_executor.submit(
+                                        _apply_thread_header_update,
+                                        candidate["id"],
+                                        fields,
+                                        fresh_metadata,
+                                    ),
+                                )
+                                for candidate, fields, fresh_metadata in to_update
+                            ]
+                            update_results = [
+                                (candidate, future.result())
+                                for candidate, future in futures
+                            ]
+                        else:
+                            update_results = [
+                                (
+                                    candidate,
+                                    _apply_thread_header_update(
+                                        candidate["id"], fields, fresh_metadata
+                                    ),
+                                )
+                                for candidate, fields, fresh_metadata in to_update
+                            ]
+
+                        for candidate, ok in update_results:
+                            if ok:
+                                stats["would_update"] += 1
+                                stats["updated"] += 1
+                                attempts.pop(candidate["id"], None)
+                            else:
+                                stats["skipped"] += 1
+                                defer([candidate])
+            finally:
                 try:
                     client_ctx.__exit__(None, None, None)
                 except Exception:
                     pass
-            logger.warning("Backfill: could not connect account %s (%s)",
-                           account_name_group, type(error).__name__)
-            stats["skipped"] += len(account_candidates)
-            defer(account_candidates)
-            continue
-
-        try:
-            by_folder = {}
-            for candidate in account_candidates:
-                by_folder.setdefault(candidate["identity"]["folder"], []).append(candidate)
-
-            for folder_name, folder_candidates in by_folder.items():
-                chunks = [
-                    folder_candidates[i:i + fetch_chunk_size]
-                    for i in range(0, len(folder_candidates), fetch_chunk_size)
-                ]
-                for chunk in chunks:
-                    try:
-                        selected = client.select_folder(folder_name, readonly=True)
-                        uidvalidity = sanitize_str(selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
-                    except Exception as error:
-                        logger.warning("Backfill: could not select folder %s (%s)",
-                                       folder_name, type(error).__name__)
-                        stats["skipped"] += len(chunk)
-                        defer(chunk)
-                        continue
-
-                    uids = list(dict.fromkeys(
-                        c["identity"]["uid"] for c in chunk
-                        if c["identity"]["uidvalidity"]
-                        and _same_uidvalidity(c["identity"]["uidvalidity"], uidvalidity)
-                    ))
-                    try:
-                        header_map = fetch_message_headers(client, uids) if uids else {}
-                    except Exception as error:
-                        logger.warning("Backfill: header fetch failed in %s (%s)",
-                                       folder_name, type(error).__name__)
-                        stats["skipped"] += len(chunk)
-                        defer(chunk)
-                        continue
-
-                    try:
-                        selected = client.select_folder(folder_name, readonly=True)
-                        uidvalidity_after = sanitize_str(
-                            selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
-                    except Exception as error:
-                        logger.warning("Backfill: UIDVALIDITY re-check failed in %s (%s)",
-                                       folder_name, type(error).__name__)
-                        stats["skipped"] += len(chunk)
-                        defer(chunk)
-                        continue
-                    if not (uidvalidity.isdigit() and int(uidvalidity) > 0 and _same_uidvalidity(uidvalidity, uidvalidity_after)):
-                        logger.warning("Backfill: UIDVALIDITY changed in %s; skipping chunk", folder_name)
-                        stats["skipped"] += len(chunk)
-                        defer(chunk)
-                        continue
-
-                    for candidate in chunk:
-                        identity = candidate["identity"]
-                        summary = None
-                        live_uid = identity["uid"]
-                        epoch_matches = bool(identity["uidvalidity"]) and _same_uidvalidity(
-                            uidvalidity_after, identity["uidvalidity"])
-                        if epoch_matches:
-                            summary = header_map.get(live_uid) or header_map.get(str(live_uid))
-                            if summary:
-                                if identity["message_id"]:
-                                    if normalize_message_id(summary.get("message_id")) != identity["message_id"]:
-                                        summary = None
-                                elif not _matches_legacy_header_fingerprint(summary, candidate["metadata"]):
-                                    summary = None
-                        if summary is None:
-                            # An old UID is unsafe after UIDVALIDITY changes (or if
-                            # the legacy row has no epoch). Resolve by exact
-                            # Message-ID, or by a three-field legacy fingerprint.
-                            try:
-                                if identity["message_id"]:
-                                    criteria = [
-                                        "HEADER", "Message-ID", f"<{identity['message_id']}>"
-                                    ]
-                                else:
-                                    criteria = [
-                                        "HEADER", "Subject", sanitize_str(candidate["metadata"].get("subject")),
-                                        "HEADER", "From", sanitize_str(candidate["metadata"].get("sender")),
-                                    ]
-                                found_uids = client.search(criteria)
-                                found_uids = list(dict.fromkeys(int(found) for found in found_uids))
-                                if len(found_uids) > 250:
-                                    stats["skipped"] += 1
-                                    continue
-                                found_headers = fetch_message_headers(client, found_uids) if found_uids else {}
-                                if any(not found_headers.get(uid) for uid in found_uids):
-                                    raise RuntimeError("Incomplete header search results")
-                                matches = []
-                                for found_uid in found_uids:
-                                    found_summary = found_headers.get(found_uid)
-                                    if not found_summary:
-                                        continue
-                                    if identity["message_id"]:
-                                        verified = normalize_message_id(found_summary.get("message_id")) == identity["message_id"]
-                                    else:
-                                        verified = _matches_legacy_header_fingerprint(
-                                            found_summary, candidate["metadata"])
-                                    if verified:
-                                        matches.append((found_uid, found_summary))
-                                selected = client.select_folder(folder_name, readonly=True)
-                                validity_check = sanitize_str(
-                                    selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
-                                if not _same_uidvalidity(validity_check, uidvalidity_after):
-                                    raise RuntimeError("UIDVALIDITY changed during reconciliation")
-                                if len(matches) == 1:
-                                    live_uid, summary = matches[0]
-                            except Exception as error:
-                                logger.warning("Backfill: Message-ID reconciliation failed for memory %s (%s)",
-                                               candidate["id"], type(error).__name__)
-                                stats["skipped"] += 1
-                                if isinstance(error, ValueError) or str(error) == "Incomplete header search results":
-                                    defer_deterministic(candidate, error)
-                                else:
-                                    defer([candidate])
-                                continue
-                        if summary is None or int(summary.get("uid", -1)) != live_uid:
-                            stats["skipped"] += 1
-                            attempts.pop(candidate["id"], None)
-                            continue
-                        live_identity = {
-                            "account": identity["account"],
-                            "folder": folder_name,
-                            "uid": str(live_uid),
-                            "uidvalidity": uidvalidity_after,
-                        }
-                        identity_changed = (
-                            identity["uid"] != live_uid
-                            or not identity["uidvalidity"]
-                            or not _same_uidvalidity(identity["uidvalidity"], uidvalidity_after)
-                        )
-                        identity_fields = live_identity if identity_changed else {}
-                        live_message_id = normalize_message_id(summary.get("message_id"))
-                        if not identity["message_id"] and live_message_id:
-                            identity_fields = {**identity_fields, "message_id": live_message_id}
-                        fields = {
-                            **identity_fields,
-                            **thread_metadata_fields(summary),
-                        }
-
-                        if not apply_changes:
-                            stats["would_update"] += 1
-                            logger.info("Backfill dry-run: would update memory %s (%s %s UID %s)",
-                                        candidate["id"], account_name_group, folder_name, identity["uid"])
-                            continue
-
-                        # Apply path: reuse fresh record if fetched in this run's retry batch.
-                        fresh = candidate.pop("_fresh_record", None)
-                        if fresh is None:
-                            try:
-                                fresh = fetch_backend_memory(candidate["id"])
-                            except Exception as error:
-                                logger.warning("Backfill: backend re-check failed for memory %s (%s)",
-                                               candidate["id"], type(error).__name__)
-                                stats["skipped"] += 1
-                                defer([candidate])
-                                continue
-                        fresh_metadata = fresh.get("metadata") if isinstance(fresh, dict) else None
-                        if (
-                            fresh is None
-                            or not is_active_memory_metadata(fresh_metadata)
-                            or not _backfill_identity_matches(identity, fresh_metadata)
-                            or (not identity["message_id"] and
-                                not _matches_legacy_header_fingerprint(summary, fresh_metadata))
-                            or sanitize_str(fresh_metadata.get("thread_headers_version")).strip()
-                            == str(THREAD_HEADERS_VERSION)
-                        ):
-                            stats["skipped"] += 1
-                            attempts.pop(candidate["id"], None)
-                            continue
-                        try:
-                            ok = update_backend_thread_headers(candidate["id"], fields, fresh_metadata)
-                        except Exception as error:
-                            logger.warning("Backfill: backend update failed for memory %s (%s)",
-                                           candidate["id"], type(error).__name__)
-                            ok = False
-                        if ok:
-                            stats["would_update"] += 1
-                            stats["updated"] += 1
-                            attempts.pop(candidate["id"], None)
-                        else:
-                            stats["skipped"] += 1
-                            defer([candidate])
-        finally:
-            try:
-                client_ctx.__exit__(None, None, None)
-            except Exception:
-                pass
     _persist_state()
     return stats
 

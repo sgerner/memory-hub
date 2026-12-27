@@ -2,6 +2,8 @@ import copy
 import io
 import json
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -52,47 +54,54 @@ class FakeBackendSession:
         self.gets = []
         self.posts = []
         self.mutate_single_once = False
+        self._lock = threading.Lock()
 
     def get(self, url, params=None, headers=None, timeout=None):
-        self.gets.append({"url": url, "params": copy.deepcopy(params)})
-        if url.endswith("/memories/emails"):
-            items = [copy.deepcopy(self.records[k]) for k in sorted(self.records, key=lambda v: int(v), reverse=True)]
-            ids_param = (params or {}).get("ids")
-            if ids_param is not None:
-                wanted = {part.strip() for part in str(ids_param).split(",") if part.strip()}
-                items = [r for r in items if str(r["id"]) in wanted]
-            before_id = (params or {}).get("before_id")
-            if before_id is not None:
-                items = [r for r in items if int(r["id"]) < int(before_id)]
-            document_max_chars = (params or {}).get("document_max_chars")
-            if document_max_chars is not None:
-                max_chars = int(document_max_chars)
-                for item in items:
-                    if isinstance(item.get("document"), str):
-                        item["document"] = item["document"][:max_chars]
+        with self._lock:
+            self.gets.append({"url": url, "params": copy.deepcopy(params)})
+            if url.endswith("/memories/emails"):
+                items = [copy.deepcopy(self.records[k]) for k in sorted(self.records, key=lambda v: int(v), reverse=True)]
+                ids_param = (params or {}).get("ids")
+                if ids_param is not None:
+                    wanted = {part.strip() for part in str(ids_param).split(",") if part.strip()}
+                    items = [r for r in items if str(r["id"]) in wanted]
+                    if self.mutate_single_once and items:
+                        self.mutate_single_once = False
+                        items[0]["metadata"]["uid"] = "8"
+                        self.records[str(items[0]["id"])]["metadata"]["uid"] = "8"
+                before_id = (params or {}).get("before_id")
+                if before_id is not None:
+                    items = [r for r in items if int(r["id"]) < int(before_id)]
+                document_max_chars = (params or {}).get("document_max_chars")
+                if document_max_chars is not None:
+                    max_chars = int(document_max_chars)
+                    for item in items:
+                        if isinstance(item.get("document"), str):
+                            item["document"] = item["document"][:max_chars]
+                if str((params or {}).get("include_document", "")).lower() == "false":
+                    for item in items:
+                        item.pop("document", None)
+                default_limit = len(items) if ids_param is not None else 50
+                limit = int((params or {}).get("limit", default_limit))
+                return FakeResponse(200, {"success": True, "memories": items[:limit]})
+            record_id = url.rsplit("/", 1)[-1]
+            record = self.records.get(record_id)
+            if record is None:
+                return FakeResponse(404, {"detail": "not found"})
+            if self.mutate_single_once:
+                self.mutate_single_once = False
+                record["metadata"]["uid"] = "8"
+            result = copy.deepcopy(record)
             if str((params or {}).get("include_document", "")).lower() == "false":
-                for item in items:
-                    item.pop("document", None)
-            default_limit = len(items) if ids_param is not None else 50
-            limit = int((params or {}).get("limit", default_limit))
-            return FakeResponse(200, {"success": True, "memories": items[:limit]})
-        record_id = url.rsplit("/", 1)[-1]
-        record = self.records.get(record_id)
-        if record is None:
-            return FakeResponse(404, {"detail": "not found"})
-        if self.mutate_single_once:
-            self.mutate_single_once = False
-            record["metadata"]["uid"] = "8"
-        result = copy.deepcopy(record)
-        if str((params or {}).get("include_document", "")).lower() == "false":
-            result.pop("document", None)
-        return FakeResponse(200, {"success": True, "memory": result})
+                result.pop("document", None)
+            return FakeResponse(200, {"success": True, "memory": result})
 
     def post(self, url, json=None, headers=None, timeout=None):
-        self.posts.append({"url": url, "json": copy.deepcopy(json)})
-        record = self.records.get(str(json["id"]))
-        if record is not None:
-            record["metadata"].update(json.get("metadata") or {})
+        with self._lock:
+            self.posts.append({"url": url, "json": copy.deepcopy(json)})
+            record = self.records.get(str(json["id"]))
+            if record is not None:
+                record["metadata"].update(json.get("metadata") or {})
         return FakeResponse(200, {"success": True})
 
 
@@ -572,19 +581,29 @@ class BackfillThreadHeaderTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             worker.run_backfill_cli(["--backfill-thread-headers", "--apply", "--dry-run"])
 
-    def test_backfill_passes_projection_params_on_page_and_single_row_lookups(self):
+    def test_backfill_passes_projection_params_on_page_and_batch_recheck_lookups(self):
         records = [make_record(memory_id=43), make_record(memory_id=42)]
         stats, backend, _imap = self.run_backfill(records, apply_changes=True, page_size=1)
         self.assertEqual(stats["updated"], 2)
 
-        page_gets = [g for g in backend.gets if g["url"].endswith("/memories/emails")]
+        page_gets = [
+            g for g in backend.gets
+            if g["url"].endswith("/memories/emails") and (g["params"] or {}).get("ids") is None
+        ]
+        batch_gets = [
+            g for g in backend.gets
+            if g["url"].endswith("/memories/emails") and (g["params"] or {}).get("ids") is not None
+        ]
         single_gets = [g for g in backend.gets if "/memories/emails/" in g["url"]]
         self.assertEqual(len(page_gets), 3)
         for req in page_gets:
             self.assertEqual((req["params"] or {}).get("document_max_chars"), 1)
-        self.assertEqual(len(single_gets), 2)
-        for req in single_gets:
-            self.assertEqual((req["params"] or {}).get("include_document"), "false")
+        self.assertEqual(len(batch_gets), 1)
+        self.assertEqual(
+            batch_gets[0]["params"],
+            {"ids": "43,42", "limit": 2, "include_document": "false"},
+        )
+        self.assertEqual(len(single_gets), 0)
 
     def test_collect_backfill_candidates_passes_projection_params(self):
         records = [make_record(memory_id=43), make_record(memory_id=42)]
@@ -637,6 +656,205 @@ class BackfillThreadHeaderTests(unittest.TestCase):
         self.assertEqual(backend.gets[0]["params"], {"include_document": "false"})
         self.assertEqual(backend.gets[1]["url"], "http://backend.test/memories/emails/42")
         self.assertIsNone(backend.gets[1]["params"])
+
+    def test_apply_recheck_slices_large_chunks_to_250_ids(self):
+        records = [make_record(memory_id=1000 + i, uid=str(i + 1)) for i in range(260)]
+        stats, backend, _imap = self.run_backfill(
+            records, apply_changes=True, limit=260, page_size=250, fetch_chunk_size=300,
+        )
+        self.assertEqual(stats["updated"], 260)
+        self.assertEqual(stats["skipped"], 0)
+        self.assertEqual(stats["errors"], 0)
+        batch_gets = [
+            g for g in backend.gets
+            if g["url"].endswith("/memories/emails") and (g["params"] or {}).get("ids") is not None
+        ]
+        self.assertEqual(len(batch_gets), 2)
+        slice_sizes = [len(g["params"]["ids"].split(",")) for g in batch_gets]
+        self.assertEqual(slice_sizes, [250, 10])
+        for req in batch_gets:
+            self.assertEqual(req["params"]["include_document"], "false")
+        single_gets = [g for g in backend.gets if "/memories/emails/" in g["url"]]
+        self.assertEqual(single_gets, [])
+
+    def test_apply_recheck_skips_missing_record_and_clears_attempts(self):
+        records = [make_record(memory_id=52, uid="2"), make_record(memory_id=51, uid="1")]
+        backend = FakeBackendSession(records)
+        orig_get = backend.get
+
+        def get_with_deleted_52(url, params=None, headers=None, timeout=None):
+            if url.endswith("/memories/emails") and (params or {}).get("ids") is not None:
+                backend.records.pop("52", None)
+            return orig_get(url, params=params, headers=headers, timeout=timeout)
+
+        backend.get = get_with_deleted_52
+        state_file = Path(self.temp_dir.name) / "repair-missing.json"
+        with patch.object(worker, "session", backend), \
+             patch.object(worker, "IMAPClient", lambda *a, **k: FakeIMAPClient()), \
+             patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"):
+            stats = worker.backfill_thread_headers(
+                apply_changes=True, resume=True, state_file=str(state_file), limit=10,
+            )
+        self.assertEqual(stats["updated"], 1)
+        self.assertEqual(stats["skipped"], 1)
+        self.assertEqual(stats["errors"], 0)
+        self.assertEqual(stats["pending"], 0)
+        self.assertEqual([p["json"]["id"] for p in backend.posts], ["51"])
+
+    def test_apply_batch_recheck_failure_defers_failed_slice_and_continues(self):
+        records = [make_record(memory_id=2000 + i, uid=str(i + 1)) for i in range(255)]
+        backend = FakeBackendSession(records)
+        state_file = Path(self.temp_dir.name) / "repair-recheck-fail.json"
+        call_index = {"n": 0}
+        real_batch_fetch = worker.fetch_backend_memories_by_ids
+
+        def flaky_batch_fetch(memory_ids, include_document=False):
+            call_index["n"] += 1
+            if call_index["n"] == 1:
+                raise RuntimeError("backend 503 on first re-check slice")
+            return real_batch_fetch(memory_ids, include_document=include_document)
+
+        with self.assertLogs(worker.logger, level="WARNING") as logs, \
+             patch.object(worker, "session", backend), \
+             patch.object(worker, "IMAPClient", lambda *a, **k: FakeIMAPClient()), \
+             patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"), \
+             patch.object(worker, "fetch_backend_memories_by_ids", side_effect=flaky_batch_fetch):
+            stats = worker.backfill_thread_headers(
+                apply_changes=True,
+                resume=True,
+                state_file=str(state_file),
+                limit=255,
+                page_size=250,
+                fetch_chunk_size=300,
+            )
+        self.assertEqual(stats["updated"], 5)
+        self.assertEqual(stats["skipped"], 250)
+        self.assertEqual(stats["errors"], 250)
+        self.assertEqual(stats["pending"], 250)
+        self.assertTrue(any("batch re-check failed" in line for line in logs.output))
+        saved = json.loads(state_file.read_text())
+        expected_deferred = [str(2254 - i) for i in range(250)]
+        self.assertEqual(saved["pending"], expected_deferred)
+        self.assertEqual({p["json"]["id"] for p in backend.posts}, {"2004", "2003", "2002", "2001", "2000"})
+
+    def test_concurrent_update_failures_preserve_pending_order_and_stats(self):
+        # Backend returns descending IDs: 105, 104, 103, 102, 101.
+        records = [make_record(memory_id=101 + i, uid=str(i + 1)) for i in range(5)]
+        backend = FakeBackendSession(records)
+        state_file = Path(self.temp_dir.name) / "repair-order.json"
+        orig_post = backend.post
+
+        # Stagger completion so 102 fails before 104, verifying pending still records ["104", "102"].
+        def staggered_post(url, json=None, headers=None, timeout=None):
+            mid = str((json or {}).get("id"))
+            if mid == "104":
+                time.sleep(0.06)
+                return FakeResponse(500, {"detail": "transient error"})
+            if mid == "102":
+                time.sleep(0.01)
+                raise RuntimeError("connection reset")
+            return orig_post(url, json=json, headers=headers, timeout=timeout)
+
+        backend.post = staggered_post
+        with self.assertLogs(worker.logger, level="WARNING"), \
+             patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 4), \
+             patch.object(worker, "session", backend), \
+             patch.object(worker, "IMAPClient", lambda *a, **k: FakeIMAPClient()), \
+             patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"):
+            stats = worker.backfill_thread_headers(
+                apply_changes=True, resume=True, state_file=str(state_file), limit=10,
+            )
+        self.assertEqual(stats["updated"], 3)
+        self.assertEqual(stats["would_update"], 3)
+        self.assertEqual(stats["skipped"], 2)
+        self.assertEqual(stats["errors"], 2)
+        self.assertEqual(stats["pending"], 2)
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(saved["pending"], ["104", "102"])
+
+    def test_apply_overlaps_backend_updates_and_keeps_imap_on_main_thread(self):
+        records = [make_record(memory_id=200 + i, uid=str(i + 1)) for i in range(8)]
+        backend = FakeBackendSession(records)
+        main_thread_id = threading.get_ident()
+        imap_threads = set()
+        orig_post = backend.post
+        state = {"in_flight": 0, "max_in_flight": 0}
+        state_lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def concurrent_post(url, json=None, headers=None, timeout=None):
+            with state_lock:
+                state["in_flight"] += 1
+                if state["in_flight"] > state["max_in_flight"]:
+                    state["max_in_flight"] = state["in_flight"]
+            try:
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                return orig_post(url, json=json, headers=headers, timeout=timeout)
+            finally:
+                with state_lock:
+                    state["in_flight"] -= 1
+
+        class ThreadCheckingIMAP(FakeIMAPClient):
+            def select_folder(self, name, readonly=True):
+                imap_threads.add(threading.get_ident())
+                return super().select_folder(name, readonly=readonly)
+
+            def fetch(self, uids, items):
+                imap_threads.add(threading.get_ident())
+                return super().fetch(uids, items)
+
+        backend.post = concurrent_post
+        with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 4), \
+             patch.object(worker, "session", backend), \
+             patch.object(worker, "IMAPClient", lambda *a, **k: ThreadCheckingIMAP()), \
+             patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"):
+            stats = worker.backfill_thread_headers(apply_changes=True, limit=8)
+        self.assertEqual(stats["updated"], 8)
+        self.assertGreaterEqual(state["max_in_flight"], 2)
+        self.assertEqual(imap_threads, {main_thread_id})
+
+    def test_apply_concurrency_one_runs_inline_without_executor(self):
+        records = [make_record(memory_id=300 + i, uid=str(i + 1)) for i in range(4)]
+        backend = FakeBackendSession(records)
+        main_thread_id = threading.get_ident()
+        post_threads = set()
+        orig_post = backend.post
+
+        def tracking_post(url, json=None, headers=None, timeout=None):
+            post_threads.add(threading.get_ident())
+            return orig_post(url, json=json, headers=headers, timeout=timeout)
+
+        backend.post = tracking_post
+        with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 1), \
+             patch.object(
+                 worker.concurrent.futures,
+                 "ThreadPoolExecutor",
+                 side_effect=AssertionError("ThreadPoolExecutor should not be created when concurrency=1"),
+             ), \
+             patch.object(worker, "session", backend), \
+             patch.object(worker, "IMAPClient", lambda *a, **k: FakeIMAPClient()), \
+             patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)), \
+             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
+             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"):
+            stats = worker.backfill_thread_headers(apply_changes=True, limit=4)
+        self.assertEqual(stats["updated"], 4)
+        self.assertEqual(post_threads, {main_thread_id})
 
 
 if __name__ == "__main__":
