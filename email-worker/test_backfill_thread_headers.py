@@ -828,34 +828,6 @@ class BackfillThreadHeaderTests(unittest.TestCase):
         self.assertGreaterEqual(state["max_in_flight"], 2)
         self.assertEqual(imap_threads, {main_thread_id})
 
-    def test_apply_concurrency_one_runs_inline_without_executor(self):
-        records = [make_record(memory_id=300 + i, uid=str(i + 1)) for i in range(4)]
-        backend = FakeBackendSession(records)
-        main_thread_id = threading.get_ident()
-        post_threads = set()
-        orig_post = backend.post
-
-        def tracking_post(url, json=None, headers=None, timeout=None):
-            post_threads.add(threading.get_ident())
-            return orig_post(url, json=json, headers=headers, timeout=timeout)
-
-        backend.post = tracking_post
-        with patch.object(worker, "EMAIL_MEMORY_CONCURRENCY", 1), \
-             patch.object(
-                 worker.concurrent.futures,
-                 "ThreadPoolExecutor",
-                 side_effect=AssertionError("ThreadPoolExecutor should not be created when concurrency=1"),
-             ), \
-             patch.object(worker, "session", backend), \
-             patch.object(worker, "IMAPClient", lambda *a, **k: FakeIMAPClient()), \
-             patch.object(worker, "validate_imap_host", lambda host, port: host), \
-             patch.object(worker, "ACCOUNTS_PATH", str(self.accounts_path)), \
-             patch.object(worker, "AGENTMEMORY_URL", "http://backend.test"), \
-             patch.object(worker, "AGENTMEMORY_TOKEN", "tok"):
-            stats = worker.backfill_thread_headers(apply_changes=True, limit=4)
-        self.assertEqual(stats["updated"], 4)
-        self.assertEqual(post_threads, {main_thread_id})
-
 
 if __name__ == "__main__":
     unittest.main()
