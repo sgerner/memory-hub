@@ -418,6 +418,19 @@ class EmailWorkerTests(unittest.TestCase):
         ):
             self.assertIsNone(worker.parse_message_headers(4, bad_data)["rfc822_size"])
 
+    def test_parse_rfc822_email_still_indexes_a_file_named_only_by_its_type(self):
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+
+        msg = MIMEMultipart()
+        part = MIMEText("kept text", "plain")
+        part.add_header("Content-Disposition", "attachment", filename="txt")
+        msg.attach(part)
+
+        parsed = worker._parse_rfc822_email({b"RFC822": msg.as_bytes(), b"INTERNALDATE": "d"}, 50000)
+
+        self.assertIn("--- Attachment Content: txt ---\nkept text", parsed["body"])
+
     def test_parse_rfc822_email_skips_decoding_unindexed_attachments_while_preserving_footer(self):
         from email.message import Message
         from email.mime.application import MIMEApplication
@@ -439,7 +452,7 @@ class EmailWorkerTests(unittest.TestCase):
         indexed_pdf.add_header("Content-Disposition", "attachment", filename="report.pdf")
         msg.attach(indexed_pdf)
 
-        for fname in ("blob.bin", "photo.PNG", "archive.zip", "README", "pdf"):
+        for fname in ("blob.bin", "photo.PNG", "archive.zip", "README"):
             unindexed = MIMEApplication(b"\x00\x01\x02binary-data", _subtype="octet-stream")
             unindexed.add_header("Content-Disposition", "attachment", filename=fname)
             msg.attach(unindexed)
@@ -475,7 +488,7 @@ class EmailWorkerTests(unittest.TestCase):
         self.assertIn("--- Attachment Content: report.pdf ---\nPDF extracted text\n--- End Attachment ---", parsed["body"])
         self.assertTrue(
             parsed["body"].endswith(
-                "\n\nAttachments: notes.TXT, report.pdf, blob.bin, photo.PNG, archive.zip, README, pdf"
+                "\n\nAttachments: notes.TXT, report.pdf, blob.bin, photo.PNG, archive.zip, README"
             )
         )
 

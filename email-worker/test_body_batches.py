@@ -322,14 +322,11 @@ class EmailWorkerTests(unittest.TestCase):
             with patch.object(worker, "IMAPClient", return_value=fake_client), \
                  patch.object(worker, "STATE_PATH", str(state_path)), \
                  patch.object(worker, "save_status"), \
+                 patch.object(worker, "DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES", 10_000_000), \
                  patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
                 self.assertTrue(worker.process_account(
                     {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
-                    {
-                        "batch_size": 200,
-                        "attachment_text_limit": 50000,
-                        "body_fetch_chunk_max_bytes": 10_000_000,
-                    },
+                    {"batch_size": 200, "attachment_text_limit": 50000},
                 ))
             saved_state = json.loads(state_path.read_text())
 
@@ -363,14 +360,11 @@ class EmailWorkerTests(unittest.TestCase):
             with patch.object(worker, "IMAPClient", return_value=fake_client), \
                  patch.object(worker, "STATE_PATH", str(state_path)), \
                  patch.object(worker, "save_status"), \
+                 patch.object(worker, "DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES", 10_000_000), \
                  patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
                 self.assertTrue(worker.process_account(
                     {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
-                    {
-                        "batch_size": 200,
-                        "attachment_text_limit": 50000,
-                        "body_fetch_chunk_max_bytes": 10_000_000,
-                    },
+                    {"batch_size": 200, "attachment_text_limit": 50000},
                 ))
 
         self.assertEqual(
@@ -402,14 +396,11 @@ class EmailWorkerTests(unittest.TestCase):
             with patch.object(worker, "IMAPClient", return_value=fake_client), \
                  patch.object(worker, "STATE_PATH", str(state_path)), \
                  patch.object(worker, "save_status"), \
+                 patch.object(worker, "DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES", 1024), \
                  patch.object(worker, "push_to_memory", side_effect=lambda data: pushed.append(data) or True):
                 self.assertTrue(worker.process_account(
                     {"name": "test", "host": "imap.example.test", "user": "u", "password": "p"},
-                    {
-                        "batch_size": 200,
-                        "attachment_text_limit": 50000,
-                        "body_fetch_chunk_max_bytes": 1024,
-                    },
+                    {"batch_size": 200, "attachment_text_limit": 50000},
                 ))
 
         self.assertEqual([len(uids) for _, uids, _ in fake_client.full_fetches], [20, 5])

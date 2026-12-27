@@ -126,14 +126,6 @@ DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES = _parse_positive_int_env(
 INDEXED_ATTACHMENT_EXTENSIONS = ('txt', 'pdf', 'docx')
 
 
-def _resolve_body_fetch_chunk_max_bytes(settings=None):
-    raw = settings.get("body_fetch_chunk_max_bytes") if isinstance(settings, dict) else None
-    if raw is None:
-        raw = DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES
-    try:
-        return max(1, int(raw))
-    except (TypeError, ValueError):
-        return max(1, int(DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES))
 THREAD_HEADERS_VERSION = 1
 BACKFILL_PAGE_SIZE = 250
 BACKFILL_FETCH_CHUNK_SIZE = 50
@@ -1646,7 +1638,7 @@ def _parse_rfc822_email(msg_data, attachment_text_limit):
                     filename_str = decode_header_value(filename)
                     attachments.append(filename_str)
 
-                    ext = filename_str.lower().rsplit('.', 1)[-1] if '.' in filename_str else ''
+                    ext = filename_str.lower().split('.')[-1]
                     if ext not in INDEXED_ATTACHMENT_EXTENSIONS:
                         continue
 
@@ -2676,7 +2668,6 @@ def process_account(account, settings):
                         # Collect a contiguous chunk of candidates for this folder up to
                         # DEFAULT_BODY_FETCH_CHUNK_SIZE unique body fetches and the configured
                         # RFC822.SIZE byte budget (always allowing at least one message).
-                        chunk_max_bytes = _resolve_body_fetch_chunk_max_bytes(settings)
                         chunk_candidates = []
                         chunk_uids = []
                         chunk_bytes = 0
@@ -2705,21 +2696,12 @@ def process_account(account, settings):
                             if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
                                 break
                             if upcoming_uid not in body_cache:
-                                upcoming_size = upcoming["summary"].get("rfc822_size")
-                                if (
-                                    not isinstance(upcoming_size, int)
-                                    or isinstance(upcoming_size, bool)
-                                    or upcoming_size < 0
-                                ):
-                                    upcoming_size = None
-                                if chunk_uids and (
-                                    chunk_bytes >= chunk_max_bytes
-                                    or (upcoming_size is not None and chunk_bytes + upcoming_size > chunk_max_bytes)
-                                ):
+                                # An unknown size counts as 0, leaving only the count limit.
+                                upcoming_size = upcoming["summary"].get("rfc822_size") or 0
+                                if chunk_uids and chunk_bytes + upcoming_size > DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES:
                                     break
                                 chunk_uids.append(upcoming_uid)
-                                if upcoming_size is not None:
-                                    chunk_bytes += upcoming_size
+                                chunk_bytes += upcoming_size
                             if upcoming_key:
                                 planned_keys.add(upcoming_key)
                             chunk_candidates.append(upcoming)
