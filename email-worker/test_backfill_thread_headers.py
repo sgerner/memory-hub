@@ -828,6 +828,360 @@ class BackfillThreadHeaderTests(unittest.TestCase):
         self.assertGreaterEqual(state["max_in_flight"], 2)
         self.assertEqual(imap_threads, {main_thread_id})
 
+    def _make_legacy_header(self, message_id, subject="Weekly update", sender="sender@example.test"):
+        return (
+            f"Message-ID: <{message_id}>\r\n"
+            f"Subject: {subject}\r\n"
+            f"From: {sender}\r\n"
+            "To: recipient@example.test\r\n"
+            "Date: Thu, 01 Jan 2026 00:00:00 +0000\r\n"
+            "In-Reply-To: <parent@example.test>\r\n"
+            "References: <root@example.test> <parent@example.test>\r\n"
+            "\r\n"
+        ).encode("utf-8")
+
+    def _make_reconciling_imap(
+        self,
+        uid_to_header,
+        mid_to_uids,
+        *,
+        validity=100,
+        reject_or=False,
+        drop_fetch_uids=None,
+        select_validities=None,
+        subject_from_to_uids=None,
+        oversized_or_uids=None,
+    ):
+        drop_set = set(drop_fetch_uids or ())
+        validity_seq = list(select_validities) if select_validities is not None else None
+        sf_map = dict(subject_from_to_uids or {})
+
+        class ReconcilingIMAP(FakeIMAPClient):
+            def __init__(self):
+                super().__init__(validity=validity)
+                self.searches = []
+
+            def select_folder(self, name, readonly=True):
+                self.selects.append((name, readonly))
+                if validity_seq is not None:
+                    val = validity_seq.pop(0) if len(validity_seq) > 1 else validity_seq[0]
+                    return {b"UIDVALIDITY": val}
+                return {b"UIDVALIDITY": self.validity}
+
+            def search(self, criteria):
+                self.searches.append(list(criteria))
+                if reject_or and "OR" in criteria:
+                    raise worker.IMAPClientError("compound OR unsupported")
+                if oversized_or_uids is not None and "OR" in criteria:
+                    return list(oversized_or_uids)
+                uids = []
+                i = 0
+                while i < len(criteria):
+                    token = criteria[i]
+                    if token == "OR":
+                        i += 1
+                        continue
+                    if token == "HEADER" and i + 2 < len(criteria) and criteria[i + 1] == "Message-ID":
+                        raw = criteria[i + 2].strip("<>")
+                        uids.extend(mid_to_uids.get(raw, []))
+                        i += 3
+                        continue
+                    if (
+                        token == "HEADER"
+                        and i + 5 < len(criteria)
+                        and criteria[i + 1] == "Subject"
+                        and criteria[i + 3] == "HEADER"
+                        and criteria[i + 4] == "From"
+                    ):
+                        uids.extend(sf_map.get((criteria[i + 2], criteria[i + 5]), []))
+                        i += 6
+                        continue
+                    i += 1
+                return uids
+
+            def fetch(self, uids, items):
+                self.fetches.append((list(uids), list(items)))
+                return {
+                    uid: {
+                        b"RFC822.HEADER": uid_to_header[uid],
+                        b"INTERNALDATE": "2026-01-01 00:00:00+00:00",
+                    }
+                    for uid in uids
+                    if uid in uid_to_header and uid not in drop_set
+                }
+
+        return ReconcilingIMAP()
+
+    def test_legacy_reconciliation_batches_search_fetch_and_select_per_chunk(self):
+        records = []
+        uid_to_header = {}
+        mid_to_uids = {}
+        for i in range(1, 51):
+            mid = f"legacy-{i}@example.test"
+            live_uid = 1000 + i
+            records.append(make_record(memory_id=i, uid=str(i), uidvalidity="", message_id=mid))
+            uid_to_header[live_uid] = self._make_legacy_header(mid)
+            mid_to_uids[mid] = [live_uid]
+
+        imap = self._make_reconciling_imap(uid_to_header, mid_to_uids, validity=100)
+        stats, backend, _ = self.run_backfill(records, fake_imap=imap, apply_changes=True, limit=50)
+
+        self.assertEqual(stats["updated"], 50)
+        self.assertEqual(stats["skipped"], 0)
+        self.assertEqual(stats["errors"], 0)
+        self.assertEqual(len(backend.posts), 50)
+
+        total_imap_calls = len(imap.selects) + len(imap.searches) + len(imap.fetches)
+        self.assertLessEqual(total_imap_calls, 5)
+        self.assertEqual(len(imap.selects), 2)
+        self.assertEqual(len(imap.searches), 2)
+        self.assertEqual(len(imap.fetches), 1)
+        self.assertTrue(all(readonly for _name, readonly in imap.selects))
+        for _uids, items in imap.fetches:
+            self.assertEqual(items, worker.HEADER_FETCH_ITEMS)
+            self.assertNotIn("RFC822", items)
+        posted_by_id = {p["json"]["id"]: p["json"]["metadata"] for p in backend.posts}
+        self.assertEqual(posted_by_id["1"]["uid"], "1001")
+        self.assertEqual(posted_by_id["1"]["uidvalidity"], "100")
+        self.assertEqual(posted_by_id["50"]["uid"], "1050")
+        self.assertEqual(posted_by_id["50"]["uidvalidity"], "100")
+
+    def test_legacy_reconciliation_falls_back_on_compound_or_error_and_batches_fetch_select(self):
+        records = []
+        uid_to_header = {}
+        mid_to_uids = {}
+        for i in range(1, 31):
+            mid = f"or-fallback-{i}@example.test"
+            live_uid = 2000 + i
+            records.append(make_record(memory_id=i, uid=str(i), uidvalidity="", message_id=mid))
+            uid_to_header[live_uid] = self._make_legacy_header(mid)
+            mid_to_uids[mid] = [live_uid]
+
+        imap = self._make_reconciling_imap(uid_to_header, mid_to_uids, validity=100, reject_or=True)
+        stats, backend, _ = self.run_backfill(records, fake_imap=imap, apply_changes=True, limit=30)
+
+        self.assertEqual(stats["updated"], 30)
+        self.assertEqual(stats["skipped"], 0)
+        self.assertEqual(stats["errors"], 0)
+        self.assertEqual(len(backend.posts), 30)
+        # 2 failed compound OR searches (25 + 5) + 30 per-candidate searches = 32 searches.
+        self.assertEqual(len(imap.searches), 32)
+        # Batched FETCH (1 call for 30 UIDs) and SELECT (initial + post-chunk = 2 calls).
+        self.assertEqual(len(imap.fetches), 1)
+        self.assertEqual(len(imap.selects), 2)
+
+    def test_legacy_reconciliation_isolates_partial_fetch_to_affected_candidate(self):
+        state_file = Path(self.temp_dir.name) / "repair-partial-batch.json"
+        records = [
+            make_record(memory_id=101, uid="1", uidvalidity="", message_id="ok-1@example.test"),
+            make_record(memory_id=102, uid="2", uidvalidity="", message_id="bad-2@example.test"),
+            make_record(memory_id=103, uid="3", uidvalidity="", message_id="ok-3@example.test"),
+        ]
+        uid_to_header = {
+            301: self._make_legacy_header("ok-1@example.test"),
+            302: self._make_legacy_header("bad-2@example.test"),
+            303: self._make_legacy_header("ok-3@example.test"),
+        }
+        mid_to_uids = {
+            "ok-1@example.test": [301],
+            "bad-2@example.test": [302, 399],  # UID 399 missing from fetch
+            "ok-3@example.test": [303],
+        }
+        imap = self._make_reconciling_imap(
+            uid_to_header, mid_to_uids, validity=100, drop_fetch_uids={399},
+        )
+        stats, backend, _ = self.run_backfill(
+            records,
+            fake_imap=imap,
+            apply_changes=True,
+            resume=True,
+            state_file=str(state_file),
+            limit=10,
+        )
+
+        self.assertEqual(stats["updated"], 2)
+        self.assertEqual(stats["skipped"], 1)
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual({p["json"]["id"] for p in backend.posts}, {"101", "103"})
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(saved["pending"], ["102"])
+        self.assertEqual(saved["attempts"], {"102": 1})
+
+    def test_legacy_reconciliation_isolates_parse_error_to_affected_candidate(self):
+        state_file = Path(self.temp_dir.name) / "repair-parse-error.json"
+        records = [
+            make_record(memory_id=201, uid="1", uidvalidity="", message_id="good-1@example.test"),
+            make_record(memory_id=202, uid="2", uidvalidity="", message_id="corrupt-2@example.test"),
+        ]
+        uid_to_header = {
+            401: self._make_legacy_header("good-1@example.test"),
+            402: self._make_legacy_header("corrupt-2@example.test"),
+        }
+        mid_to_uids = {
+            "good-1@example.test": [401],
+            "corrupt-2@example.test": [402],
+        }
+        imap = self._make_reconciling_imap(uid_to_header, mid_to_uids, validity=100)
+        real_parse = worker.parse_message_headers
+
+        def parse_with_error(uid, msg_data):
+            if uid == 402:
+                raise ValueError("malformed header")
+            return real_parse(uid, msg_data)
+
+        with patch.object(worker, "parse_message_headers", side_effect=parse_with_error):
+            stats, backend, _ = self.run_backfill(
+                records,
+                fake_imap=imap,
+                apply_changes=True,
+                resume=True,
+                state_file=str(state_file),
+                limit=10,
+            )
+
+        self.assertEqual(stats["updated"], 1)
+        self.assertEqual(stats["skipped"], 1)
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual([p["json"]["id"] for p in backend.posts], ["201"])
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(saved["pending"], ["202"])
+        self.assertEqual(saved["attempts"], {"202": 1})
+
+    def test_legacy_reconciliation_skips_duplicate_message_id_matches(self):
+        records = [
+            make_record(memory_id=301, uid="1", uidvalidity="", message_id="unique-1@example.test"),
+            make_record(memory_id=302, uid="2", uidvalidity="", message_id="dup-2@example.test"),
+        ]
+        uid_to_header = {
+            501: self._make_legacy_header("unique-1@example.test"),
+            502: self._make_legacy_header("dup-2@example.test"),
+            503: self._make_legacy_header("dup-2@example.test"),
+        }
+        mid_to_uids = {
+            "unique-1@example.test": [501],
+            "dup-2@example.test": [502, 503],
+        }
+        imap = self._make_reconciling_imap(uid_to_header, mid_to_uids, validity=100)
+        stats, backend, _ = self.run_backfill(records, fake_imap=imap, apply_changes=True, limit=10)
+
+        self.assertEqual(stats["updated"], 1)
+        self.assertEqual(stats["skipped"], 1)
+        self.assertEqual(stats["errors"], 0)
+        self.assertEqual([p["json"]["id"] for p in backend.posts], ["301"])
+
+    def test_legacy_reconciliation_defers_chunk_on_uidvalidity_change_without_writes(self):
+        state_file = Path(self.temp_dir.name) / "repair-uidvalidity-change.json"
+        records = [
+            make_record(memory_id=401, uid="1", uidvalidity="", message_id="chg-1@example.test"),
+            make_record(memory_id=402, uid="2", uidvalidity="", message_id="chg-2@example.test"),
+        ]
+        uid_to_header = {
+            601: self._make_legacy_header("chg-1@example.test"),
+            602: self._make_legacy_header("chg-2@example.test"),
+        }
+        mid_to_uids = {
+            "chg-1@example.test": [601],
+            "chg-2@example.test": [602],
+        }
+        # First select returns 100, post-reconciliation select returns 101.
+        imap = self._make_reconciling_imap(
+            uid_to_header, mid_to_uids, select_validities=[100, 101],
+        )
+        stats, backend, _ = self.run_backfill(
+            records,
+            fake_imap=imap,
+            apply_changes=True,
+            resume=True,
+            state_file=str(state_file),
+            limit=10,
+        )
+
+        self.assertEqual(stats["updated"], 0)
+        self.assertEqual(stats["skipped"], 2)
+        self.assertEqual(stats["errors"], 2)
+        self.assertEqual(backend.posts, [])
+        self.assertEqual(len(imap.selects), 2)
+        saved = json.loads(state_file.read_text())
+        self.assertEqual(set(saved["pending"]), {"401", "402"})
+        self.assertNotIn("attempts", saved)
+
+    def test_legacy_reconciliation_falls_back_when_compound_or_exceeds_250_uids(self):
+        records = [
+            make_record(memory_id=501, uid="1", uidvalidity="", message_id="cap-1@example.test"),
+            make_record(memory_id=502, uid="2", uidvalidity="", message_id="cap-2@example.test"),
+        ]
+        uid_to_header = {
+            701: self._make_legacy_header("cap-1@example.test"),
+            702: self._make_legacy_header("cap-2@example.test"),
+        }
+        mid_to_uids = {
+            "cap-1@example.test": [701],
+            "cap-2@example.test": [702],
+        }
+        imap = self._make_reconciling_imap(
+            uid_to_header,
+            mid_to_uids,
+            validity=100,
+            oversized_or_uids=list(range(1, 260)),
+        )
+        stats, backend, _ = self.run_backfill(records, fake_imap=imap, apply_changes=True, limit=10)
+
+        self.assertEqual(stats["updated"], 2)
+        self.assertEqual(stats["skipped"], 0)
+        self.assertEqual(stats["errors"], 0)
+        self.assertEqual(len(imap.searches), 3)  # 1 compound OR (>250) + 2 per-candidate
+        self.assertEqual(len(imap.fetches), 1)
+        self.assertEqual(len(imap.selects), 2)
+
+    def test_legacy_reconciliation_batches_fetch_across_mixed_message_id_and_fingerprint_candidates(self):
+        records = [
+            make_record(memory_id=601, uid="1", uidvalidity="", message_id="mix-1@example.test"),
+            make_record(memory_id=602, uid="2", uidvalidity="", message_id="mix-2@example.test"),
+            make_record(
+                memory_id=603,
+                uid="3",
+                uidvalidity="",
+                message_id="",
+                subject="Fingerprint subject",
+                sender="fp@example.test",
+                date="2026-01-01 00:00:00+00:00",
+            ),
+        ]
+        uid_to_header = {
+            801: self._make_legacy_header("mix-1@example.test"),
+            802: self._make_legacy_header("mix-2@example.test"),
+            803: self._make_legacy_header(
+                "fp-resolved@example.test",
+                subject="Fingerprint subject",
+                sender="fp@example.test",
+            ),
+        }
+        mid_to_uids = {
+            "mix-1@example.test": [801],
+            "mix-2@example.test": [802],
+        }
+        subject_from_to_uids = {
+            ("Fingerprint subject", "fp@example.test"): [803],
+        }
+        imap = self._make_reconciling_imap(
+            uid_to_header,
+            mid_to_uids,
+            validity=100,
+            subject_from_to_uids=subject_from_to_uids,
+        )
+        stats, backend, _ = self.run_backfill(records, fake_imap=imap, apply_changes=True, limit=10)
+
+        self.assertEqual(stats["updated"], 3)
+        self.assertEqual(stats["skipped"], 0)
+        self.assertEqual(stats["errors"], 0)
+        # 1 compound OR search for 601+602, 1 per-candidate search for 603, 1 shared fetch, 2 selects.
+        self.assertEqual(len(imap.searches), 2)
+        self.assertEqual(len(imap.fetches), 1)
+        self.assertEqual(set(imap.fetches[0][0]), {801, 802, 803})
+        self.assertEqual(len(imap.selects), 2)
+        posted_by_id = {p["json"]["id"]: p["json"]["metadata"] for p in backend.posts}
+        self.assertEqual(posted_by_id["603"]["message_id"], "fp-resolved@example.test")
+
 
 if __name__ == "__main__":
     unittest.main()
