@@ -19,7 +19,7 @@ registerHooks({
 
 const root = await mkdtemp(join(tmpdir(), 'memory-hub-provider-test-'));
 process.env.MEMORY_HUB_DATA_DIR = root;
-const { listModels, listProviders, loadConnection, loadPublicConnection, lowestEffort, saveConnection } = await import(
+const { listModels, listProviders, loadCatalog, loadConnection, loadPublicConnection, lowestEffort, saveConnection } = await import(
 	'./enrichment-provider'
 );
 
@@ -113,5 +113,160 @@ describe('enrichment provider', () => {
 		await save({ type: 'chatgpt', model: 'small' });
 		assert.deepEqual(await loadConnection(), { type: 'chatgpt', model: 'small', model_name: 'Small', effort: 'low' });
 		await assert.rejects(save({ type: 'builtin' }), /Choose a provider/);
+	});
+});
+
+describe('loadCatalog', () => {
+	const originalFetch = globalThis.fetch;
+	const originalDateNow = Date.now;
+	const originalConsoleError = console.error;
+
+	after(() => {
+		globalThis.fetch = originalFetch;
+		Date.now = originalDateNow;
+		console.error = originalConsoleError;
+	});
+
+	it('deduplicates concurrent cold-cache failures and retries cleanly', async () => {
+		let fetchCalls = 0;
+		let releaseFetch!: () => void;
+		console.error = () => {};
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			await new Promise<void>((resolve) => {
+				releaseFetch = resolve;
+			});
+			return new Response('upstream error', { status: 503 });
+		}) as typeof fetch;
+
+		try {
+			const pending = Promise.allSettled([loadCatalog(), loadCatalog(), loadCatalog()]);
+			await Promise.resolve();
+			assert.equal(fetchCalls, 1);
+			releaseFetch();
+
+			const results = await pending;
+			assert.equal(fetchCalls, 1);
+			for (const result of results) {
+				assert.equal(result.status, 'rejected');
+				assert.match(String(result.reason), /Could not load the provider list from models\.dev/);
+			}
+
+			// Verify in-flight promise was cleared in finally so the next call retries cleanly.
+			globalThis.fetch = (async () => {
+				fetchCalls += 1;
+				return new Response('still failing', { status: 500 });
+			}) as typeof fetch;
+			await assert.rejects(loadCatalog(), /Could not load the provider list from models\.dev/);
+			assert.equal(fetchCalls, 2);
+		} finally {
+			globalThis.fetch = originalFetch;
+			console.error = originalConsoleError;
+		}
+	});
+
+	it('deduplicates concurrent cold-cache fetches into a single upstream request', async () => {
+		let fetchCalls = 0;
+		let releaseFetch!: () => void;
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			await new Promise<void>((resolve) => {
+				releaseFetch = resolve;
+			});
+			return Response.json(catalog);
+		}) as typeof fetch;
+
+		try {
+			const pending = Promise.all([loadCatalog(), loadCatalog(), loadCatalog(), loadCatalog()]);
+			await Promise.resolve();
+			assert.equal(fetchCalls, 1);
+			releaseFetch();
+
+			const results = await pending;
+			assert.equal(fetchCalls, 1);
+			for (const result of results) {
+				assert.deepEqual(result, catalog);
+			}
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	it('serves warm-cache hits without calling fetch', async () => {
+		let fetchCalls = 0;
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			throw new Error('fetch should not be called on warm cache');
+		}) as typeof fetch;
+
+		try {
+			assert.deepEqual(await loadCatalog(), catalog);
+			assert.equal(fetchCalls, 0);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	it('falls back to stale cache when an expired-cache refresh fails', async () => {
+		const expiredNow = originalDateNow() + 24 * 60 * 60 * 1000 + 1_000;
+		Date.now = () => expiredNow;
+		let fetchCalls = 0;
+		let releaseFetch!: () => void;
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			await new Promise<void>((resolve) => {
+				releaseFetch = resolve;
+			});
+			throw new Error('network down');
+		}) as typeof fetch;
+
+		try {
+			const pending = Promise.all([loadCatalog(), loadCatalog(), loadCatalog()]);
+			await Promise.resolve();
+			assert.equal(fetchCalls, 1);
+			releaseFetch();
+
+			const results = await pending;
+			assert.equal(fetchCalls, 1);
+			for (const result of results) {
+				assert.deepEqual(result, catalog);
+			}
+		} finally {
+			globalThis.fetch = originalFetch;
+			Date.now = originalDateNow;
+		}
+	});
+
+	it('deduplicates concurrent refreshes when cache is expired', async () => {
+		const expiredNow = originalDateNow() + 24 * 60 * 60 * 1000 + 2_000;
+		Date.now = () => expiredNow;
+		const refreshed = {
+			openai: { name: 'OpenAI Refreshed', npm: '@ai-sdk/openai', models: { latest: text } }
+		};
+		let fetchCalls = 0;
+		let releaseFetch!: () => void;
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			await new Promise<void>((resolve) => {
+				releaseFetch = resolve;
+			});
+			return Response.json(refreshed);
+		}) as typeof fetch;
+
+		try {
+			const pending = Promise.all([loadCatalog(), loadCatalog(), loadCatalog()]);
+			await Promise.resolve();
+			assert.equal(fetchCalls, 1);
+			releaseFetch();
+
+			const results = await pending;
+			assert.equal(fetchCalls, 1);
+			for (const result of results) {
+				assert.deepEqual(result, refreshed);
+			}
+		} finally {
+			globalThis.fetch = originalFetch;
+			Date.now = originalDateNow;
+		}
 	});
 });

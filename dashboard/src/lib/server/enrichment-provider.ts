@@ -123,20 +123,27 @@ function usableModels(providerId: string, provider: CatalogProvider) {
 }
 
 let catalogCache: { data: Catalog; expiresAt: number } | null = null;
+let catalogInFlight: Promise<Catalog> | null = null;
 
 export async function loadCatalog(): Promise<Catalog> {
 	if (catalogCache && catalogCache.expiresAt > Date.now()) return catalogCache.data;
-	try {
-		const response = await fetch(CATALOG_URL, { signal: AbortSignal.timeout(20_000) });
-		if (!response.ok) throw new Error(`HTTP ${response.status}`);
-		catalogCache = { data: (await response.json()) as Catalog, expiresAt: Date.now() + CATALOG_TTL_MS };
-		return catalogCache.data;
-	} catch (error) {
-		// An old list is better than none.
-		if (catalogCache) return catalogCache.data;
-		console.error('Could not load models.dev:', error);
-		throw new Error('Could not load the provider list from models.dev. Try again shortly.');
-	}
+	if (catalogInFlight) return catalogInFlight;
+	catalogInFlight = (async () => {
+		try {
+			const response = await fetch(CATALOG_URL, { signal: AbortSignal.timeout(20_000) });
+			if (!response.ok) throw new Error(`HTTP ${response.status}`);
+			catalogCache = { data: (await response.json()) as Catalog, expiresAt: Date.now() + CATALOG_TTL_MS };
+			return catalogCache.data;
+		} catch (error) {
+			// An old list is better than none.
+			if (catalogCache) return catalogCache.data;
+			console.error('Could not load models.dev:', error);
+			throw new Error('Could not load the provider list from models.dev. Try again shortly.');
+		} finally {
+			catalogInFlight = null;
+		}
+	})();
+	return catalogInFlight;
 }
 
 export function listProviders(catalog: Catalog) {
