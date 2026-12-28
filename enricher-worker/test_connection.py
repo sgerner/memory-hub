@@ -204,9 +204,286 @@ def test_pause_backs_off_and_starts_over_for_a_new_provider():
 
 def test_pause_gives_up_on_a_note_the_provider_keeps_rejecting():
     pause = provider.Pause()
-    for _ in range(3):
+    pause.use(API)
+    for attempt in range(1, 4):
         pause.failed(provider.ProviderError("too long", record=True), ("code", 1))
+        assert pause.record_failures[("code", 1)] == attempt
+        assert not pause.active()
+        assert pause.failures == 0
+        assert pause.error == ""
     assert pause.gave_up_on(("code", 1)) and not pause.gave_up_on(("code", 2))
+    # Switching provider or model clears record_failures so skipped notes retry automatically.
+    pause.use({**API, "model": "larger"})
+    assert not pause.gave_up_on(("code", 1))
+
+
+def test_batch_isolates_record_errors_and_finishes_healthy_siblings():
+    async def run():
+        runtime = enricher.WorkerRuntime()
+        pending = [
+            {"id": 1, "category": "documents", "content": "poison note", "metadata": {}},
+            {"id": 2, "category": "documents", "content": "healthy alpha", "metadata": {}},
+            {"id": 3, "category": "documents", "content": "healthy beta", "metadata": {}},
+        ]
+
+        async def fake_complete(_session, _codex, _connection, _system, user):
+            if "poison note" in user:
+                raise provider.ProviderError("HTTP 413: Payload too large", record=True)
+            return '{"title": "T", "summary": "S"}'
+
+        statuses = []
+        with (
+            patch.object(provider, "load_connection", return_value=API),
+            patch.object(provider, "complete", side_effect=fake_complete),
+            patch.object(enricher, "fetch_pending_memories", AsyncMock(return_value=pending)),
+            patch.object(enricher, "update_memory", AsyncMock(return_value=True)) as update,
+            patch.object(enricher, "save_status", side_effect=statuses.append),
+        ):
+            processed = await enricher.enrich_batch(runtime)
+            await runtime.close()
+            return processed, runtime.pause, update, statuses[-1]
+
+    processed, pause, update, status = asyncio.run(run())
+    assert processed is True
+    assert update.await_count == 2
+    assert sorted(call.args[1] for call in update.await_args_list) == [2, 3]
+    assert not pause.active()
+    assert pause.failures == 0
+    assert pause.record_failures == {("documents", 1): 1}
+    assert status["status"] == "idle"
+    assert status["items_processed"] == 2
+    assert status["items_remaining"] == 0
+
+
+def test_batch_cancels_siblings_and_defers_on_provider_error():
+    async def run():
+        runtime = enricher.WorkerRuntime()
+        sibling_started = asyncio.Event()
+        never_set = asyncio.Event()
+        cancelled = []
+        pending = [
+            {"id": 1, "category": "documents", "content": "fails provider", "metadata": {}},
+            {"id": 2, "category": "documents", "content": "in flight sibling", "metadata": {}},
+        ]
+
+        async def fake_complete(_session, _codex, _connection, _system, user):
+            if "in flight sibling" in user:
+                sibling_started.set()
+                try:
+                    await never_set.wait()
+                except asyncio.CancelledError:
+                    cancelled.append(2)
+                    raise
+            await sibling_started.wait()
+            raise provider.ProviderError("HTTP 429: Rate limited", retry_after=120, record=False)
+
+        statuses = []
+        with (
+            patch.object(provider, "load_connection", return_value=API),
+            patch.object(provider, "complete", side_effect=fake_complete),
+            patch.object(enricher, "fetch_pending_memories", AsyncMock(return_value=pending)),
+            patch.object(enricher, "update_memory", AsyncMock(return_value=True)) as update,
+            patch.object(enricher, "save_status", side_effect=statuses.append),
+        ):
+            processed = await enricher.enrich_batch(runtime)
+            await runtime.close()
+            return processed, runtime.pause, update, cancelled, statuses[-1]
+
+    processed, pause, update, cancelled, status = asyncio.run(run())
+    assert processed is False
+    assert cancelled == [2]
+    assert update.await_count == 0
+    assert pause.active()
+    assert pause.failures == 1
+    assert status["status"] == "deferred"
+    assert status["last_error"] == "HTTP 429: Rate limited"
+
+
+def test_fetch_pending_paginates_past_given_up_records():
+    class _FakeResp:
+        def __init__(self, memories):
+            self.status = 200
+            self._memories = memories
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def json(self):
+            return {"success": True, "memories": self._memories}
+
+    class _FakeSession:
+        def __init__(self, pages):
+            self.pages = pages
+            self.calls = []
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            self.calls.append((url, dict(params or {})))
+            before_id = params.get("before_id")
+            return _FakeResp(self.pages.get(before_id, []))
+
+    pause = provider.Pause()
+    for bad_id in (200, 199, 198):
+        for _ in range(provider.MAX_RECORD_FAILURES):
+            pause.failed(provider.ProviderError("HTTP 400: rejected", record=True), ("documents", bad_id))
+
+    pages = {
+        None: [
+            {"id": 200, "document": "poison 1", "metadata": {}},
+            {"id": 199, "document": "poison 2", "metadata": {}},
+            {"id": 198, "document": "poison 3", "metadata": {}},
+        ],
+        198: [
+            {"id": 197, "document": "healthy 1", "metadata": {}},
+            {"id": 196, "document": "healthy 2", "metadata": {}},
+        ],
+    }
+    session = _FakeSession(pages)
+    settings = {"enrich_categories": ["documents"], "batch_size": 3, "text_limit": 8000}
+
+    pending = asyncio.run(enricher.fetch_pending_memories(session, settings, should_skip=pause.gave_up_on))
+
+    assert [item["id"] for item in pending] == [197, 196]
+    assert len(session.calls) == 2
+    assert "before_id" not in session.calls[0][1]
+    assert session.calls[1][1]["before_id"] == 198
+
+
+def test_fetch_pending_respects_max_scan_pages_cap():
+    class _FakeResp:
+        def __init__(self, memories):
+            self.status = 200
+            self._memories = memories
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def json(self):
+            return {"success": True, "memories": self._memories}
+
+    class _FakeSession:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            self.calls += 1
+            start = 1000 - (self.calls - 1) * 2
+            return _FakeResp([
+                {"id": start, "document": "poison", "metadata": {}},
+                {"id": start - 1, "document": "poison", "metadata": {}},
+            ])
+
+    session = _FakeSession()
+    settings = {"enrich_categories": ["documents"], "batch_size": 2, "text_limit": 8000}
+
+    pending = asyncio.run(
+        enricher._fetch_pending_memories_for_category(
+            session,
+            "documents",
+            settings,
+            batch_target=2,
+            page_size=2,
+            headers={},
+            should_skip=lambda _key: True,
+            max_pages=3,
+        )
+    )
+
+    assert pending == []
+    assert session.calls == 3
+
+
+def test_enrich_batch_paginates_past_100_poison_rows_and_retries_on_model_switch():
+    class _FakeResp:
+        def __init__(self, memories):
+            self.status = 200
+            self._memories = memories
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def json(self):
+            return {"success": True, "memories": self._memories}
+
+    async def run():
+        # 100 poison rows (ids 102..3) ahead of 2 healthy rows (ids 2, 1) in id DESC order.
+        rows = [
+            {"id": i, "document": f"poison {i}", "metadata": {}}
+            for i in range(102, 2, -1)
+        ] + [
+            {"id": 2, "document": "healthy 2", "metadata": {}},
+            {"id": 1, "document": "healthy 1", "metadata": {}},
+        ]
+        enriched_ids = set()
+
+        class _FakeSession:
+            closed = False
+
+            def get(self, _url, params=None, headers=None, timeout=None):
+                before_id = params.get("before_id")
+                limit = int(params.get("limit", 100))
+                page = [
+                    row
+                    for row in rows
+                    if row["id"] not in enriched_ids
+                    and (before_id is None or row["id"] < int(before_id))
+                ][:limit]
+                return _FakeResp(page)
+
+            async def close(self):
+                self.closed = True
+
+        active_model = {"connection": API}
+
+        async def fake_complete(_session, _codex, connection, _system, user):
+            if connection["model"] == "m" and "poison " in user:
+                raise provider.ProviderError("HTTP 422: Policy rejected", record=True)
+            return '{"title": "T", "summary": "S"}'
+
+        async def fake_update(_session, memory_id, *_args, **_kwargs):
+            enriched_ids.add(memory_id)
+            return True
+
+        runtime = enricher.WorkerRuntime()
+        fake_session = _FakeSession()
+        settings = {"enrich_categories": ["documents"], "batch_size": 100, "sleep_interval": 10, "text_limit": 8000, "email_strategy": "all", "email_max_chars": 1500, "email_require_no_attachments": True}
+
+        with (
+            patch.object(provider, "load_connection", side_effect=lambda: active_model["connection"]),
+            patch.object(provider, "complete", side_effect=fake_complete),
+            patch.object(enricher, "load_settings", return_value=settings),
+            patch.object(runtime, "ensure_session", AsyncMock(return_value=fake_session)),
+            patch.object(enricher, "update_memory", side_effect=fake_update),
+            patch.object(enricher, "save_status"),
+        ):
+            # 3 cycles exhaust MAX_RECORD_FAILURES on all 100 poison rows without activating global Pause.
+            for _ in range(provider.MAX_RECORD_FAILURES):
+                await enricher.enrich_batch(runtime)
+                assert not runtime.pause.active()
+                assert runtime.pause.failures == 0
+
+            # Cycle 4 paginates past all 100 given-up poison rows and enriches healthy rows 2 and 1.
+            await enricher.enrich_batch(runtime)
+            after_skip_ids = set(enriched_ids)
+
+            # Switching to a larger model clears record_failures and automatically retries poison rows.
+            active_model["connection"] = {**API, "model": "larger"}
+            await enricher.enrich_batch(runtime)
+            after_switch_ids = set(enriched_ids)
+
+        return after_skip_ids, after_switch_ids
+
+    after_skip_ids, after_switch_ids = asyncio.run(run())
+    assert after_skip_ids == {1, 2}
+    assert len(after_switch_ids) == 102
 
 
 def run_batch(complete, chosen=API):

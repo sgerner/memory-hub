@@ -67,7 +67,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         fetch_sessions = []
         process_records = []
 
-        async def fake_fetch(session, settings):
+        async def fake_fetch(session, settings, **_kwargs):
             fetch_sessions.append((session, session.closed))
             batch_idx = len(fetch_sessions)
             return [{"id": batch_idx, "category": "emails", "content": f"body {batch_idx}", "metadata": {}}]
@@ -140,7 +140,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         item2_started = asyncio.Event()
         never_set = asyncio.Event()
 
-        async def fake_fetch(session, settings):
+        async def fake_fetch(session, settings, **_kwargs):
             nonlocal cycle
             cycle += 1
             if cycle == 1:
@@ -196,7 +196,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
         item_cancelled = asyncio.Event()
 
-        async def fake_fetch(session, settings):
+        async def fake_fetch(session, settings, **_kwargs):
             return [{"id": 1, "category": "emails", "content": "a", "metadata": {}}]
 
         async def fake_process_item(session, semaphore, item, *args):

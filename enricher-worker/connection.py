@@ -123,9 +123,14 @@ class Pause:
         self.until, self.error, self.failures = 0.0, "", 0
 
     def failed(self, error, record_key):
-        self.error = str(error)
         if error.record:
+            # Keep skips in memory (leaving needs_enrichment=true in Postgres) so provider/model
+            # switches automatically retry via Pause.use(). Tradeoff: embedding-worker's
+            # enrichment_filter_sql keeps skipped rows out of vector indexing until a provider
+            # succeeds, and worker restarts retry each poison row up to MAX_RECORD_FAILURES times.
             self.record_failures[record_key] = self.record_failures.get(record_key, 0) + 1
+            return
+        self.error = str(error)
         # Calls run side by side, so one outage fails several of them at once.
         if self.active():
             return
