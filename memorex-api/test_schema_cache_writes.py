@@ -34,10 +34,12 @@ class SchemaCacheWriteTests(unittest.TestCase):
     def setUp(self):
         with api.schema_cache_lock:
             api.schema_cache.clear()
+            api.lexical_index_mode_cache.clear()
 
     def tearDown(self):
         with api.schema_cache_lock:
             api.schema_cache.clear()
+            api.lexical_index_mode_cache.clear()
 
     def test_steady_state_remember_skips_ddl_and_preserves_cache(self):
         initial_cols = BASE_AND_CONTROL_COLS | {"source", "topic"}
@@ -539,6 +541,124 @@ class SchemaCacheWriteTests(unittest.TestCase):
         self.assertTrue(all("'custom_notes'" in sqls[i] for i in triggers))
         self.assertEqual(len(backfill), 1)
         self.assertGreater(backfill[0], triggers[-1])
+
+    def test_new_lexical_category_table_creates_gin_index_and_marks_cache_ready(self):
+        conn, cursor = _make_mock_conn()
+        executed = []
+        last_sql = {"text": ""}
+
+        def execute_side_effect(sql, params=None):
+            executed.append((sql, params))
+            last_sql["text"] = sql
+
+        def fetchone_side_effect():
+            sql = last_sql["text"]
+            if "to_regclass" in sql:
+                return {"table_ref": None}
+            return None
+
+        cursor.execute.side_effect = execute_side_effect
+        cursor.fetchone.side_effect = fetchone_side_effect
+        cursor.fetchall.return_value = [
+            {"column_name": col} for col in (api.BASE_TABLE_COLUMNS | {"document_tsv"})
+        ]
+
+        api._ensure_table(conn, "agent", {"source": "cli"})
+
+        sqls = [sql for sql, _ in executed]
+        self.assertEqual(sqls[0], "SET LOCAL lock_timeout = '1s'")
+        self.assertIn("to_regclass", sqls[1])
+        self.assertTrue(
+            any(
+                "CREATE INDEX IF NOT EXISTS memory_agent_document_tsv_gin_idx ON memory_agent USING gin (document_tsv)"
+                in sql
+                for sql in sqls
+            )
+        )
+        self.assertEqual(conn.commit.call_count, 1)
+
+        with api.schema_cache_lock:
+            cached_cols, lexical_ready = api.schema_cache["memory_agent"]
+            lexical_mode = api.lexical_index_mode_cache.get("memory_agent")
+        self.assertIn("document_tsv", cached_cols)
+        self.assertTrue(lexical_ready)
+        self.assertEqual(lexical_mode, "document_tsv")
+
+        search_cur = MagicMock()
+        meta_cols, meta_lexical_ready = api.table_search_metadata(search_cur, "memory_agent")
+        self.assertEqual(search_cur.execute.call_count, 0)
+        self.assertTrue(meta_lexical_ready)
+        self.assertTrue(api._use_document_tsv_lexical_query("memory_agent", meta_cols))
+
+        plan = api._build_category_search_plan(
+            category="agent",
+            table_name="memory_agent",
+            existing_cols=meta_cols,
+            lexical_ready=meta_lexical_ready,
+            query_text="deployment rollback",
+            emb_str="",
+            limit=10,
+            metadata=None,
+        )
+        self.assertTrue(plan.run_lexical)
+        self.assertIsNotNone(plan.lexical_query)
+        self.assertIn("t.document_tsv @@ q", plan.lexical_query)
+
+    def test_new_non_lexical_category_skips_gin_index_and_keeps_lexical_not_ready(self):
+        conn, cursor = _make_mock_conn()
+        cursor.fetchall.return_value = [{"column_name": col} for col in api.BASE_TABLE_COLUMNS]
+        cursor.fetchone.return_value = None
+
+        with patch.object(api, "LEXICAL_INDEX_CATEGORIES", api.LEXICAL_INDEX_CATEGORIES - {"agent"}):
+            api._ensure_table(conn, "agent", {"source": "cli"})
+
+        sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertFalse(any("SELECT to_regclass" in sql for sql in sqls))
+        self.assertFalse(any("CREATE INDEX" in sql for sql in sqls))
+        self.assertFalse(any("document_tsv" in sql for sql in sqls))
+        self.assertEqual(conn.commit.call_count, 1)
+
+        with api.schema_cache_lock:
+            cached_cols, lexical_ready = api.schema_cache["memory_agent"]
+            lexical_mode = api.lexical_index_mode_cache.get("memory_agent")
+        self.assertNotIn("document_tsv", cached_cols)
+        self.assertFalse(lexical_ready)
+        self.assertIsNone(lexical_mode)
+
+    def test_existing_lexical_table_column_addition_skips_synchronous_gin_index(self):
+        initial_cols = BASE_AND_CONTROL_COLS | {"document_tsv", "source"}
+        with api.schema_cache_lock:
+            api.schema_cache["memory_agent"] = (set(initial_cols), False)
+
+        conn, cursor = _make_mock_conn()
+        last_sql = {"text": ""}
+
+        def execute_side_effect(sql, params=None):
+            last_sql["text"] = sql
+
+        def fetchone_side_effect():
+            if "to_regclass" in last_sql["text"]:
+                return {"table_ref": "memory_agent"}
+            return None
+
+        cursor.execute.side_effect = execute_side_effect
+        cursor.fetchone.side_effect = fetchone_side_effect
+        cursor.fetchall.return_value = [{"column_name": col} for col in initial_cols]
+
+        api._ensure_table(conn, "agent", {"source": "cli", "priority": "high"})
+
+        sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertTrue(any("to_regclass" in sql for sql in sqls))
+        self.assertTrue(any("ALTER TABLE memory_agent ADD COLUMN IF NOT EXISTS priority TEXT" in sql for sql in sqls))
+        self.assertFalse(any("CREATE INDEX" in sql for sql in sqls))
+        self.assertEqual(conn.commit.call_count, 1)
+
+        with api.schema_cache_lock:
+            cached_cols, lexical_ready = api.schema_cache["memory_agent"]
+            lexical_mode = api.lexical_index_mode_cache.get("memory_agent")
+        self.assertIn("priority", cached_cols)
+        self.assertFalse(lexical_ready)
+        self.assertIsNone(lexical_mode)
 
 
 def _legacy_ensure_table(conn, category: str, metadata):

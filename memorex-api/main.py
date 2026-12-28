@@ -3936,6 +3936,21 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
     with conn.cursor() as cur:
         # A queued ALTER behind pg_dump would also block subsequent readers.
         cur.execute("SET LOCAL lock_timeout = '1s'")
+        is_new_table = False
+        if category in LEXICAL_INDEX_CATEGORIES:
+            cur.execute("SELECT to_regclass(%s) AS table_ref", (table_name,))
+            reg_row = cur.fetchone()
+            if isinstance(reg_row, dict):
+                table_ref = (
+                    reg_row.get("table_ref")
+                    if "table_ref" in reg_row
+                    else reg_row.get("to_regclass")
+                )
+            elif reg_row is not None and hasattr(reg_row, "get"):
+                table_ref = reg_row.get("table_ref")
+            else:
+                table_ref = None
+            is_new_table = not bool(table_ref)
         # Create table if not exists
         document_tsv_ddl = (
             f",\n                document_tsv tsvector GENERATED ALWAYS AS "
@@ -3969,13 +3984,24 @@ def _ensure_table(conn, category: str, metadata: Dict[str, Any]):
                 cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {safe_key} TEXT")
                 existing_cols.add(safe_key)
 
+        created_lexical_index = False
+        if is_new_table and category in LEXICAL_INDEX_CATEGORIES and "document_tsv" in existing_cols:
+            lexical_index_name = f"{table_name}_document_tsv_gin_idx"
+            cur.execute(
+                f"CREATE INDEX IF NOT EXISTS {lexical_index_name} "
+                f"ON {table_name} USING gin (document_tsv)"
+            )
+            created_lexical_index = True
+
         _ensure_outbox_trigger(cur, category, table_name)
     conn.commit()
     with schema_cache_lock:
         prior = schema_cache.get(table_name)
         prior_cols = prior[0] if prior else set()
-        lexical_ready = prior[1] if prior else False
+        lexical_ready = True if created_lexical_index else (prior[1] if prior else False)
         schema_cache[table_name] = (set(prior_cols) | set(existing_cols), lexical_ready)
+        if created_lexical_index:
+            lexical_index_mode_cache[table_name] = "document_tsv"
 
 def sanitize(val):
     if val is None: return None
