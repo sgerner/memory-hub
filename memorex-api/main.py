@@ -6124,11 +6124,11 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                     with conn.cursor() as cur:
                         if blocked_mutation is not None:
                             cols = existing_columns(cur, table_name)
-                            if "superseded_by_id" in cols:
-                                select_cols = (
-                                    "superseded_by_category, superseded_by_id"
-                                    if "superseded_by_category" in cols
-                                    else "superseded_by_id"
+                            if "superseded_by_id" in cols or "lifecycle_status" in cols:
+                                select_cols = ", ".join(
+                                    col
+                                    for col in ("superseded_by_category", "superseded_by_id", "lifecycle_status")
+                                    if col in cols
                                 )
                                 cur.execute(
                                     f"SELECT {select_cols} FROM {table_name} WHERE id = %s FOR UPDATE",
@@ -6140,18 +6140,28 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
                                         raise HTTPException(409, "Mailbox identity changed")
                                     raise HTTPException(status_code=404, detail="Memory not found")
                                 existing_superseded_by_id = str(lock_row.get("superseded_by_id") or "").strip()
-                                if existing_superseded_by_id:
-                                    existing_superseded_by_category = (
-                                        str(lock_row.get("superseded_by_category") or "").strip()
-                                        or data.category
-                                    )
-                                    raise HTTPException(
-                                        status_code=409,
-                                        detail=(
+                                existing_lifecycle_status = (
+                                    str(lock_row.get("lifecycle_status") or "").strip().lower()
+                                )
+                                if existing_superseded_by_id or existing_lifecycle_status == "superseded":
+                                    if existing_superseded_by_id:
+                                        existing_superseded_by_category = (
+                                            str(lock_row.get("superseded_by_category") or "").strip()
+                                            or data.category
+                                        )
+                                        detail = (
                                             f"Memory {data.category}/{data.id} has already been superseded by "
                                             f"{existing_superseded_by_category}/{existing_superseded_by_id} "
                                             f"and {_SUPERSEDED_MUTATION_ACTIONS[blocked_mutation]}"
-                                        ),
+                                        )
+                                    else:
+                                        detail = (
+                                            f"Memory {data.category}/{data.id} has already been superseded "
+                                            f"and {_SUPERSEDED_MUTATION_ACTIONS[blocked_mutation]}"
+                                        )
+                                    raise HTTPException(
+                                        status_code=409,
+                                        detail=detail,
                                     )
                         cur.execute(f"UPDATE {table_name} SET {set_sql} WHERE id = %s{guard}", set_vals)
                         if cur.rowcount == 0 and data.expected_mail is not None:
@@ -6348,24 +6358,29 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                     raise HTTPException(status_code=404, detail="Memory not found")
 
                 cur.execute(
-                    f"SELECT superseded_by_category, superseded_by_id FROM {prev_table_name} WHERE id = %s FOR UPDATE",
+                    f"SELECT superseded_by_category, superseded_by_id, lifecycle_status FROM {prev_table_name} WHERE id = %s FOR UPDATE",
                     (previous_id,),
                 )
                 prev_lock_row = cur.fetchone()
                 if not prev_lock_row:
                     raise HTTPException(status_code=404, detail="Memory not found")
                 existing_superseded_by_id = str(prev_lock_row.get("superseded_by_id") or "").strip()
-                if existing_superseded_by_id:
-                    existing_superseded_by_category = (
-                        str(prev_lock_row.get("superseded_by_category") or "").strip()
-                        or data.previous_category
-                    )
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
+                existing_lifecycle_status = str(prev_lock_row.get("lifecycle_status") or "").strip().lower()
+                if existing_superseded_by_id or existing_lifecycle_status == "superseded":
+                    if existing_superseded_by_id:
+                        existing_superseded_by_category = (
+                            str(prev_lock_row.get("superseded_by_category") or "").strip()
+                            or data.previous_category
+                        )
+                        detail = (
                             f"Memory {data.previous_category}/{data.previous_id} has already been superseded by "
                             f"{existing_superseded_by_category}/{existing_superseded_by_id}"
-                        ),
+                        )
+                    else:
+                        detail = f"Memory {data.previous_category}/{data.previous_id} has already been superseded"
+                    raise HTTPException(
+                        status_code=409,
+                        detail=detail,
                     )
 
                 cur.execute(f"UPDATE {prev_table_name} SET {set_sql} WHERE id = %s", set_vals)

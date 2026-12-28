@@ -227,13 +227,14 @@ class EmailIdentityTests(unittest.TestCase):
                     self._one = {"to_regclass": "memory_emails"}
                 elif "pg_advisory_xact_lock" in normalized:
                     locks.append(params[0])
-                elif normalized.startswith("SELECT superseded_by_category, superseded_by_id FROM memory_emails WHERE id = %s FOR UPDATE"):
+                elif normalized.startswith("SELECT superseded_by_category, superseded_by_id, lifecycle_status FROM memory_emails WHERE id = %s FOR UPDATE"):
                     row_id = params[0]
                     match = next((r for r in rows if r["id"] == row_id), None)
                     if match is not None:
                         self._one = {
                             "superseded_by_category": match.get("superseded_by_category"),
                             "superseded_by_id": match.get("superseded_by_id"),
+                            "lifecycle_status": match.get("lifecycle_status"),
                         }
                         self.rowcount = 1
                 elif normalized.startswith("SELECT id FROM memory_emails WHERE account = %s AND lower(btrim(coalesce(message_id, ''), ' <>')) = %s"):
