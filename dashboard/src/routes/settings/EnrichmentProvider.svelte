@@ -53,12 +53,13 @@
 	async function loadProviders() {
 		if (providers.length > 0) return;
 		loadError = '';
+		const modelsPromise = providerId ? loadModels() : null;
 		try {
 			providers = await getJson<Provider[]>('');
-			if (providerId) await loadModels();
 		} catch (error) {
 			loadError = error instanceof Error ? error.message : 'Could not load providers.';
 		}
+		await modelsPromise;
 	}
 
 	async function loadModels() {
