@@ -300,6 +300,91 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 				`Vault Explorer entry "${entryName}" must have aria-label="Select ${entryName}"`
 			);
 		}
+
+		// 5. Enrichment Provider #api-key omits aria-describedby and #api-key-detail when no saved key exists.
+		const apiKeyNoSavedMatch = html.match(/<input\b[^>]*\bid="api-key"[^>]*>/);
+		assert.ok(apiKeyNoSavedMatch, 'expected #api-key input on /settings');
+		assert.ok(
+			!/\baria-describedby=/i.test(apiKeyNoSavedMatch[0]),
+			'#api-key must omit aria-describedby when no saved API key exists'
+		);
+		assert.ok(
+			!html.includes('id="api-key-detail"'),
+			'#api-key-detail helper paragraph must not render when no saved API key exists'
+		);
+	} finally {
+		proc.kill('SIGTERM');
+		await new Promise((resolve) => proc.once('exit', resolve));
+		await rm(tempRoot, { recursive: true, force: true });
+	}
+});
+
+test('GET /settings renders persistent helper text and aria-describedby for #api-key when a saved key exists', async () => {
+	const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-settings-saved-key-a11y-'));
+	const dataDir = path.join(tempRoot, 'data');
+	await mkdir(path.join(dataDir, 'settings'), { recursive: true });
+
+	await writeFile(
+		path.join(dataDir, 'settings', 'enrichment-provider.json'),
+		JSON.stringify(
+			{
+				type: 'api_key',
+				provider: 'openai',
+				provider_name: 'OpenAI',
+				model: 'gpt-4o-mini',
+				model_name: 'GPT-4o mini',
+				protocol: 'responses',
+				base_url: 'https://api.openai.com/v1',
+				api_key: 'sk-test-saved-key'
+			},
+			null,
+			2
+		)
+	);
+
+	const port = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const proc = spawn(process.execPath, [serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_HUB_DATA_DIR: dataDir,
+			MEMORY_DASHBOARD_PASSWORD: PASSWORD
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+
+	let stderr = '';
+	proc.stderr.on('data', (chunk) => {
+		stderr += String(chunk);
+	});
+
+	try {
+		await waitForServer(baseUrl, proc);
+
+		const htmlRes = await fetch(`${baseUrl}/settings`, { headers: { authorization: authHeader } });
+		assert.equal(htmlRes.status, 200, `Expected 200 from /settings; stderr=${stderr}`);
+		const html = await htmlRes.text();
+
+		const apiKeyMatch = html.match(/<input\b[^>]*\bid="api-key"[^>]*>/);
+		assert.ok(apiKeyMatch, 'expected #api-key input on /settings');
+		assert.match(
+			apiKeyMatch[0],
+			/\baria-describedby="api-key-detail"/,
+			'#api-key must set aria-describedby="api-key-detail" when a saved key exists'
+		);
+		assert.ok(
+			!/\bplaceholder=/i.test(apiKeyMatch[0]),
+			'#api-key must not duplicate the saved-key instruction in placeholder'
+		);
+		assert.match(
+			html,
+			/<p\b[^>]*\bid="api-key-detail"[^>]*>\s*Leave blank to keep the saved key\.\s*<\/p>/,
+			'expected persistent #api-key-detail helper text when a saved key exists'
+		);
 	} finally {
 		proc.kill('SIGTERM');
 		await new Promise((resolve) => proc.once('exit', resolve));

@@ -266,10 +266,23 @@ test('ARIA labels and toggle attributes comply with WCAG 2.2 SC 2.5.3 and 4.1.2 
 			'unflagged message renders Flag button without aria-pressed'
 		);
 
-		// 2. /: memory entry links omit aria-label and expose full document text in both Recent memories and Recall results.
+		// 2. /: #query-project exposes a visible Project label without a conflicting aria-label,
+		// and memory entry links omit aria-label and expose full document text in both Recent memories and Recall results.
 		const homeRes = await fetch(`${baseUrl}/`, { headers: { authorization: authHeader } });
 		assert.equal(homeRes.status, 200, `GET / failed; stderr=${stderr}`);
 		const homeHtml = await homeRes.text();
+
+		assert.match(
+			homeHtml,
+			/<label\b[^>]*\bfor="query-project"[^>]*>\s*Project\s*<\/label>/,
+			'recall #query-project input must have an explicit visible <label for="query-project">Project</label>'
+		);
+		const queryProjectMatch = homeHtml.match(/<input\b[^>]*\bid="query-project"[^>]*>/);
+		assert.ok(queryProjectMatch, 'expected #query-project input on /');
+		assert.ok(
+			!/\baria-label=/i.test(queryProjectMatch[0]),
+			'#query-project must omit aria-label="Project filter" so its accessible name matches the visible Project label'
+		);
 
 		assert.ok(!homeHtml.includes('Read source:'), 'home memory link must not render truncated "Read source:" aria-label');
 		const recentLinkMatch = homeHtml.match(/<a\b[^>]*href="\/memories\/agent\/mem-long"[^>]*>([\s\S]*?)<\/a>/);
