@@ -5,6 +5,169 @@ import { sanitizeRelativePath } from './memory-hub';
 
 export const DEFAULT_BROWSE_LIMIT = 100;
 export const MAX_BROWSE_LIMIT = 200;
+export const DIRECTORY_CACHE_TTL_MS = 30_000;
+export const DIRECTORY_CACHE_MAX_DIRS = 32;
+export const DIRECTORY_CACHE_MAX_ENTRIES = 200_000;
+
+const directoryNameCollator = new Intl.Collator();
+
+export type DirectoryStatFingerprint = {
+	mtimeMs: number;
+	ctimeMs: number;
+	ino: number;
+};
+
+type DirectoryCacheEntry = {
+	names: readonly string[];
+	fingerprint: DirectoryStatFingerprint;
+	cachedAt: number;
+};
+
+type InFlightScan = {
+	fingerprint: DirectoryStatFingerprint;
+	promise: Promise<readonly string[]>;
+};
+
+export type DirectoryCacheStats = {
+	dirCount: number;
+	entryCount: number;
+	keys: string[];
+};
+
+export type DirectoryListingCache = {
+	getOrLoad(realTarget: string, fingerprint: DirectoryStatFingerprint): Promise<readonly string[]>;
+	clear(): void;
+	getStats(): DirectoryCacheStats;
+};
+
+export type DirectoryCacheOptions = {
+	maxDirs?: number;
+	maxEntries?: number;
+	ttlMs?: number;
+	now?: () => number;
+	readDirectoryNames?: (realTarget: string) => Promise<string[]>;
+};
+
+function fingerprintsMatch(left: DirectoryStatFingerprint, right: DirectoryStatFingerprint): boolean {
+	return left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs && left.ino === right.ino;
+}
+
+export async function readSortedSubdirectoryNames(realTarget: string): Promise<string[]> {
+	const entries = await readdir(realTarget, { withFileTypes: true });
+	return entries
+		.filter((entry) => entry.isDirectory())
+		.map((entry) => entry.name)
+		.sort(directoryNameCollator.compare);
+}
+
+export function createDirectoryListingCache(options: DirectoryCacheOptions = {}): DirectoryListingCache {
+	const maxDirs = options.maxDirs ?? DIRECTORY_CACHE_MAX_DIRS;
+	const maxEntries = options.maxEntries ?? DIRECTORY_CACHE_MAX_ENTRIES;
+	const ttlMs = options.ttlMs ?? DIRECTORY_CACHE_TTL_MS;
+	const now = options.now ?? Date.now;
+	const readDirectoryNames = options.readDirectoryNames ?? readSortedSubdirectoryNames;
+
+	const entries = new Map<string, DirectoryCacheEntry>();
+	const inFlight = new Map<string, InFlightScan>();
+	let totalCachedEntries = 0;
+	let generation = 0;
+
+	function deleteEntry(key: string): void {
+		const existing = entries.get(key);
+		if (existing) {
+			entries.delete(key);
+			totalCachedEntries -= existing.names.length;
+		}
+	}
+
+	function setEntry(
+		key: string,
+		names: readonly string[],
+		fingerprint: DirectoryStatFingerprint,
+		cachedAt: number
+	): void {
+		deleteEntry(key);
+		if (maxDirs <= 0 || maxEntries <= 0 || names.length > maxEntries) {
+			return;
+		}
+		while (entries.size >= maxDirs || totalCachedEntries + names.length > maxEntries) {
+			const oldestKey = entries.keys().next().value;
+			if (oldestKey === undefined) {
+				break;
+			}
+			deleteEntry(oldestKey);
+		}
+		entries.set(key, { names, fingerprint, cachedAt });
+		totalCachedEntries += names.length;
+	}
+
+	return {
+		async getOrLoad(realTarget: string, fingerprint: DirectoryStatFingerprint): Promise<readonly string[]> {
+			const currentTime = now();
+			const cached = entries.get(realTarget);
+			if (cached) {
+				if (fingerprintsMatch(cached.fingerprint, fingerprint) && currentTime - cached.cachedAt < ttlMs) {
+					entries.delete(realTarget);
+					entries.set(realTarget, cached);
+					return cached.names;
+				}
+				deleteEntry(realTarget);
+			}
+
+			const active = inFlight.get(realTarget);
+			if (active && fingerprintsMatch(active.fingerprint, fingerprint)) {
+				return active.promise;
+			}
+
+			const scanGeneration = generation;
+			let settled = false;
+			const pending: InFlightScan = {
+				fingerprint,
+				promise: null as unknown as Promise<readonly string[]>
+			};
+			const promise = (async () => {
+				try {
+					const names = await readDirectoryNames(realTarget);
+					if (generation === scanGeneration) {
+						setEntry(realTarget, names, fingerprint, now());
+					}
+					return names;
+				} finally {
+					settled = true;
+					if (inFlight.get(realTarget) === pending) {
+						inFlight.delete(realTarget);
+					}
+				}
+			})();
+			pending.promise = promise;
+			if (!settled) {
+				inFlight.set(realTarget, pending);
+			}
+			return promise;
+		},
+
+		clear(): void {
+			generation += 1;
+			entries.clear();
+			inFlight.clear();
+			totalCachedEntries = 0;
+		},
+
+		getStats(): DirectoryCacheStats {
+			return {
+				dirCount: entries.size,
+				entryCount: totalCachedEntries,
+				keys: Array.from(entries.keys())
+			};
+		}
+	};
+}
+
+const defaultDirectoryCache = createDirectoryListingCache();
+
+export function resetDirectoryBrowserCache(): void {
+	defaultDirectoryCache.clear();
+}
 
 export type BrowserEntry = {
 	name: string;
@@ -118,8 +281,9 @@ export async function browseDirectory(options: {
 	queryKey: string;
 	offset?: number;
 	limit?: number;
+	cache?: DirectoryListingCache;
 }): Promise<DirectoryBrowser> {
-	const { label, rootPath, currentPath, url, queryKey } = options;
+	const { label, rootPath, currentPath, url, queryKey, cache = defaultDirectoryCache } = options;
 	const safeOffset = normalizeOffset(options.offset);
 	const safeLimit = normalizeLimit(options.limit);
 	let browsingPath = '';
@@ -146,10 +310,11 @@ export async function browseDirectory(options: {
 			throw new Error('Selected path is not a directory.');
 		}
 
-		const directoryNames = (await readdir(realTarget, { withFileTypes: true }))
-			.filter((entry) => entry.isDirectory())
-			.map((entry) => entry.name)
-			.sort((left, right) => left.localeCompare(right));
+		const directoryNames = await cache.getOrLoad(realTarget, {
+			mtimeMs: targetStat.mtimeMs,
+			ctimeMs: targetStat.ctimeMs,
+			ino: targetStat.ino
+		});
 
 		const totalCount = directoryNames.length;
 		const pageNames = directoryNames.slice(safeOffset, safeOffset + safeLimit);
