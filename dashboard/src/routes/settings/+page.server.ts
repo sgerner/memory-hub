@@ -128,7 +128,6 @@ export const actions: Actions = {
 		const input = await request.formData();
 		try {
 			await saveConnection(input);
-			if (input.get('type') === 'builtin') return { providerMessage: 'Saved.' };
 			return { action: 'test', requestId: await requestWorker('test') };
 		} catch (error) {
 			return fail(400, {

@@ -209,14 +209,13 @@ def test_pause_gives_up_on_a_note_the_provider_keeps_rejecting():
     assert pause.gave_up_on(("code", 1)) and not pause.gave_up_on(("code", 2))
 
 
-def run_batch(complete, standby=False, chosen=API):
+def run_batch(complete, chosen=API):
     async def run():
         runtime = enricher.WorkerRuntime()
         pending = [{"id": 1, "category": "agent", "content": "note", "metadata": {}}]
         with (
             patch.object(provider, "load_connection", return_value=chosen),
             patch.object(provider, "complete", complete),
-            patch.object(enricher, "STANDBY_WHEN_CONNECTED", standby),
             patch.object(enricher, "fetch_pending_memories", AsyncMock(return_value=pending)) as fetch,
             patch.object(enricher, "update_memory", AsyncMock(return_value=True)) as update,
             patch.object(enricher, "save_status") as status,
@@ -244,13 +243,34 @@ def test_batch_waits_after_a_failure_and_says_why():
     assert status["status"] == "deferred" and status["last_error"] == "HTTP 401: Bad key" and status["paused_until"]
 
 
-def test_second_worker_stands_by_while_a_provider_is_chosen():
+def test_batch_leaves_notes_waiting_until_a_provider_is_chosen():
     complete = AsyncMock()
-    fetched, _, status = run_batch(complete, standby=True)
-    assert fetched == 0 and complete.await_count == 0 and status["status"] == "idle"
+    fetched, update, status = run_batch(complete, chosen=None)
+    assert (fetched, complete.await_count, update.await_count) == (0, 0, 0)
+    assert status["status"] == "waiting" and status["primary_provider"] == "none"
 
 
-def test_incomplete_or_missing_choice_keeps_the_server_defaults(tmp_path):
+def test_reflection_uses_the_chosen_provider():
+    async def run():
+        runtime = enricher.WorkerRuntime()
+        seen = []
+
+        async def one_pass(complete):
+            seen.append(await complete("system", "notes"))
+
+        with (
+            patch.object(provider, "load_connection", return_value=API),
+            patch.object(provider, "complete", AsyncMock(return_value="combined")) as complete,
+            patch.object(enricher, "REFLECTION_START_DELAY_SECONDS", 0),
+            patch.object(enricher.reflection_worker, "worker_loop", one_pass),
+        ):
+            await runtime.reflect()
+        return seen, complete.await_args.args[2:]
+
+    assert asyncio.run(run()) == (["combined"], (API, "system", "notes"))
+
+
+def test_incomplete_or_missing_choice_is_ignored(tmp_path):
     path = tmp_path / "enrichment-provider.json"
     with patch.object(provider, "CONNECTION_PATH", str(path)):
         assert provider.load_connection() is None

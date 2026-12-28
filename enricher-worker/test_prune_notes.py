@@ -138,7 +138,7 @@ def test_worker_prunes_once_a_day_and_retries_after_an_outage():
         patch.object(worker.asyncio, "sleep", sleeps),
         pytest.raises(asyncio.CancelledError),
     ):
-        asyncio.run(worker.worker_loop())
+        asyncio.run(worker.worker_loop(AsyncMock()))
     assert prune.call_count == 2
 
 

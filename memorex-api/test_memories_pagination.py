@@ -20,6 +20,7 @@ sys.modules[api_spec.name] = api
 api_spec.loader.exec_module(api)
 
 ENRICHER_PATH = Path(__file__).resolve().parent.parent / "enricher-worker" / "enrich_memory.py"
+sys.path.append(str(ENRICHER_PATH.parent))
 enricher_spec = importlib.util.spec_from_file_location("enricher_for_parity", ENRICHER_PATH)
 enricher = importlib.util.module_from_spec(enricher_spec)
 sys.modules[enricher_spec.name] = enricher

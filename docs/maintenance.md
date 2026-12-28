@@ -90,7 +90,7 @@ python3 scripts/hub-maintenance.py pump --install --seed 100 --limit 100
 
 ### Worker health
 
-Plan health probes for all 8 default local workers, or one
+Plan health probes for all 6 default local workers, or one
 allowlisted worker (including optional profiled workers) with
 `--worker`:
 
@@ -135,8 +135,7 @@ Default local workers (checked by default `worker-health`;
 service and container names match in `compose.yml`):
 `docs-worker`, `email-worker`, `embedding-worker`,
 `enricher-worker`,
-`enricher-worker-opencode`, `github-worker`, `obsidian-worker`,
-`reflection-worker`.
+`github-worker`, `obsidian-worker`.
 
 Optional profiled workers (allowlisted for explicit `--worker`
 health checks and restarts only): `embedding-worker-remote`.

@@ -1,27 +1,15 @@
 services:
   enricher-worker:
-    build:
-      context: .
-      target: with-codex
+    build: .
     container_name: enricher-worker
     restart: unless-stopped
     environment:
       - AGENTMEMORY_URL=${AGENTMEMORY_URL:-http://agentmemory:3111}
       - AGENTMEMORY_TOKEN=${AGENTMEMORY_TOKEN:?Set AGENTMEMORY_TOKEN in .env}
-      - LLM_BASE_URL=${LLM_BASE_URL:-https://opencode.ai/zen/go/v1}
-      - LLM_FREE_BASE_URL=${LLM_FREE_BASE_URL:-https://opencode.ai/zen/v1}
-      - LLM_MODEL=${LLM_MODEL:-deepseek-v4-flash}
-      - LLM_REASONING_EFFORT=${LLM_REASONING_EFFORT:-low}
-      - LLM_API_KEY=${LLM_API_KEY:-}
-      - LLM_FALLBACK_API_KEY=${LLM_FALLBACK_API_KEY:-}
       - ENRICH_CATEGORIES=emails,obsidian,documents,code
       - ENRICH_EMAIL_STRATEGY=large_only
       - ENRICH_EMAIL_MAX_CHARS=4000
       - ENRICH_EMAIL_REQUIRE_NO_ATTACHMENTS=true
-      - ENRICH_BATCH_SIZE=${ENRICH_BATCH_SIZE:-100}
-      - ENRICH_CONCURRENCY=${ENRICH_CONCURRENCY:-50}
-      - GEMINI_CONCURRENCY=${GEMINI_CONCURRENCY:-8}
-      - SECRETS_PATH=/app/shared-settings/secrets.json
       - CODEX_HOME=/app/codex
     volumes:
       - ${MEMORY_DATA_DIR:?Set MEMORY_DATA_DIR in .env}/settings/enrichment.json:/app/config/settings.json:ro

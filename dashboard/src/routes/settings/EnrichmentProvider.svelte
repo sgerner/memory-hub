@@ -17,7 +17,7 @@
 	// svelte-ignore state_referenced_locally
 	let status = $state(initialStatus);
 	// svelte-ignore state_referenced_locally
-	let type = $state(connection.type);
+	let type = $state(connection.type === 'none' ? 'api_key' : connection.type);
 	// svelte-ignore state_referenced_locally
 	let providerId = $state(connection.type === 'api_key' ? connection.provider : '');
 	// svelte-ignore state_referenced_locally
@@ -36,8 +36,8 @@
 	const selectedModel = $derived(models.find((model) => model.id === modelId));
 	const savedKey = $derived(connection.type === 'api_key' && connection.provider === providerId);
 	const current = $derived(
-		connection.type === 'builtin'
-			? 'the server\'s .env settings'
+		connection.type === 'none'
+			? ''
 			: connection.type === 'chatgpt'
 				? `ChatGPT subscription, ${connection.model_name}`
 				: `${connection.provider_name}, ${connection.model_name}`
@@ -140,15 +140,19 @@
 <div>
 	<h3 id="enrichment-provider-title" class="text-base font-semibold tracking-tight text-surface-100">Provider</h3>
 	<p class="mt-1 text-sm text-surface-300">
-		Writes the summaries for new notes, emails, documents and code. Their text is sent to this provider. In use: {current}.
+		Summarizes new notes, emails, documents and code, and combines related agent notes into broader ones (reflection). Their text is
+		sent to this provider.
 	</p>
-	{#if status.error}
+	<p class="mt-2 text-sm text-surface-100">
+		{current ? `In use for both: ${current}.` : 'No provider chosen yet. New items wait until you choose one.'}
+	</p>
+	{#if status.error && current}
 		<p class="mt-2 text-sm text-error-300">Enrichment is waiting: {status.error}</p>
 	{/if}
 
 	<fieldset class="mt-4 flex flex-wrap gap-x-6 gap-y-3 border-0 p-0">
 		<legend class="sr-only">Provider type</legend>
-		{#each [['chatgpt', 'ChatGPT subscription'], ['api_key', 'API key'], ['builtin', 'Server .env']] as [value, label]}
+		{#each [['chatgpt', 'ChatGPT subscription'], ['api_key', 'API key']] as [value, label]}
 			<label class="flex items-center gap-2 text-sm font-medium text-surface-100">
 				<input
 					class="radio"
@@ -213,7 +217,7 @@
 					</select>
 					<p class="mt-1.5 text-sm text-surface-300">Summaries count towards your plan's Codex limits. A smaller model uses less.</p>
 				</div>
-			{:else if type === 'api_key'}
+			{:else}
 				<div class="grid gap-4 sm:grid-cols-2">
 					<div>
 						<label class="mb-1.5 block text-sm font-medium text-surface-300" for="api-provider">Provider</label>
@@ -275,12 +279,10 @@
 						<button class="anchor" type="button" onclick={() => (providers.length > 0 ? loadModels() : loadProviders())}>Try again</button>
 					</p>
 				{/if}
-			{:else}
-				<p class="text-sm text-surface-300">Uses the providers and keys in the server's .env file.</p>
 			{/if}
 			<div class="flex flex-wrap items-center gap-3">
 				<button class="btn preset-filled-primary-500" disabled={saving || waitingFor !== null}>
-					{type === 'builtin' ? 'Save' : 'Save and test'}
+					Save and test
 				</button>
 				{#if waitingFor?.action === 'test'}
 					<span class="text-sm text-surface-300" role="status">Testing…</span>

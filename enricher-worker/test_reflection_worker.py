@@ -114,18 +114,20 @@ def test_failed_synthesis_store_skips_batch_without_marking_or_pinning_cursor():
     assert worker.candidate_before_id == 1
 
 
-def test_synthesis_tolerates_missing_document(monkeypatch):
-    monkeypatch.setattr(worker, "NVIDIA_API_KEY", "test")
-    with patch.object(worker.http_session, "post") as post:
-        asyncio.run(worker.synthesize_memories([{"id": 1, "document": None}]))
-        post.assert_called_once()
+def test_synthesis_tolerates_missing_document():
+    complete = AsyncMock(return_value="summary")
+    assert asyncio.run(worker.synthesize_memories([{"id": 1, "document": None}], complete)) == "summary"
 
 
-def test_synthesis_bounds_each_document(monkeypatch):
-    monkeypatch.setattr(worker, "NVIDIA_API_KEY", "test")
-    with patch.object(worker.http_session, "post") as post:
-        asyncio.run(worker.synthesize_memories([{"id": 1, "document": "x" * 2000}]))
-        assert "x" * 1001 not in post.call_args.kwargs["json"]["messages"][0]["content"]
+def test_synthesis_bounds_each_document():
+    complete = AsyncMock(return_value="summary")
+    asyncio.run(worker.synthesize_memories([{"id": 1, "document": "x" * 2000}], complete))
+    assert "x" * 1001 not in complete.await_args.args[1]
+
+
+def test_synthesis_skips_the_batch_when_the_provider_fails():
+    complete = AsyncMock(side_effect=worker.ProviderError("Choose a provider first"))
+    assert asyncio.run(worker.synthesize_memories([{"id": 1, "document": "note"}], complete)) is None
 
 
 def test_get_memories_paginates_with_before_id_and_clamps_limit():
@@ -296,7 +298,7 @@ def test_reflection_pass_chunks_large_groups_and_respects_minimum():
     remember_batches = []
     updated_ids = []
 
-    async def fake_synthesize(batch):
+    async def fake_synthesize(batch, _complete):
         synthesized_batches.append([m["id"] for m in batch])
         return f"summary of {len(batch)}"
 
@@ -723,12 +725,11 @@ def test_one_failing_related_lookup_does_not_block_the_pass(failure, poison_id):
     assert worker.candidate_before_id is None
 
 
-def test_all_http_calls_reuse_pooled_session_without_top_level_requests(monkeypatch):
-    monkeypatch.setattr(worker, "NVIDIA_API_KEY", "test-key")
+def test_all_http_calls_reuse_pooled_session_without_top_level_requests():
     session = worker.create_http_session(pool_maxsize=12)
     try:
         http_adapter = session.get_adapter("http://agentmemory:3111")
-        https_adapter = session.get_adapter("https://integrate.api.nvidia.com/v1")
+        https_adapter = session.get_adapter("https://example.com")
         assert http_adapter._pool_maxsize == 12
         assert https_adapter._pool_maxsize == 12
         assert session.cookies.get_policy().allowed_domains() == ()
@@ -752,8 +753,6 @@ def test_all_http_calls_reuse_pooled_session_without_top_level_requests(monkeypa
 
         def fake_post(url, json=None, headers=None, timeout=30):
             post_calls.append(url)
-            if url.endswith("/chat/completions"):
-                return _mock_response(200, {"choices": [{"message": {"content": "pooled summary"}}]})
             return _mock_response(200, {"success": True})
 
         with (
@@ -763,10 +762,9 @@ def test_all_http_calls_reuse_pooled_session_without_top_level_requests(monkeypa
             patch.object(session, "get", side_effect=fake_get),
             patch.object(session, "post", side_effect=fake_post),
         ):
-            asyncio.run(worker.reflection_pass())
+            asyncio.run(worker.reflection_pass(AsyncMock(return_value="pooled summary")))
 
         assert len(get_calls) == 6
-        assert any(url.endswith("/chat/completions") for url in post_calls)
         assert any(url.endswith("/remember") for url in post_calls)
         assert sum(1 for url in post_calls if url.endswith("/update")) == 5
     finally:
@@ -874,38 +872,6 @@ def test_concurrent_updates_isolate_404_503_and_connection_errors():
     ]
 
 
-def test_synthesize_memories_does_not_block_event_loop(monkeypatch):
-    monkeypatch.setattr(worker, "NVIDIA_API_KEY", "test-key")
-
-    def slow_post(url, json=None, headers=None, timeout=90):
-        time.sleep(0.12)
-        return _mock_response(200, {"choices": [{"message": {"content": "async summary"}}]})
-
-    async def run_with_heartbeat():
-        ticks = 0
-        stop = asyncio.Event()
-
-        async def heartbeat():
-            nonlocal ticks
-            while not stop.is_set():
-                ticks += 1
-                await asyncio.sleep(0.015)
-
-        hb_task = asyncio.create_task(heartbeat())
-        try:
-            summary = await worker.synthesize_memories([{"id": 1, "document": "hello"}])
-        finally:
-            stop.set()
-            await hb_task
-        return summary, ticks
-
-    with patch.object(worker.http_session, "post", side_effect=slow_post):
-        summary, ticks = asyncio.run(run_with_heartbeat())
-
-    assert summary == "async summary"
-    assert ticks >= 3
-
-
 def test_worker_loop_closes_http_session_on_shutdown():
     session = worker.create_http_session()
     close_spy = MagicMock(wraps=session.close)
@@ -921,7 +887,7 @@ def test_worker_loop_closes_http_session_on_shutdown():
         patch.object(worker.asyncio, "sleep", side_effect=cancel_on_sleep),
     ):
         with pytest.raises(asyncio.CancelledError):
-            asyncio.run(worker.worker_loop())
+            asyncio.run(worker.worker_loop(AsyncMock()))
 
     close_spy.assert_called_once()
     recreated = worker.get_http_session()
