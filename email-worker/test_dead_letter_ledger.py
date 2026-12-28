@@ -1100,8 +1100,12 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             self.assertEqual(stats["removed"], 1)
             self.assertEqual(stats["transient_failures"], 2)
             self.assertEqual(stats["remaining"], 3)
-            # BrokenFetch aborted after UID 10 and did not attempt UID 11, then Healthy UID 20 succeeded.
-            self.assertEqual(fetched_uids, [("BrokenFetch", [10]), ("Healthy", [20])])
+            # BrokenFetch tried batched [10, 11], fell back to single-UID [10] and aborted without
+            # attempting UID 11, then Healthy UID 20 succeeded.
+            self.assertEqual(
+                fetched_uids,
+                [("BrokenFetch", [10, 11]), ("BrokenFetch", [10]), ("Healthy", [20])],
+            )
 
             persisted = json.loads(dl_path.read_text(encoding="utf-8"))
             self.assertNotIn("Healthy", persisted["accounts"]["acct"])
@@ -1136,10 +1140,11 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
 
             class CorruptBodyIMAPClient(MultiFolderFakeIMAPClient):
                 def fetch(self, uids, items):
-                    if uids == [1]:
+                    fetched = super().fetch(uids, items)
+                    if 1 in fetched:
                         # Missing b"RFC822" key causes _parse_rfc822_email to raise KeyError
-                        return {1: {b"INTERNALDATE": "2026-01-01 00:00:00+00:00"}}
-                    return super().fetch(uids, items)
+                        fetched[1] = {b"INTERNALDATE": "2026-01-01 00:00:00+00:00"}
+                    return fetched
 
             fake_client = CorruptBodyIMAPClient(
                 [("INBOX", [b"\\Inbox"])],
@@ -1264,7 +1269,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                  patch.object(worker, "remove_dead_letter", wraps=worker.remove_dead_letter) as spy_remove:
                 stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
 
-            self.assertEqual(stats["attempted"], 1)
+            self.assertEqual(stats["attempted"], 0)
             self.assertEqual(stats["pruned"], 2)
             self.assertEqual(stats["remaining"], 0)
             spy_remove.assert_not_called()
@@ -2226,7 +2231,10 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             self.assertEqual(stats["removed"], 1)
             self.assertEqual(stats["transient_failures"], 1)
             self.assertEqual(stats["remaining"], 2)
-            self.assertEqual(fetched_uids, [("Spam", [10]), ("Trash", [20])])
+            self.assertEqual(
+                fetched_uids,
+                [("Spam", [10, 11]), ("Spam", [10]), ("Trash", [20])],
+            )
             self.assertEqual(deleted_uids, [20])
 
             persisted = json.loads(dl_path.read_text(encoding="utf-8"))
@@ -2547,6 +2555,322 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
 
             self.assertEqual(mock_mutate.call_count, 1)
             self.assertEqual(statuses[-1]["details"]["dead_letter_count"], 1)
+
+    def test_replay_chunks_mixed_ledger_and_reduces_imap_select_calls(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+
+            # 25 ingest (UIDs 1..25), 5 delete (UIDs 26..30), 4 ingest (UIDs 31..34)
+            # Recorded with monotonic timestamps so sort order is strictly 1..34.
+            ledger = {"version": 1, "accounts": {}}
+            messages = {}
+            for uid in range(1, 35):
+                op = "delete" if 26 <= uid <= 30 else "ingest"
+                with patch.object(
+                    worker,
+                    "utc_now",
+                    return_value=f"2026-01-01T00:00:{uid:02d}+00:00",
+                ):
+                    worker.record_dead_letter(
+                        ledger,
+                        account_name="acct",
+                        folder_name="INBOX",
+                        uidvalidity="55",
+                        uid=uid,
+                        operation=op,
+                        error="HTTP 422: prior failure",
+                    )
+                messages[uid] = make_email_bytes(uid)
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            fetch_calls = []
+            select_calls = []
+
+            class RecordingIMAPClient(MultiFolderFakeIMAPClient):
+                def select_folder(self, name, readonly=True):
+                    select_calls.append((name, readonly))
+                    return super().select_folder(name, readonly=readonly)
+
+                def fetch(self, uids, items):
+                    fetch_calls.append((list(uids), list(items)))
+                    return super().fetch(uids, items)
+
+            fake_client = RecordingIMAPClient(
+                [("INBOX", [b"\\Inbox"])],
+                {"INBOX": messages},
+                {"INBOX": 55},
+            )
+
+            http_ops = []
+
+            class FakeSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    if url.endswith("/delete-email"):
+                        http_ops.append(("delete", int(json["uid"])))
+                        return FakeResponse(200, {"deleted": 1})
+                    http_ops.append(("ingest", int(json["metadata"]["uid"])))
+                    return FakeResponse(200, {"memory": {"id": int(json["metadata"]["uid"])}})
+
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "session", FakeSession()):
+                stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+
+            self.assertEqual(stats["attempted"], 34)
+            self.assertEqual(stats["replayed"], 34)
+            self.assertEqual(stats["removed"], 34)
+            self.assertEqual(stats["remaining"], 0)
+
+            # Expect 4 chunks: [1..20] ingest, [21..25] ingest, [26..30] delete, [31..34] ingest
+            self.assertEqual(len(fetch_calls), 4)
+            self.assertEqual(fetch_calls[0], (list(range(1, 21)), worker.BODY_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[1], (list(range(21, 26)), worker.BODY_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[2], (list(range(26, 31)), worker.HEADER_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[3], (list(range(31, 35)), worker.BODY_FETCH_ITEMS))
+            self.assertTrue(any(len(uids) > 1 for uids, _ in fetch_calls))
+            self.assertEqual(max(len(uids) for uids, _ in fetch_calls), worker.DEFAULT_BODY_FETCH_CHUNK_SIZE)
+
+            # 1 initial select + 4 post-chunk selects = 5 (far less than N=34)
+            self.assertEqual(len(select_calls), 5)
+            self.assertLess(len(select_calls), 34)
+
+            # Exact sequential HTTP ordering preserved across chunk boundaries
+            expected_http = [
+                ("delete" if 26 <= uid <= 30 else "ingest", uid)
+                for uid in range(1, 35)
+            ]
+            self.assertEqual(http_ops, expected_http)
+
+    def test_replay_mid_chunk_uidvalidity_change_prunes_without_http_or_remove_calls(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+
+            ledger = {"version": 1, "accounts": {}}
+            messages = {}
+            for uid in (1, 2, 3, 4):
+                worker.record_dead_letter(
+                    ledger,
+                    account_name="acct",
+                    folder_name="INBOX",
+                    uidvalidity="55",
+                    uid=uid,
+                    operation="ingest",
+                    error="HTTP 422: prior failure",
+                )
+                messages[uid] = make_email_bytes(uid)
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            class MidChunkResetIMAPClient(MultiFolderFakeIMAPClient):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.select_calls = 0
+                    self.fetch_calls = []
+
+                def select_folder(self, name, readonly=True):
+                    self.select_calls += 1
+                    self.current_folder = name
+                    return {b"UIDVALIDITY": 55 if self.select_calls == 1 else 56}
+
+                def fetch(self, uids, items):
+                    self.fetch_calls.append(list(uids))
+                    return super().fetch(uids, items)
+
+            fake_client = MidChunkResetIMAPClient(
+                [("INBOX", [b"\\Inbox"])],
+                {"INBOX": messages},
+                {"INBOX": 55},
+            )
+
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "push_to_memory") as mock_push, \
+                 patch.object(worker, "delete_from_memory") as mock_delete, \
+                 patch.object(worker, "remove_dead_letter", wraps=worker.remove_dead_letter) as spy_remove, \
+                 patch.object(
+                     worker,
+                     "prune_dead_letters_for_uidvalidity",
+                     wraps=worker.prune_dead_letters_for_uidvalidity,
+                 ) as spy_prune:
+                stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+
+            self.assertEqual(fake_client.fetch_calls, [[1, 2, 3, 4]])
+            self.assertEqual(fake_client.select_calls, 2)
+            self.assertEqual(stats["attempted"], 0)
+            self.assertEqual(stats["replayed"], 0)
+            self.assertEqual(stats["pruned"], 4)
+            self.assertEqual(stats["remaining"], 0)
+            mock_push.assert_not_called()
+            mock_delete.assert_not_called()
+            spy_remove.assert_not_called()
+            spy_prune.assert_called_once()
+
+    def test_replay_batched_fetch_failure_falls_back_to_single_uid_and_isolates_folder(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+
+            ledger = {"version": 1, "accounts": {}}
+            for uid in (1, 2, 3):
+                worker.record_dead_letter(
+                    ledger,
+                    account_name="acct",
+                    folder_name="NoBatch",
+                    uidvalidity="10",
+                    uid=uid,
+                    operation="ingest",
+                    error="HTTP 422: prior failure",
+                )
+            for uid in (10, 11):
+                worker.record_dead_letter(
+                    ledger,
+                    account_name="acct",
+                    folder_name="Broken",
+                    uidvalidity="20",
+                    uid=uid,
+                    operation="ingest",
+                    error="HTTP 422: prior failure",
+                )
+            for uid in (20, 21):
+                worker.record_dead_letter(
+                    ledger,
+                    account_name="acct",
+                    folder_name="Healthy",
+                    uidvalidity="30",
+                    uid=uid,
+                    operation="ingest",
+                    error="HTTP 422: prior failure",
+                )
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            fetch_calls = []
+
+            class FallbackIMAPClient(MultiFolderFakeIMAPClient):
+                def fetch(self, uids, items):
+                    fetch_calls.append((self.current_folder, list(uids)))
+                    if self.current_folder == "NoBatch" and len(uids) > 1:
+                        raise OSError("server rejects multi-uid fetch")
+                    if self.current_folder == "Broken":
+                        raise OSError("folder fetch completely broken")
+                    return super().fetch(uids, items)
+
+            fake_client = FallbackIMAPClient(
+                [("NoBatch", []), ("Broken", []), ("Healthy", [])],
+                {
+                    "NoBatch": {1: make_email_bytes(1), 2: make_email_bytes(2), 3: make_email_bytes(3)},
+                    "Broken": {10: make_email_bytes(10), 11: make_email_bytes(11)},
+                    "Healthy": {20: make_email_bytes(20), 21: make_email_bytes(21)},
+                },
+                {"NoBatch": 10, "Broken": 20, "Healthy": 30},
+            )
+
+            class FakeSession:
+                def post(self, url, json=None, timeout=None, headers=None):
+                    return FakeResponse(200, {"memory": {"id": int(json["metadata"]["uid"])}})
+
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "session", FakeSession()):
+                stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+
+            self.assertEqual(
+                fetch_calls,
+                [
+                    ("NoBatch", [1, 2, 3]),
+                    ("NoBatch", [1]),
+                    ("NoBatch", [2]),
+                    ("NoBatch", [3]),
+                    ("Broken", [10, 11]),
+                    ("Broken", [10]),
+                    ("Healthy", [20, 21]),
+                ],
+            )
+            self.assertEqual(stats["attempted"], 6)
+            self.assertEqual(stats["replayed"], 5)
+            self.assertEqual(stats["removed"], 5)
+            self.assertEqual(stats["transient_failures"], 1)
+            self.assertEqual(stats["remaining"], 2)
+
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            self.assertNotIn("NoBatch", persisted["accounts"]["acct"])
+            self.assertNotIn("Healthy", persisted["accounts"]["acct"])
+            broken_epoch = persisted["accounts"]["acct"]["Broken"]["20"]
+            self.assertTrue(broken_epoch["10"].get("last_replayed_at"))
+            self.assertNotIn("last_replayed_at", broken_epoch["11"])
+
+    def test_replay_transient_failure_mid_chunk_stops_immediately(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            accounts_path = Path(temp_dir) / "accounts.json"
+            dl_path = Path(temp_dir) / "dead-letter.json"
+            accounts_path.write_text(json.dumps([
+                {"name": "acct", "host": "imap.example.test", "user": "u", "password": "p"},
+            ]))
+
+            ledger = {"version": 1, "accounts": {}}
+            messages = {}
+            for uid in (1, 2, 3, 4):
+                worker.record_dead_letter(
+                    ledger,
+                    account_name="acct",
+                    folder_name="INBOX",
+                    uidvalidity="55",
+                    uid=uid,
+                    operation="ingest",
+                    error="HTTP 422: prior failure",
+                )
+                messages[uid] = make_email_bytes(uid)
+            worker.save_dead_letters(ledger, str(dl_path))
+
+            fake_client = MultiFolderFakeIMAPClient(
+                [("INBOX", [b"\\Inbox"])],
+                {"INBOX": messages},
+                {"INBOX": 55},
+            )
+
+            pushed_uids = []
+
+            def fake_push(payload):
+                uid = int(payload["uid"])
+                pushed_uids.append(uid)
+                if uid == 2:
+                    return worker.PushResult(worker.TRANSIENT_FAILURE, "HTTP 503: unavailable")
+                return worker.PushResult(worker.PUSH_OK)
+
+            with patch.object(worker, "ACCOUNTS_PATH", str(accounts_path)), \
+                 patch.object(worker, "DEAD_LETTER_PATH", str(dl_path)), \
+                 patch.object(worker, "IMAPClient", return_value=fake_client), \
+                 patch.object(worker, "push_to_memory", side_effect=fake_push), \
+                 patch.object(worker, "delete_from_memory") as mock_delete:
+                stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
+
+            # Stopped immediately on entry 2 without calling push_to_memory for 3 or 4.
+            self.assertEqual(pushed_uids, [1, 2])
+            mock_delete.assert_not_called()
+            self.assertEqual(stats["attempted"], 2)
+            self.assertEqual(stats["replayed"], 1)
+            self.assertEqual(stats["removed"], 1)
+            self.assertEqual(stats["transient_failures"], 1)
+            self.assertEqual(stats["remaining"], 3)
+
+            persisted = json.loads(dl_path.read_text(encoding="utf-8"))
+            epoch = persisted["accounts"]["acct"]["INBOX"]["55"]
+            self.assertNotIn("1", epoch)
+            self.assertTrue(epoch["2"].get("last_replayed_at"))
+            self.assertNotIn("last_replayed_at", epoch["3"])
+            self.assertNotIn("last_replayed_at", epoch["4"])
 
 
 if __name__ == "__main__":
