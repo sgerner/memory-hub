@@ -1790,9 +1790,9 @@ test("render truncates list (memories) envelopes with boundary item clipping acr
     assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
 
     if (format === "text") {
-      assert.match(output, /truncated: true/);
-      assert.match(output, /omitted_count: 1/);
-      assert.match(output, /…/);
+      assert.match(output, /\[agent\/m1\] First concise memory record\./);
+      assert.match(output, /\[agent\/m2\] Second longer .*… \[clipped\]/);
+      assert.match(output, /\[truncated: omitted=1\]/);
     } else {
       const parsed = JSON.parse(output);
       assert.equal(parsed.truncated, true);
@@ -1898,9 +1898,9 @@ test("render truncates thread (messages) envelopes and clips content boundary it
     assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
 
     if (format === "text") {
-      assert.match(output, /truncated: true/);
-      assert.match(output, /omitted_count: 1/);
-      assert.match(output, /…/);
+      assert.match(output, /\[msg-1\] Re: Deploy: Looks good to ship\./);
+      assert.match(output, /\[msg-2\] Re: Deploy: Follow-up notes .*… \[clipped\]/);
+      assert.match(output, /\[truncated: omitted=1\]/);
     } else {
       const parsed = JSON.parse(output);
       assert.equal(parsed.truncated, true);
@@ -2076,6 +2076,137 @@ test("render never returns an empty read or get slice as success", async () => {
     const budget = countTokens(JSON.stringify(empty) + "\n", opts);
     await assert.rejects(render(envelope, "compact", budget), /increase --max-tokens/);
   }
+});
+
+test("textOutput formats unbounded list (memories) envelopes with category fallback, lifecycle status, and edge cases", async () => {
+  const envelope = {
+    memories: [
+      {
+        category: "agent",
+        id: "101",
+        document: "Active memory with top-level category",
+        lifecycle_status: "active",
+        metadata: { recorded_at: "2026-11-01", provenance: "notes/a.md" },
+      },
+      {
+        id: "102",
+        document: "Archived memory inheriting envelope category",
+        lifecycle_status: "archived",
+        metadata: { recorded_at: "2026-10-15" },
+      },
+      {
+        id: "103",
+        document: "Superseded via metadata without row category",
+        metadata: { lifecycle_status: "superseded" },
+      },
+      {
+        id: "104",
+        document: "Plain record without metadata",
+      },
+    ],
+    category: "agent",
+    limit: 20,
+    offset: 0,
+    include_inactive: true,
+  };
+
+  const text = await render(envelope, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[agent/101] 2026-11-01 Active memory with top-level category notes/a.md",
+    "[agent/102] 2026-10-15 [archived] Archived memory inheriting envelope category",
+    "[agent/103] [superseded] Superseded via metadata without row category",
+    "[agent/104] Plain record without metadata",
+  ]);
+
+  const noCategoryText = await render({ memories: [{ id: "201", document: "Categoryless row" }] }, "text");
+  assert.equal(noCategoryText, "[201] Categoryless row");
+
+  const emptyText = await render({ memories: [], category: "agent", limit: 10, offset: 0 }, "text");
+  assert.equal(emptyText, "No memories");
+
+  const fallbackText = await render({ memories: ["not-a-record"], category: "agent" }, "text");
+  assert.equal(fallbackText, 'memories: ["not-a-record"]\ncategory: agent');
+});
+
+test("textOutput formats unbounded thread (messages) envelopes with metadata, partial header, and edge cases", async () => {
+  const envelope = {
+    messages: [
+      {
+        id: "901",
+        metadata: {
+          date: "2026-04-01",
+          sender: "alice@example.com",
+          subject: "Q2 Release",
+        },
+        document: "Initial release plan\nwith wrapped lines.",
+      },
+      {
+        id: "902",
+        date: "2026-04-02",
+        from: "bob@example.com",
+        subject: "Re: Q2 Release",
+        content: "Approved after staging checks.",
+      },
+      {
+        id: "903",
+        document: "Message without metadata.",
+      },
+    ],
+    total: 5,
+    partial: true,
+  };
+
+  const text = await render(envelope, "text");
+  assert.deepEqual(text.split("\n"), [
+    "[partial results]",
+    "[901] 2026-04-01 alice@example.com Q2 Release: Initial release plan with wrapped lines.",
+    "[902] 2026-04-02 bob@example.com Re: Q2 Release: Approved after staging checks.",
+    "[903] Message without metadata.",
+  ]);
+
+  const emptyText = await render({ messages: [], total: 0, partial: false }, "text");
+  assert.equal(emptyText, "No messages");
+
+  const emptyPartialText = await render({ messages: [], total: 0, partial: true }, "text");
+  assert.equal(emptyPartialText, "[partial results]");
+
+  const fallbackText = await render({ messages: ["raw-entry"], total: 1 }, "text");
+  assert.equal(fallbackText, 'messages: ["raw-entry"]\ntotal: 1');
+});
+
+test("render marks clipped related items with [clipped] in text format under --max-tokens", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const input = {
+    requested: { category: "agent", id: "42" },
+    related_to: [
+      { category: "code", id: "7", document: "Rotation helper", lifecycle_status: "active" },
+      {
+        category: "code",
+        id: "8",
+        document: "Auth middleware with 🌎 中文 notes and detailed description. ".repeat(4),
+        lifecycle_status: "active",
+      },
+      { category: "code", id: "9", document: "Omitted related item.", lifecycle_status: "active" },
+    ],
+    referenced_by: [],
+    truncated: false,
+  };
+
+  const oneItemTokens = countTokens(
+    (await render({ ...input, related_to: input.related_to.slice(0, 1), truncated: true, omitted_count: 2 }, "text")) + "\n",
+    opts,
+  );
+  const twoItemTokens = countTokens(
+    (await render({ ...input, related_to: input.related_to.slice(0, 2), truncated: true, omitted_count: 1 }, "text")) + "\n",
+    opts,
+  );
+  const budget = Math.floor((oneItemTokens + twoItemTokens) / 2);
+
+  const output = await render(input, "text", budget);
+  assert.ok(countTokens(output + "\n", opts) <= budget, "text exceeded budget");
+  assert.match(output, /Related to:\n {2}\[code\/7\] \[active\] Rotation helper/);
+  assert.match(output, / {2}\[code\/8\] \[active\] Auth middleware .*… \[clipped\]/);
+  assert.match(output, /\[truncated: omitted=1\]/);
 });
 
 test("render clips single long document hit (>1024 chars) in results envelopes across formats", async () => {

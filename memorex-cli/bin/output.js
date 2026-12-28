@@ -367,6 +367,7 @@ function formatRelatedItemLine(row) {
     hitRowField(row, "recorded_at"),
     status ? `[${status}]` : "",
     hitRowText(row) ?? "",
+    row.clipped ? "[clipped]" : "",
     hitRowField(row, "provenance"),
   ].filter(Boolean);
   return parts.join(" ");
@@ -390,6 +391,75 @@ function formatRelatedEnvelope(value) {
     lines.push(formatTruncatedLine(value));
   }
   return lines.join("\n") || "No related memories";
+}
+
+function formatMemoriesEnvelope(value) {
+  const defaultCategory = cleanText(value.category);
+  const lines = value.memories.map(row => {
+    const category = cleanText(row.category) || defaultCategory;
+    const id = hitRowId(row);
+    const prefix = category && id != null
+      ? `[${category}/${id}]`
+      : id != null
+        ? `[${id}]`
+        : category
+          ? `[${category}]`
+          : "";
+    const lifecycleStatus = cleanText(row.lifecycle_status)
+      || (isRecord(row.metadata) ? cleanText(row.metadata.lifecycle_status) : "");
+    const showLifecycleStatus = Boolean(lifecycleStatus)
+      && lifecycleStatus.toLowerCase() !== "active";
+    const parts = [
+      prefix,
+      hitRowField(row, "recorded_at"),
+      showLifecycleStatus ? `[${lifecycleStatus}]` : "",
+      hitRowText(row) ?? "",
+      row.clipped ? "[clipped]" : "",
+      hitRowField(row, "provenance"),
+    ].filter(Boolean);
+    return parts.length ? parts.join(" ") : JSON.stringify(row);
+  });
+  const partialLine = formatPartialLine(value);
+  if (partialLine) lines.unshift(partialLine);
+  if (value.truncated) lines.push(formatTruncatedLine(value));
+  return lines.join("\n") || "No memories";
+}
+
+function formatMessagesEnvelope(value) {
+  const defaultCategory = cleanText(value.category);
+  const lines = value.messages.map(row => {
+    const category = cleanText(row.category) || defaultCategory;
+    const id = hitRowId(row);
+    const prefix = category && id != null
+      ? `[${category}/${id}]`
+      : id != null
+        ? `[${id}]`
+        : category
+          ? `[${category}]`
+          : "";
+    const date = cleanText(hitRowField(row, "date"))
+      || cleanText(hitRowField(row, "recorded_at"))
+      || cleanText(hitRowField(row, "created_at"));
+    const sender = cleanText(hitRowField(row, "sender"))
+      || cleanText(hitRowField(row, "from"));
+    const subject = cleanText(hitRowField(row, "subject"));
+    const text = hitRowText(row) ?? "";
+    const content = subject && text
+      ? `${subject}: ${text}`
+      : subject || text;
+    const parts = [
+      prefix,
+      date,
+      sender,
+      content,
+      row.clipped ? "[clipped]" : "",
+    ].filter(Boolean);
+    return parts.length ? parts.join(" ") : JSON.stringify(row);
+  });
+  const partialLine = formatPartialLine(value);
+  if (partialLine) lines.unshift(partialLine);
+  if (value.truncated) lines.push(formatTruncatedLine(value));
+  return lines.join("\n") || "No messages";
 }
 
 function textOutput(value) {
@@ -424,6 +494,22 @@ function textOutput(value) {
     if (history && value.broken_link) lines.push("[broken history link]");
     if (value?.truncated) lines.push(formatTruncatedLine(value));
     return lines.join("\n") || "No results";
+  }
+  if (
+    isRecord(value)
+    && value.results == null
+    && Array.isArray(value.memories)
+    && value.memories.every(isRecord)
+  ) {
+    return formatMemoriesEnvelope(value);
+  }
+  if (
+    isRecord(value)
+    && value.results == null
+    && Array.isArray(value.messages)
+    && value.messages.every(isRecord)
+  ) {
+    return formatMessagesEnvelope(value);
   }
   if (
     isRecord(value)
