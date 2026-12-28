@@ -861,11 +861,18 @@ def get_pending_memories(settings):
         return []
 
 
-async def _fetch_pending_memories_for_category(session, category, settings, batch_target, page_size, headers):
+async def _fetch_pending_memories_for_category(
+    session,
+    category,
+    settings,
+    batch_target,
+    page_size,
+    headers,
+    should_skip=None,
+):
     category_pending = []
     before_id = None
     timeout = aiohttp.ClientTimeout(total=15)
-    # Keep paging with keyset cursor until we fill the batch with matching rows or exhaust the category.
     while len(category_pending) < batch_target:
         params = _build_pending_memories_params(category, settings, page_size, before_id)
         url = f"{AGENTMEMORY_URL}/memories/{category}"
@@ -877,13 +884,16 @@ async def _fetch_pending_memories_for_category(session, category, settings, batc
         if not memories:
             break
         for item in memories:
+            memory_id = item.get("id")
+            if should_skip is not None and should_skip((category, memory_id)):
+                continue
             content = item.get("document", item.get("content", ""))
             metadata = item.get("metadata") or {}
             if category == "emails" and not email_matches_strategy(content, metadata, settings):
                 continue
             category_pending.append(
                 {
-                    "id": item.get("id"),
+                    "id": memory_id,
                     "category": category,
                     "content": content,
                     "metadata": metadata,
@@ -908,7 +918,7 @@ async def _fetch_pending_memories_for_category(session, category, settings, batc
     return category_pending
 
 
-async def fetch_pending_memories(session, settings):
+async def fetch_pending_memories(session, settings, should_skip=None):
     try:
         categories = parse_category_selection(settings.get("enrich_categories", ENRICH_CATEGORIES))
         if not categories:
@@ -925,6 +935,7 @@ async def fetch_pending_memories(session, settings):
                     batch_target,
                     page_size,
                     headers,
+                    should_skip=should_skip,
                 )
                 for category in categories
             )
@@ -957,8 +968,17 @@ async def enrich_with_connection(session, runtime, item, settings):
             ),
         )
     except ProviderError as exc:
-        logger.warning("Enrichment through %s failed: %s", provider_connection.describe(chosen), exc)
         runtime.pause.failed(exc, record_key)
+        if exc.record:
+            logger.warning(
+                "Enrichment through %s rejected %s/%s: %s",
+                provider_connection.describe(chosen),
+                category,
+                item["id"],
+                exc,
+            )
+            return "RECORD_ERROR"
+        logger.warning("Enrichment through %s failed: %s", provider_connection.describe(chosen), exc)
         return "RATE_LIMIT"
     runtime.pause.succeeded()
     return normalize_enrichment(text, category)
@@ -1031,6 +1051,8 @@ async def process_item(session, semaphore, item, settings, runtime):
         enrichment = await enrich_with_connection(session, runtime, item, settings)
         if enrichment == "RATE_LIMIT":
             return "RATE_LIMIT"
+        if enrichment == "RECORD_ERROR":
+            return "RECORD_ERROR"
         if not enrichment:
             return "SKIPPED"
 
@@ -1081,9 +1103,11 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
             return False
         concurrency = provider_connection.MAX_CONCURRENCY[chosen["type"]]
         session = await runtime.ensure_session(concurrency)
+        # Pass runtime.pause.gave_up_on so cursor pagination advances past in-memory skipped rows
+        # without mutating needs_enrichment in Postgres (see Pause.failed tradeoff note).
         pending = [
             item
-            for item in await fetch_pending_memories(session, settings)
+            for item in await fetch_pending_memories(session, settings, should_skip=runtime.pause.gave_up_on)
             if not runtime.pause.gave_up_on((item["category"], item["id"]))
         ]
 
@@ -1123,7 +1147,7 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
                 result = await completed
                 if result == "SUCCESS":
                     enriched_count += 1
-                elif result == "SKIPPED":
+                elif result in ("SKIPPED", "RECORD_ERROR"):
                     skipped_count += 1
                 elif result == "RATE_LIMIT":
                     logger.warning("Provider unavailable. Ending batch early.")
