@@ -4061,6 +4061,7 @@ def replay_dead_letters(
                         if _same_uidvalidity(stored_validity, live_uidvalidity)
                     ]
                     folder_abort = False
+                    batch_disabled = False
                     for stored_validity in matching_epochs:
                         if transient_abort or folder_abort:
                             break
@@ -4083,189 +4084,103 @@ def replay_dead_letters(
                             )
 
                         uid_keys = sorted(epoch_bucket.keys(), key=_entry_sort_key)
-                        for uid_key in uid_keys:
+                        idx = 0
+                        while idx < len(uid_keys):
+                            if transient_abort or folder_abort:
+                                break
                             if limit is not None and stats["attempted"] >= limit:
                                 break
-                            entry = epoch_bucket.get(uid_key)
-                            if not isinstance(entry, dict):
+
+                            first_key = uid_keys[idx]
+                            first_entry = epoch_bucket.get(first_key)
+                            if not isinstance(first_entry, dict):
+                                idx += 1
                                 continue
                             try:
-                                uid = int(entry.get("uid", uid_key))
+                                first_uid = int(first_entry.get("uid", first_key))
                             except (TypeError, ValueError):
                                 pending_mutations.append((
                                     "update_entry",
                                     acct_name,
                                     current_folder,
                                     stored_validity,
-                                    uid_key,
+                                    first_key,
                                     {"last_replayed_at": utc_now()},
                                 ))
                                 stats["skipped"] += 1
+                                idx += 1
                                 continue
 
-                            stats["attempted"] += 1
-                            operation = entry.get("operation") or "ingest"
+                            chunk_is_delete = (first_entry.get("operation") or "ingest") == "delete"
+                            max_chunk_size = 1 if batch_disabled else DEFAULT_BODY_FETCH_CHUNK_SIZE
+                            if limit is not None:
+                                remaining_budget = max(0, limit - stats["attempted"])
+                                max_chunk_size = min(max_chunk_size, remaining_budget)
+                            if max_chunk_size <= 0:
+                                break
 
-                            if operation == "delete":
+                            chunk_entries = [(first_key, first_entry, first_uid)]
+                            chunk_uids = [first_uid]
+                            chunk_uid_set = {first_uid}
+                            scan_idx = idx + 1
+                            while scan_idx < len(uid_keys) and len(chunk_entries) < max_chunk_size:
+                                next_key = uid_keys[scan_idx]
+                                next_entry = epoch_bucket.get(next_key)
+                                if not isinstance(next_entry, dict):
+                                    break
                                 try:
+                                    next_uid = int(next_entry.get("uid", next_key))
+                                except (TypeError, ValueError):
+                                    break
+                                next_is_delete = (next_entry.get("operation") or "ingest") == "delete"
+                                if next_is_delete != chunk_is_delete:
+                                    break
+                                if next_uid in chunk_uid_set:
+                                    break
+                                chunk_entries.append((next_key, next_entry, next_uid))
+                                chunk_uids.append(next_uid)
+                                chunk_uid_set.add(next_uid)
+                                scan_idx += 1
+
+                            header_map = {}
+                            header_parse_errors = {}
+                            fetched_bodies = {}
+                            try:
+                                if chunk_is_delete:
                                     if fetch_message_headers is _DEFAULT_FETCH_MESSAGE_HEADERS:
-                                        header_map, header_parse_errors = fetch_message_headers_with_errors(client, [uid])
+                                        header_map, header_parse_errors = fetch_message_headers_with_errors(
+                                            client, chunk_uids
+                                        )
                                     else:
-                                        header_map = fetch_message_headers(client, [uid])
+                                        header_map = fetch_message_headers(client, chunk_uids)
                                         header_parse_errors = {}
-                                    selected_after = client.select_folder(current_folder, readonly=True)
-                                except Exception as error:
-                                    logger.warning(
-                                        "Replay: IMAP fetch failed for %s/%s UID %s (%s)",
-                                        acct_name,
-                                        current_folder,
-                                        uid,
-                                        type(error).__name__,
-                                    )
-                                    pending_mutations.append((
-                                        "update_entry",
-                                        acct_name,
-                                        current_folder,
-                                        stored_validity,
-                                        uid_key,
-                                        {"last_replayed_at": utc_now()},
-                                    ))
-                                    stats["transient_failures"] += 1
-                                    folder_abort = True
-                                    break
-                                after_uidvalidity = sanitize_str(
-                                    selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
-                                ).strip()
-                                if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
-                                    pending_mutations.append(
-                                        ("prune_uidvalidity", acct_name, current_folder, after_uidvalidity)
-                                    )
-                                    folder_abort = True
-                                    break
-                                if uid in header_parse_errors:
-                                    logger.warning(
-                                        "Replay: header parse failed for %s/%s UID %s (%s); "
-                                        "falling back to stored entry metadata for delete",
-                                        acct_name,
-                                        current_folder,
-                                        uid,
-                                        type(header_parse_errors[uid]).__name__,
-                                    )
-                                    summary = {}
+                                    if not isinstance(header_map, dict):
+                                        header_map = {}
                                 else:
-                                    summary = header_map.get(uid) or {}
-                                result = _normalize_push_result(delete_from_memory({
-                                    "account_name": acct_name,
-                                    "uid": uid,
-                                    "uidvalidity": live_uidvalidity,
-                                    "subject": summary.get("subject", entry.get("subject", "")),
-                                    "from": summary.get("from", ""),
-                                    "to": summary.get("to", ""),
-                                    "date": summary.get("date", ""),
-                                    "folder": current_folder,
-                                    "message_id": summary.get("message_id", entry.get("message_id", "")),
-                                    "reason": "quarantine folder",
-                                }))
-                            else:
-                                try:
-                                    fetched = fetch_message_bodies(client, [uid])
-                                    selected_after = client.select_folder(current_folder, readonly=True)
-                                except Exception as error:
+                                    fetched_bodies = fetch_message_bodies(client, chunk_uids)
+                                    if not isinstance(fetched_bodies, dict):
+                                        fetched_bodies = {}
+                            except Exception as error:
+                                if len(chunk_entries) > 1:
+                                    batch_disabled = True
                                     logger.warning(
-                                        "Replay: IMAP fetch failed for %s/%s UID %s (%s)",
-                                        acct_name,
-                                        current_folder,
-                                        uid,
-                                        type(error).__name__,
-                                    )
-                                    pending_mutations.append((
-                                        "update_entry",
-                                        acct_name,
-                                        current_folder,
-                                        stored_validity,
-                                        uid_key,
-                                        {"last_replayed_at": utc_now()},
-                                    ))
-                                    stats["transient_failures"] += 1
-                                    folder_abort = True
-                                    break
-                                after_uidvalidity = sanitize_str(
-                                    selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
-                                ).strip()
-                                if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
-                                    pending_mutations.append(
-                                        ("prune_uidvalidity", acct_name, current_folder, after_uidvalidity)
-                                    )
-                                    folder_abort = True
-                                    break
-                                msg_data = fetched.get(uid) if isinstance(fetched, dict) else None
-                                if msg_data is None:
-                                    logger.warning(
-                                        "Replay: UID %s not found in %s/%s under UIDVALIDITY %s; pruning expunged entry",
-                                        uid,
-                                        acct_name,
-                                        current_folder,
-                                        live_uidvalidity,
-                                    )
-                                    pending_mutations.append(
-                                        ("prune_entry", acct_name, current_folder, stored_validity, uid)
-                                    )
-                                    continue
-                                try:
-                                    parsed_email = _parse_rfc822_email(msg_data, attachment_text_limit)
-                                except Exception as error:
-                                    logger.warning(
-                                        "Replay: failed to parse email UID %s in %s/%s (%s)",
-                                        uid,
+                                        "Replay: batched IMAP fetch failed for %s UIDs in %s/%s (%s); "
+                                        "falling back to single-UID fetch",
+                                        len(chunk_uids),
                                         acct_name,
                                         current_folder,
                                         type(error).__name__,
                                     )
-                                    now = utc_now()
-                                    pending_mutations.append((
-                                        "update_entry",
-                                        acct_name,
-                                        current_folder,
-                                        stored_validity,
-                                        uid_key,
-                                        {
-                                            "error": sanitize_str(f"Parse error ({type(error).__name__}): {error}"),
-                                            "recorded_at": now,
-                                            "last_replayed_at": now,
-                                        },
-                                    ))
-                                    stats["permanent_failures"] += 1
                                     continue
-                                result = _normalize_push_result(push_to_memory({
-                                    "account_name": acct_name,
-                                    "uid": uid,
-                                    "uidvalidity": live_uidvalidity,
-                                    "folder": current_folder,
-                                    "content_limit": content_limit,
-                                    **parsed_email,
-                                }))
-
-                            if result.status == PUSH_OK:
-                                pending_mutations.append(
-                                    ("remove_entry", acct_name, current_folder, stored_validity, uid)
-                                )
-                                stats["replayed"] += 1
-                            elif result.status == PERMANENT_FAILURE:
-                                now = utc_now()
-                                pending_mutations.append((
-                                    "update_entry",
+                                uid_key, _entry, uid = chunk_entries[0]
+                                stats["attempted"] += 1
+                                logger.warning(
+                                    "Replay: IMAP fetch failed for %s/%s UID %s (%s)",
                                     acct_name,
                                     current_folder,
-                                    stored_validity,
-                                    uid_key,
-                                    {
-                                        "error": sanitize_str(result.error),
-                                        "recorded_at": now,
-                                        "last_replayed_at": now,
-                                    },
-                                ))
-                                stats["permanent_failures"] += 1
-                            else:
+                                    uid,
+                                    type(error).__name__,
+                                )
                                 pending_mutations.append((
                                     "update_entry",
                                     acct_name,
@@ -4275,8 +4190,158 @@ def replay_dead_letters(
                                     {"last_replayed_at": utc_now()},
                                 ))
                                 stats["transient_failures"] += 1
-                                transient_abort = True
+                                folder_abort = True
                                 break
+
+                            try:
+                                selected_after = client.select_folder(current_folder, readonly=True)
+                            except Exception as error:
+                                uid_key, _entry, uid = chunk_entries[0]
+                                stats["attempted"] += 1
+                                logger.warning(
+                                    "Replay: IMAP fetch failed for %s/%s UID %s (%s)",
+                                    acct_name,
+                                    current_folder,
+                                    uid,
+                                    type(error).__name__,
+                                )
+                                pending_mutations.append((
+                                    "update_entry",
+                                    acct_name,
+                                    current_folder,
+                                    stored_validity,
+                                    uid_key,
+                                    {"last_replayed_at": utc_now()},
+                                ))
+                                stats["transient_failures"] += 1
+                                folder_abort = True
+                                break
+
+                            after_uidvalidity = sanitize_str(
+                                selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
+                            ).strip()
+                            if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
+                                pending_mutations.append(
+                                    ("prune_uidvalidity", acct_name, current_folder, after_uidvalidity)
+                                )
+                                fetched_bodies.clear()
+                                header_map.clear()
+                                folder_abort = True
+                                break
+
+                            idx = scan_idx
+                            for uid_key, entry, uid in chunk_entries:
+                                stats["attempted"] += 1
+
+                                if chunk_is_delete:
+                                    if uid in header_parse_errors:
+                                        logger.warning(
+                                            "Replay: header parse failed for %s/%s UID %s (%s); "
+                                            "falling back to stored entry metadata for delete",
+                                            acct_name,
+                                            current_folder,
+                                            uid,
+                                            type(header_parse_errors[uid]).__name__,
+                                        )
+                                        summary = {}
+                                    else:
+                                        summary = header_map.pop(uid, None) or {}
+                                    result = _normalize_push_result(delete_from_memory({
+                                        "account_name": acct_name,
+                                        "uid": uid,
+                                        "uidvalidity": live_uidvalidity,
+                                        "subject": summary.get("subject", entry.get("subject", "")),
+                                        "from": summary.get("from", ""),
+                                        "to": summary.get("to", ""),
+                                        "date": summary.get("date", ""),
+                                        "folder": current_folder,
+                                        "message_id": summary.get("message_id", entry.get("message_id", "")),
+                                        "reason": "quarantine folder",
+                                    }))
+                                else:
+                                    msg_data = fetched_bodies.pop(uid, None)
+                                    if msg_data is None:
+                                        logger.warning(
+                                            "Replay: UID %s not found in %s/%s under UIDVALIDITY %s; pruning expunged entry",
+                                            uid,
+                                            acct_name,
+                                            current_folder,
+                                            live_uidvalidity,
+                                        )
+                                        pending_mutations.append(
+                                            ("prune_entry", acct_name, current_folder, stored_validity, uid)
+                                        )
+                                        continue
+                                    try:
+                                        parsed_email = _parse_rfc822_email(msg_data, attachment_text_limit)
+                                    except Exception as error:
+                                        logger.warning(
+                                            "Replay: failed to parse email UID %s in %s/%s (%s)",
+                                            uid,
+                                            acct_name,
+                                            current_folder,
+                                            type(error).__name__,
+                                        )
+                                        now = utc_now()
+                                        pending_mutations.append((
+                                            "update_entry",
+                                            acct_name,
+                                            current_folder,
+                                            stored_validity,
+                                            uid_key,
+                                            {
+                                                "error": sanitize_str(f"Parse error ({type(error).__name__}): {error}"),
+                                                "recorded_at": now,
+                                                "last_replayed_at": now,
+                                            },
+                                        ))
+                                        stats["permanent_failures"] += 1
+                                        continue
+                                    finally:
+                                        msg_data = None
+                                    result = _normalize_push_result(push_to_memory({
+                                        "account_name": acct_name,
+                                        "uid": uid,
+                                        "uidvalidity": live_uidvalidity,
+                                        "folder": current_folder,
+                                        "content_limit": content_limit,
+                                        **parsed_email,
+                                    }))
+
+                                if result.status == PUSH_OK:
+                                    pending_mutations.append(
+                                        ("remove_entry", acct_name, current_folder, stored_validity, uid)
+                                    )
+                                    stats["replayed"] += 1
+                                elif result.status == PERMANENT_FAILURE:
+                                    now = utc_now()
+                                    pending_mutations.append((
+                                        "update_entry",
+                                        acct_name,
+                                        current_folder,
+                                        stored_validity,
+                                        uid_key,
+                                        {
+                                            "error": sanitize_str(result.error),
+                                            "recorded_at": now,
+                                            "last_replayed_at": now,
+                                        },
+                                    ))
+                                    stats["permanent_failures"] += 1
+                                else:
+                                    pending_mutations.append((
+                                        "update_entry",
+                                        acct_name,
+                                        current_folder,
+                                        stored_validity,
+                                        uid_key,
+                                        {"last_replayed_at": utc_now()},
+                                    ))
+                                    stats["transient_failures"] += 1
+                                    fetched_bodies.clear()
+                                    header_map.clear()
+                                    transient_abort = True
+                                    break
 
             flush_pending_mutations(ignore_errors=False)
     except BaseException:
