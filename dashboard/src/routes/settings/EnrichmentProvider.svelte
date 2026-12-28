@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { createEnrichmentPoller } from '$lib/enrichment-poller';
 	import { enhance } from '$app/forms';
 	import type { ConnectionStatus, loadPublicConnection } from '$lib/server/enrichment-provider';
 	import { onMount, tick } from 'svelte';
@@ -29,7 +30,7 @@
 	let failed = $state(false);
 	let saving = $state(false);
 	let waitingFor = $state<{ id: string; action: string; until: number } | null>(null);
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	let chatgptStateChanged = false;
 	let modelRequest = 0;
 	let pendingSubmitter: HTMLElement | null = null;
 	let providerTitleEl = $state<HTMLHeadingElement | undefined>();
@@ -46,8 +47,8 @@
 				: `${connection.provider_name}, ${connection.model_name}`
 	);
 
-	async function getJson<T>(query: string): Promise<T> {
-		const response = await fetch(`/settings/enrichment?${query}`);
+	async function getJson<T>(query: string, signal?: AbortSignal): Promise<T> {
+		const response = await fetch(`/settings/enrichment?${query}`, signal ? { signal } : undefined);
 		const body = await response.json();
 		if (!response.ok) throw new Error(body.message ?? 'Could not load this list.');
 		return body;
@@ -98,37 +99,37 @@
 		}
 	}
 
-	async function poll() {
-		clearTimeout(timer);
-		const hadWaitingFor = waitingFor !== null;
-		const previousChatgptState = status.chatgpt.state;
-		try {
-			status = await getJson<ConnectionStatus>('status');
-		} catch {
-			// A missed poll is fine. The next one catches up.
-		}
-		if (waitingFor) {
-			if (status.request_id === waitingFor.id && !status.busy) {
-				if (waitingFor.action === 'test' && status.test) {
-					message = status.test.ok ? `Test passed. ${status.test.message}.` : `Test failed. ${status.test.message}`;
-					failed = !status.test.ok;
+	const poller = createEnrichmentPoller<ConnectionStatus>({
+		fetchStatus: (signal) => getJson<ConnectionStatus>('status', signal),
+		onStatus: (nextStatus) => {
+			chatgptStateChanged = nextStatus.chatgpt.state !== status.chatgpt.state;
+			status = nextStatus;
+		},
+		onSettled: () => {
+			const hadWaitingFor = waitingFor !== null;
+			if (waitingFor) {
+				if (status.request_id === waitingFor.id && !status.busy) {
+					if (waitingFor.action === 'test' && status.test) {
+						message = status.test.ok ? `Test passed. ${status.test.message}.` : `Test failed. ${status.test.message}`;
+						failed = !status.test.ok;
+					}
+					waitingFor = null;
+				} else if (Date.now() > waitingFor.until) {
+					waitingFor = null;
+					failed = true;
+					message = 'The enrichment worker did not answer. Check that it is running.';
 				}
-				waitingFor = null;
-			} else if (Date.now() > waitingFor.until) {
-				waitingFor = null;
-				failed = true;
-				message = 'The enrichment worker did not answer. Check that it is running.';
 			}
-		}
-		const waitingCleared = hadWaitingFor && waitingFor === null;
-		const chatgptStateChanged = status.chatgpt.state !== previousChatgptState;
-		if (waitingCleared || chatgptStateChanged) {
-			const target = waitingCleared ? pendingSubmitter : null;
-			if (waitingCleared) pendingSubmitter = null;
-			await restoreFocus(target);
-		}
-		if (waitingFor || status.chatgpt.state === 'pending') timer = setTimeout(poll, 1500);
-	}
+			const waitingCleared = hadWaitingFor && waitingFor === null;
+			if (waitingCleared || chatgptStateChanged) {
+				const target = waitingCleared ? pendingSubmitter : null;
+				if (waitingCleared) pendingSubmitter = null;
+				chatgptStateChanged = false;
+				void restoreFocus(target);
+			}
+		},
+		shouldContinue: () => Boolean(waitingFor || status.chatgpt.state === 'pending')
+	});
 
 	const submit = ({ submitter }: { submitter: HTMLElement | null }) => {
 		saving = true;
@@ -157,7 +158,7 @@
 					action,
 					until: Date.now() + (action === 'test' ? TEST_WAIT_MS : WORKER_WAIT_MS)
 				};
-				void poll();
+				void poller.trigger();
 			} else if (waitingFor === null) {
 				const target = pendingSubmitter;
 				pendingSubmitter = null;
@@ -174,8 +175,8 @@
 
 	onMount(() => {
 		if (type === 'api_key') void loadProviders();
-		if (status.chatgpt.state === 'pending') void poll();
-		return () => clearTimeout(timer);
+		if (status.chatgpt.state === 'pending') void poller.trigger();
+		return () => poller.stop();
 	});
 </script>
 
