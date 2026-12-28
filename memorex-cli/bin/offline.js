@@ -13,17 +13,21 @@ const OFFLINE_USAGE = "usage: memorex offline status [--verbose] | inspect <id> 
 
 const defaultRoot = path.join(os.homedir(), ".local", "state", "memorex");
 const cacheRoot = () => process.env.MEMOREX_CACHE_DIR || path.join(os.homedir(), ".cache", "memorex", "responses");
-const queueRoot = (config) => {
-  const root = process.env.MEMOREX_QUEUE_DIR || path.join(defaultRoot, "offline-queue");
+const hash = (value) => createHash("sha256").update(value).digest("hex");
+const identityScope = (config) => {
   const identity = [
     process.env.MEMOREX_AGENT || "agent",
     process.env.MEMOREX_DEVICE || os.hostname(),
     config?.url || "",
     hash(config?.token || "anonymous"),
   ].join("\n");
-  return path.join(root, hash(identity).slice(0, 24));
+  return hash(identity).slice(0, 24);
 };
-const hash = (value) => createHash("sha256").update(value).digest("hex");
+const cacheScopeRoot = (config) => path.join(cacheRoot(), identityScope(config));
+const queueRoot = (config) => {
+  const root = process.env.MEMOREX_QUEUE_DIR || path.join(defaultRoot, "offline-queue");
+  return path.join(root, identityScope(config));
+};
 
 async function secureDirectory(directory) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -45,6 +49,13 @@ function isCacheableRecall(pathname, method, body) {
     body?.compact === true && !(body?.categories || []).some((category) => category === "emails");
 }
 
+function isMemoryMutation(pathname, method) {
+  if (typeof pathname !== "string" || typeof method !== "string") return false;
+  const normalizedMethod = method.toUpperCase();
+  if (normalizedMethod === "GET" || normalizedMethod === "HEAD" || normalizedMethod === "OPTIONS") return false;
+  return /^\/v1\/memories(?:\/|\?|$)/.test(pathname);
+}
+
 function cacheKey(pathname, method, body, config) {
   return hash([
     config.url,
@@ -57,9 +68,9 @@ function cacheKey(pathname, method, body, config) {
   ].join("\n"));
 }
 
-async function readCache(key, ttl) {
+async function readCache(key, ttl, config) {
   try {
-    const filename = path.join(cacheRoot(), `${key}.json`);
+    const filename = path.join(cacheScopeRoot(config), `${key}.json`);
     const info = await stat(filename);
     const age = (Date.now() - info.mtimeMs) / 1000;
     if (age > ttl || info.size > 2_000_000) return undefined;
@@ -69,8 +80,8 @@ async function readCache(key, ttl) {
   }
 }
 
-async function writeCache(key, value) {
-  const directory = cacheRoot();
+async function writeCache(key, value, config) {
+  const directory = cacheScopeRoot(config);
   await secureDirectory(directory);
   const filename = path.join(directory, `${key}.json`);
   const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`;
@@ -82,6 +93,10 @@ async function writeCache(key, value) {
   } finally {
     await rm(temporary, { force: true });
   }
+}
+
+async function clearCacheScope(config) {
+  await rm(cacheScopeRoot(config), { recursive: true, force: true });
 }
 
 async function writeJsonAtomic(filename, value) {
@@ -248,7 +263,7 @@ export function createOfflineRequest(request) {
     const key = cacheable ? cacheKey(pathname, method, body, config) : null;
 
     if (cacheable) {
-      const cached = await readCache(key, ttl);
+      const cached = await readCache(key, ttl, config);
       if (cached !== undefined) {
         console.error("memorex: using a locally cached response");
         return cached;
@@ -266,14 +281,18 @@ export function createOfflineRequest(request) {
     }
 
     const result = await request(pathname, method, body, config);
-    if (
+    if (isMemoryMutation(pathname, method)) {
+      if (result?.success !== false) {
+        await clearCacheScope(config);
+      }
+    } else if (
       cacheable &&
       !result?.partial &&
       !result?.degraded &&
       !result?.embedding_fallback &&
       result?.success !== false
     ) {
-      await writeCache(key, result);
+      await writeCache(key, result, config);
     }
     return result;
   };
@@ -439,6 +458,9 @@ export async function handleOfflineCommand(args, config, request) {
         }
         outcomes.push({ id: name.split(".")[0], status: "quarantined", error: error.message });
       }
+    }
+    if (outcomes.some((outcome) => outcome.status === "sent")) {
+      await clearCacheScope(config);
     }
     return { handled: true, result: { outcomes } };
   }

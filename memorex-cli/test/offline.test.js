@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -660,4 +661,291 @@ test("createOfflineRequest never caches partial, degraded, or embedding_fallback
     assert.deepEqual(cached, { results: [{ id: "fresh" }] });
     assert.equal(calls, 2);
   }
+});
+
+test("memory mutations clear identity-scoped cache for store, patch, supersede, archive, forget, and restore while isolating other identities", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-cache-invalidate-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_CACHE_DIR", "MEMOREX_CACHE_TTL_SEC", "MEMOREX_AGENT", "MEMOREX_DEVICE"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_CACHE_DIR = root;
+  process.env.MEMOREX_CACHE_TTL_SEC = "300";
+  delete process.env.MEMOREX_OFFLINE;
+
+  const configA = { url: "https://hub.example", token: "token-a" };
+  const configB = { url: "https://hub.example", token: "token-b" };
+  const getPath = "/v1/memories/agent/mem-1";
+  const recallBody = { profile: "coding", compact: true, categories: ["agent"], query: "status" };
+
+  const mutations = [
+    ["store", "/v1/memories", "POST", { content: "new note", category: "agent" }],
+    ["patch", "/v1/memories/agent/mem-1", "PATCH", { content: "patched note" }],
+    ["supersede", "/v1/memories/supersede", "POST", { previous_category: "agent", previous_id: "mem-1", content: "replacement" }],
+    ["archive", "/v1/memories/agent/mem-1/archive", "POST", { reason: "done" }],
+    ["forget", "/v1/memories/agent/mem-1/forget", "POST", { reason: "obsolete" }],
+    ["restore", "/v1/memories/agent/mem-1/restore", "POST", { reason: "needed" }],
+  ];
+
+  for (const [label, mutationPath, mutationMethod, mutationBody] of mutations) {
+    let version = 1;
+    let callsA = 0;
+    let callsB = 0;
+    const wrapped = createOfflineRequest(async (pathname, method, _body, config) => {
+      if (config.token === configA.token) callsA += 1;
+      if (config.token === configB.token) callsB += 1;
+      if (method === "GET") return { id: "mem-1", version, label };
+      if (pathname === "/v1/recall") return { results: [{ id: "mem-1", version, label }] };
+      return { ok: true, action: label };
+    });
+
+    // Populate caches for identity A and identity B
+    assert.deepEqual(await wrapped(getPath, "GET", undefined, configA), { id: "mem-1", version: 1, label });
+    assert.deepEqual(await wrapped("/v1/recall", "POST", recallBody, configA), { results: [{ id: "mem-1", version: 1, label }] });
+    assert.deepEqual(await wrapped(getPath, "GET", undefined, configB), { id: "mem-1", version: 1, label });
+    assert.equal(callsA, 2);
+    assert.equal(callsB, 1);
+
+    // Run mutation for identity A
+    version = 2;
+    await wrapped(mutationPath, mutationMethod, mutationBody, configA);
+    assert.equal(callsA, 3);
+
+    // Identity A reads must bypass cleared cache and fetch fresh version 2
+    assert.deepEqual(await wrapped(getPath, "GET", undefined, configA), { id: "mem-1", version: 2, label });
+    assert.deepEqual(await wrapped("/v1/recall", "POST", recallBody, configA), { results: [{ id: "mem-1", version: 2, label }] });
+    assert.equal(callsA, 5, `expected fresh reads for identity A after ${label}`);
+
+    // Identity B must still serve its isolated cached version 1 without hitting backend
+    assert.deepEqual(await wrapped(getPath, "GET", undefined, configB), { id: "mem-1", version: 1, label });
+    assert.equal(callsB, 1, `expected identity B cache to stay isolated after ${label}`);
+
+    // Clean up A and B caches before next iteration
+    await rm(scopedQueueDir(root, configA), { recursive: true, force: true });
+    await rm(scopedQueueDir(root, configB), { recursive: true, force: true });
+  }
+});
+
+test("mutations clear cache even when MEMOREX_CACHE_TTL_SEC is unset, ignore missing cache dir, and preserve cache on failures, offline queue, or non-memory POSTs", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-cache-edges-test-"));
+  const queueDir = await mkdtemp(path.join(os.tmpdir(), "memorex-cache-edges-queue-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_CACHE_DIR", "MEMOREX_CACHE_TTL_SEC", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(queueDir, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_CACHE_DIR = root;
+  process.env.MEMOREX_QUEUE_DIR = queueDir;
+  delete process.env.MEMOREX_OFFLINE;
+
+  const config = { url: "https://hub.example", token: "token-edges" };
+  const getPath = "/v1/memories/agent/mem-edge";
+  let version = 1;
+  let calls = 0;
+  let failMutation = false;
+  let mutationResult = { ok: true };
+
+  const wrapped = createOfflineRequest(async (pathname, method) => {
+    calls += 1;
+    if (method === "GET") return { id: "mem-edge", version };
+    if (pathname === "/v1/mail/archive") return { ok: true };
+    if (pathname === "/v1/recall") return { results: [{ id: "mem-edge", version }] };
+    if (failMutation) throw new Error("500 backend failure");
+    return mutationResult;
+  });
+
+  // Mutation when cache directory does not exist yet must succeed without ENOENT error
+  await wrapped("/v1/memories", "POST", { content: "initial", category: "agent" }, config);
+  assert.equal(calls, 1);
+
+  // Populate cache with TTL enabled
+  process.env.MEMOREX_CACHE_TTL_SEC = "300";
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-edge", version: 1 });
+  assert.equal(calls, 2);
+
+  // Failed mutation (thrown error) preserves cache
+  version = 2;
+  failMutation = true;
+  await assert.rejects(wrapped("/v1/memories", "POST", { content: "bad", category: "agent" }, config), /500 backend failure/);
+  failMutation = false;
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-edge", version: 1 });
+  assert.equal(calls, 3);
+
+  // Unsuccessful mutation response ({ success: false }) preserves cache
+  mutationResult = { success: false, error: "rejected" };
+  await wrapped("/v1/memories", "POST", { content: "rejected", category: "agent" }, config);
+  mutationResult = { ok: true };
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-edge", version: 1 });
+  assert.equal(calls, 4);
+
+  // Offline queueing (MEMOREX_OFFLINE=1) preserves cache
+  process.env.MEMOREX_OFFLINE = "1";
+  const queued = await wrapped("/v1/memories", "POST", { content: "offline note", category: "agent" }, config);
+  assert.equal(queued.queued, true);
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-edge", version: 1 });
+  delete process.env.MEMOREX_OFFLINE;
+  assert.equal(calls, 4);
+
+  // Non-memory POST requests (/v1/recall non-compact and /v1/mail/...) preserve cache
+  await wrapped("/v1/recall", "POST", { profile: "personal", compact: false, query: "test" }, config);
+  await wrapped("/v1/mail/archive", "POST", { uid: 1 }, config);
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-edge", version: 1 });
+  assert.equal(calls, 6);
+
+  // Mutation run with MEMOREX_CACHE_TTL_SEC unset still clears prior cached reads
+  delete process.env.MEMOREX_CACHE_TTL_SEC;
+  await wrapped("/v1/memories/agent/mem-edge", "PATCH", { content: "updated" }, config);
+  assert.equal(calls, 7);
+
+  // Re-enabling TTL must fetch fresh version 2 instead of stale version 1
+  process.env.MEMOREX_CACHE_TTL_SEC = "300";
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-edge", version: 2 });
+  assert.equal(calls, 8);
+});
+
+test("offline replay clears scoped cache only when at least one store is sent and isolates other identities", async (t) => {
+  const cacheDir = await mkdtemp(path.join(os.tmpdir(), "memorex-replay-cache-test-"));
+  const queueDir = await mkdtemp(path.join(os.tmpdir(), "memorex-replay-queue-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_CACHE_DIR", "MEMOREX_CACHE_TTL_SEC", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(cacheDir, { recursive: true, force: true });
+    await rm(queueDir, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_CACHE_DIR = cacheDir;
+  process.env.MEMOREX_QUEUE_DIR = queueDir;
+  process.env.MEMOREX_CACHE_TTL_SEC = "300";
+  delete process.env.MEMOREX_OFFLINE;
+
+  const configA = { url: "https://hub.example", token: "replay-a" };
+  const configB = { url: "https://hub.example", token: "replay-b" };
+  const getPath = "/v1/memories/agent/mem-r";
+  let version = 1;
+  let callsA = 0;
+  let callsB = 0;
+
+  const wrapped = createOfflineRequest(async (_pathname, _method, _body, config) => {
+    if (config.token === configA.token) callsA += 1;
+    if (config.token === configB.token) callsB += 1;
+    return { id: "mem-r", version };
+  });
+
+  // Populate caches for A and B
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, configA), { id: "mem-r", version: 1 });
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, configB), { id: "mem-r", version: 1 });
+  assert.equal(callsA, 1);
+  assert.equal(callsB, 1);
+
+  // Empty replay must preserve cache
+  version = 2;
+  const emptyReplay = await handleOfflineCommand(["offline", "replay", "--confirm"], configA, assert.fail);
+  assert.deepEqual(emptyReplay.result.outcomes, []);
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, configA), { id: "mem-r", version: 1 });
+  assert.equal(callsA, 1);
+
+  // Queue a store offline for A, then fail replay (quarantined) -> cache must be preserved
+  process.env.MEMOREX_OFFLINE = "1";
+  const failedItem = await wrapped("/v1/memories", "POST", { content: "will fail", category: "agent" }, configA);
+  delete process.env.MEMOREX_OFFLINE;
+  const failedReplay = await handleOfflineCommand(["offline", "replay", "--confirm"], configA, async () => {
+    throw new Error("gateway 503");
+  });
+  assert.equal(failedReplay.result.outcomes[0].status, "quarantined");
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, configA), { id: "mem-r", version: 1 });
+  assert.equal(callsA, 1);
+
+  // Requeue and successfully replay with MEMOREX_CACHE_TTL_SEC unset -> cache for A must be cleared, B preserved
+  await handleOfflineCommand(["offline", "requeue", failedItem.id, "--confirm"], configA);
+  delete process.env.MEMOREX_CACHE_TTL_SEC;
+  const okReplay = await handleOfflineCommand(["offline", "replay", "--confirm"], configA, async () => ({ id: "mem-new", category: "agent" }));
+  assert.equal(okReplay.result.outcomes[0].status, "sent");
+
+  process.env.MEMOREX_CACHE_TTL_SEC = "300";
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, configA), { id: "mem-r", version: 2 });
+  assert.equal(callsA, 2);
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, configB), { id: "mem-r", version: 1 });
+  assert.equal(callsB, 1);
+});
+
+test("CLI supersede invalidates cached recall and get responses under MEMOREX_CACHE_TTL_SEC", async (t) => {
+  const cacheDir = await mkdtemp(path.join(os.tmpdir(), "memorex-cli-cache-e2e-"));
+  let superseded = false;
+  let recallHits = 0;
+  let getHits = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.method === "POST" && req.url === "/v1/recall") {
+        recallHits += 1;
+        const results = superseded
+          ? [{ id: "mem-new", category: "agent", content: "new active fact", lifecycle_status: "active", score: 0.95 }]
+          : [{ id: "mem-old", category: "agent", content: "old active fact", lifecycle_status: "active", score: 0.95 }];
+        res.end(JSON.stringify({ results }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/memories/agent/mem-old") {
+        getHits += 1;
+        res.end(JSON.stringify({
+          id: "mem-old",
+          category: "agent",
+          content: "old active fact",
+          lifecycle_status: superseded ? "superseded" : "active",
+        }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/memories/supersede") {
+        superseded = true;
+        res.end(JSON.stringify({ id: "mem-new", category: "agent", supersedes: "mem-old" }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(cacheDir, { recursive: true, force: true });
+  });
+
+  const cliEnv = {
+    ...process.env,
+    MEMOREX_URL: `http://127.0.0.1:${port}`,
+    MEMOREX_TOKEN: "cli-cache-e2e-token",
+    MEMOREX_CACHE_DIR: cacheDir,
+    MEMOREX_CACHE_TTL_SEC: "300",
+    MEMORY_HUB_PROJECT: "demo",
+  };
+
+  // Initial recall and get populate the response cache
+  const recall1 = JSON.parse((await execFileAsync(process.execPath, [CLI_PATH, "recall", "fact", "--project", "demo"], { env: cliEnv })).stdout);
+  assert.equal(recall1.results[0].id, "mem-old");
+  const get1 = JSON.parse((await execFileAsync(process.execPath, [CLI_PATH, "get", "agent", "mem-old"], { env: cliEnv })).stdout);
+  assert.equal(get1.lifecycle_status, "active");
+  assert.equal(recallHits, 1);
+  assert.equal(getHits, 1);
+
+  // Supersede mem-old -> must invalidate scoped cache
+  await execFileAsync(process.execPath, [CLI_PATH, "supersede", "agent", "mem-old", "new active fact", "--project", "demo"], { env: cliEnv });
+
+  // Subsequent recall and get must query the gateway and reflect the superseded state
+  const recall2 = JSON.parse((await execFileAsync(process.execPath, [CLI_PATH, "recall", "fact", "--project", "demo"], { env: cliEnv })).stdout);
+  assert.equal(recall2.results[0].id, "mem-new");
+  const get2 = JSON.parse((await execFileAsync(process.execPath, [CLI_PATH, "get", "agent", "mem-old"], { env: cliEnv })).stdout);
+  assert.equal(get2.lifecycle_status, "superseded");
+  assert.equal(recallHits, 2);
+  assert.equal(getHits, 2);
 });
