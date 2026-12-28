@@ -1155,8 +1155,9 @@ async function runMemory(args, { positional, options, filterArgs }) {
           metadata: supersedeMetadata(options.meta, options.project),
           related_to: parseRelatedTo(options["related-to"]),
         };
-        if (options["new-category"] !== undefined) {
-          payload.category = options["new-category"];
+        const newCategory = typeof options["new-category"] === "string" ? options["new-category"].trim() : "";
+        if (newCategory) {
+          payload.category = newCategory;
         }
         result = await request("/v1/memories/supersede", "POST", payload, config);
       }

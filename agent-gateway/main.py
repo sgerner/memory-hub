@@ -1297,7 +1297,7 @@ class MemorySupersede(MemoryStore):
     @field_validator("category")
     @classmethod
     def category_is_valid(cls, value: str | None) -> str | None:
-        if value is None:
+        if value is None or not value.strip():
             return None
         return validate_category(value)
 

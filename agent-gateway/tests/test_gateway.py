@@ -10169,3 +10169,151 @@ def test_supersede_preserves_writable_previous_category_and_falls_back_for_synce
         )
 
 
+def test_supersede_treats_blank_category_as_omitted(monkeypatch):
+    from pydantic import ValidationError
+
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    supersede_payloads: list[dict] = []
+
+    class CaptureSupersedeBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/supersede":
+                supersede_payloads.append(payload)
+            return await super().post(path, payload)
+
+    module.service.backend = CaptureSupersedeBackend()
+    monkeypatch.setattr(
+        module,
+        "DEFAULT_CATEGORIES",
+        ["agent", "emails", "obsidian", "documents", "code", "work", "notes"],
+    )
+
+    with TestClient(module.app) as client:
+        # Omitted, empty, and whitespace-only categories preserve writable previous_category.
+        for extra in ({}, {"category": ""}, {"category": "   \t "}):
+            resp = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={"previous_category": "work", "previous_id": "10", "content": "updated work", **extra},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["memory"]["category"] == "work"
+            assert supersede_payloads[-1]["category"] == "work"
+
+        # Synced previous_category with blank category still falls back to default_write_category().
+        for blank in ("", "   "):
+            resp_synced = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": "emails",
+                    "previous_id": "20",
+                    "content": "corrected email",
+                    "category": blank,
+                },
+            )
+            assert resp_synced.status_code == 200
+            assert resp_synced.json()["memory"]["category"] == "agent"
+            assert supersede_payloads[-1]["category"] == "agent"
+
+        # Valid explicit override continues to be honored.
+        resp_override = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "work",
+                "previous_id": "10",
+                "content": "moved to notes",
+                "category": "notes",
+            },
+        )
+        assert resp_override.status_code == 200
+        assert resp_override.json()["memory"]["category"] == "notes"
+        assert supersede_payloads[-1]["category"] == "notes"
+
+        # Invalid or disabled non-blank categories still fail with HTTP 422.
+        for bad_category in ("INVALID!", "disabled_cat"):
+            resp_bad = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": "work",
+                    "previous_id": "10",
+                    "content": "bad category",
+                    "category": bad_category,
+                },
+            )
+            assert resp_bad.status_code == 422
+
+        # Blank previous_category still fails with HTTP 422.
+        for bad_prev in ("", "   "):
+            resp_bad_prev = client.post(
+                "/v1/memories/supersede",
+                headers=headers,
+                json={
+                    "previous_category": bad_prev,
+                    "previous_id": "10",
+                    "content": "blank previous category",
+                },
+            )
+            assert resp_bad_prev.status_code == 422
+
+    # FastMCP memory_supersede follows the same blank-category normalization rules.
+    for blank in (None, "", "   \t "):
+        mcp_work = asyncio.run(
+            module.memory_supersede(
+                previous_category="work",
+                previous_id="30",
+                content="mcp work update",
+                category=blank,
+            )
+        )
+        assert mcp_work["memory"]["category"] == "work"
+        assert supersede_payloads[-1]["category"] == "work"
+
+    for blank in ("", "   "):
+        mcp_synced = asyncio.run(
+            module.memory_supersede(
+                previous_category="documents",
+                previous_id="31",
+                content="mcp doc fix",
+                category=blank,
+            )
+        )
+        assert mcp_synced["memory"]["category"] == "agent"
+        assert supersede_payloads[-1]["category"] == "agent"
+
+    mcp_override = asyncio.run(
+        module.memory_supersede(
+            previous_category="work",
+            previous_id="30",
+            content="mcp override",
+            category="notes",
+        )
+    )
+    assert mcp_override["memory"]["category"] == "notes"
+    assert supersede_payloads[-1]["category"] == "notes"
+
+    for bad_category in ("INVALID!", "disabled_cat"):
+        with pytest.raises(ValidationError):
+            asyncio.run(
+                module.memory_supersede(
+                    previous_category="work",
+                    previous_id="30",
+                    content="mcp bad category",
+                    category=bad_category,
+                )
+            )
+
+    for bad_prev in ("", "   "):
+        with pytest.raises(ValidationError):
+            asyncio.run(
+                module.memory_supersede(
+                    previous_category=bad_prev,
+                    previous_id="30",
+                    content="mcp blank previous",
+                )
+            )
+
+
