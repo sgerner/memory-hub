@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 import time
 from unittest.mock import AsyncMock, patch
@@ -160,6 +161,112 @@ def test_codex_reports_limits_and_restarts_after_a_crash(codex):
             await client.close()
 
     assert asyncio.run(run()) == (1800, "effort=None refused=True")
+
+
+FLAKY_INIT_CODEX = r"""
+import json, os, sys
+mode, fail_path, ready_path = sys.argv[1], sys.argv[2], sys.argv[3]
+def send(message): print(json.dumps(message), flush=True)
+should_fail = os.path.exists(fail_path)
+initialized = False
+for line in sys.stdin:
+    message = json.loads(line)
+    method, request = message.get("method"), message.get("id")
+    if method == "initialize":
+        if should_fail and mode in ("timeout", "cancel"):
+            with open(ready_path, "w") as handle:
+                handle.write(str(os.getpid()))
+            continue
+        if should_fail and mode == "error":
+            send({"id": request, "error": {"code": -32000, "message": "init failed"}})
+            continue
+        send({"id": request, "result": {}})
+    elif method == "initialized":
+        initialized = True
+    elif request is not None:
+        send({"id": request, "result": {"pid": os.getpid(), "initialized": initialized}})
+"""
+
+
+def _make_flaky_codex(tmp_path, mode):
+    script = tmp_path / f"flaky_{mode}.py"
+    script.write_text(FLAKY_INIT_CODEX)
+    fail_path = tmp_path / f"fail_{mode}.txt"
+    fail_path.write_text("1")
+    ready_path = tmp_path / f"ready_{mode}.txt"
+    client = provider.Codex(
+        str(tmp_path / f"home_{mode}"),
+        (sys.executable, str(script), mode, str(fail_path), str(ready_path)),
+    )
+    return client, fail_path, ready_path
+
+
+@pytest.mark.parametrize("mode", ["timeout", "error"])
+def test_codex_tears_down_subprocess_on_initialize_failure_and_recovers(tmp_path, mode):
+    async def run():
+        client, fail_path, _ = _make_flaky_codex(tmp_path, mode)
+        original_send = client._send
+        seen_pids = []
+
+        async def fast_init_send(method, params, timeout=60):
+            if client.process is not None:
+                seen_pids.append(client.process.pid)
+            short_timeout = 0.2 if method == "initialize" and mode == "timeout" and fail_path.exists() else timeout
+            return await original_send(method, params, short_timeout)
+
+        client._send = fast_init_send
+        try:
+            expected_error = "did not answer in time" if mode == "timeout" else "init failed"
+            with pytest.raises(provider.ProviderError, match=expected_error):
+                await client.call("ping", {})
+            assert client.process is None
+            assert client.reader is None
+            first_pid = seen_pids[0]
+            with pytest.raises(ProcessLookupError):
+                os.kill(first_pid, 0)
+            # Closing again after failed startup remains idempotent.
+            await client.close()
+
+            fail_path.unlink()
+            result = await client.call("ping", {})
+            assert result["initialized"] is True
+            assert result["pid"] != first_pid
+            assert client.process is not None and client.process.pid == result["pid"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_codex_tears_down_subprocess_on_initialize_cancel_and_recovers(tmp_path):
+    async def run():
+        client, fail_path, ready_path = _make_flaky_codex(tmp_path, "cancel")
+        try:
+            task = asyncio.create_task(client.call("ping", {}))
+            deadline = time.monotonic() + 5
+            while not ready_path.exists():
+                assert time.monotonic() < deadline, "fake codex did not receive initialize in time"
+                await asyncio.sleep(0.01)
+            first_pid = int(ready_path.read_text())
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert client.process is None
+            assert client.reader is None
+            with pytest.raises(ProcessLookupError):
+                os.kill(first_pid, 0)
+            # Closing again after cancelled startup remains idempotent.
+            await client.close()
+
+            fail_path.unlink()
+            result = await client.call("ping", {})
+            assert result["initialized"] is True
+            assert result["pid"] != first_pid
+            assert client.process is not None and client.process.pid == result["pid"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
 
 
 def test_control_signs_in_and_never_publishes_the_email(codex, tmp_path):

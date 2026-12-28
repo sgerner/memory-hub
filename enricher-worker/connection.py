@@ -262,9 +262,13 @@ class Codex:
                 )
             except OSError as exc:
                 raise ProviderError("Codex could not be started on the server") from exc
-            self.reader = asyncio.create_task(self._read(self.process))
-            await self._send("initialize", {"clientInfo": {"name": "memory_enricher", "title": "Memory enrichment", "version": "1"}})
-            self._write({"method": "initialized"})
+            try:
+                self.reader = asyncio.create_task(self._read(self.process))
+                await self._send("initialize", {"clientInfo": {"name": "memory_enricher", "title": "Memory enrichment", "version": "1"}})
+                self._write({"method": "initialized"})
+            except BaseException:
+                await self.close()
+                raise
 
     def _write(self, message):
         self.process.stdin.write((json.dumps(message) + "\n").encode())
@@ -409,11 +413,18 @@ class Codex:
             raise ProviderError(str(result.get("error") or "ChatGPT did not confirm the sign-in")[:300])
 
     async def close(self):
-        if self.process and self.process.returncode is None:
-            self.process.kill()
-            await self.process.wait()
-        if self.reader:
-            await asyncio.gather(self.reader, return_exceptions=True)
+        try:
+            if self.process and self.process.returncode is None:
+                try:
+                    self.process.kill()
+                except ProcessLookupError:
+                    pass
+                await self.process.wait()
+            if self.reader:
+                await asyncio.gather(self.reader, return_exceptions=True)
+        finally:
+            self.process = None
+            self.reader = None
 
 
 async def complete(session, codex, connection, system, user):
