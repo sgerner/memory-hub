@@ -111,7 +111,11 @@ class _StrictDuplicateColumnCursor:
             return
 
         if normalized.startswith("SELECT superseded_by_category, superseded_by_id"):
-            self._result = {"superseded_by_category": None, "superseded_by_id": None}
+            self._result = {
+                "superseded_by_category": None,
+                "superseded_by_id": None,
+                "lifecycle_status": None,
+            }
             return
 
         if normalized.startswith("INSERT INTO "):
