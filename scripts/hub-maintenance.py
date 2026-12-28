@@ -35,7 +35,7 @@ ACTION_ALIASES = {"health": "worker-health"}
 # services such as memory-db and agentmemory are deliberately not
 # restart targets of this tool.
 #
-# DEFAULT_WORKERS are the 9 standard local-stack workers checked by
+# DEFAULT_WORKERS are the 6 standard local-stack workers checked by
 # default `worker-health`. OPTIONAL_WORKERS (behind optional Compose
 # profiles) remain allowlisted for explicit `--worker` checks and
 # restarts, but are omitted from default `worker-health`.
@@ -44,10 +44,8 @@ DEFAULT_WORKERS = (
     "email-worker",
     "embedding-worker",
     "enricher-worker",
-    "enricher-worker-opencode",
     "github-worker",
     "obsidian-worker",
-    "reflection-worker",
 )
 OPTIONAL_WORKERS = ("embedding-worker-remote",)
 WORKERS = tuple(sorted(DEFAULT_WORKERS + OPTIONAL_WORKERS))

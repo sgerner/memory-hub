@@ -30,7 +30,7 @@ type CatalogProvider = {
 export type Catalog = Record<string, CatalogProvider>;
 
 export type Connection =
-	| { type: 'builtin' }
+	| { type: 'none' }
 	| { type: 'chatgpt'; model: string; model_name: string; effort: string }
 	| {
 			type: 'api_key';
@@ -160,7 +160,8 @@ export function listModels(catalog: Catalog, providerId: string) {
 }
 
 export async function loadConnection(): Promise<Connection> {
-	return readJson<Connection>(connectionPath, { type: 'builtin' });
+	const connection = await readJson<Connection>(connectionPath, { type: 'none' });
+	return connection.type === 'chatgpt' || connection.type === 'api_key' ? connection : { type: 'none' };
 }
 
 /** What the page may show. The key itself never leaves the server. */
@@ -174,10 +175,6 @@ export async function loadPublicConnection() {
 export async function saveConnection(form: FormData, catalog: () => Promise<Catalog> = loadCatalog) {
 	const field = (name: string) => String(form.get(name) ?? '').trim();
 	const type = field('type');
-	if (type === 'builtin') {
-		await writeJson(connectionPath, { type });
-		return;
-	}
 	const model = field('model');
 	if (type === 'chatgpt') {
 		const { chatgpt } = await loadConnectionStatus();

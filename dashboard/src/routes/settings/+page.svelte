@@ -198,7 +198,7 @@
 		const connection = data.enrichmentConnection;
 		if (connection.type === 'chatgpt') return `ChatGPT subscription, ${connection.model_name}`;
 		if (connection.type === 'api_key') return `${connection.provider_name}, ${connection.model_name}`;
-		return 'Using the server\'s .env settings';
+		return 'No provider chosen';
 	};
 
 	function focusExplorerHeading(root: BrowserRoot) {

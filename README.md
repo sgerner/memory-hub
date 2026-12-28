@@ -77,11 +77,12 @@ This stack is intentionally opinionated.
 
    Enrichment uses a remote LLM for summaries, metadata, and canonical text, then saves the result back through the backend so the final record can be re-embedded.
 
-   Choose the provider in the dashboard under Settings → Enrichment. It overrides the enrichment providers set in `.env`:
+   Choose the provider in the dashboard under Settings → Enrichment. New records wait until you do:
 
    - **ChatGPT subscription:** sign in with a device code. Usage counts towards the plan's Codex limits. Your ChatGPT security settings may need device code login turned on.
    - **API key:** pick any supported provider and model from [models.dev](https://models.dev). Reasoning is turned off, or set to the lowest level the model allows.
-   - **Server .env:** the NVIDIA and OpenCode providers, keys, and models from `.env`.
+
+   The same provider combines related agent notes into broader ones once an hour.
 
    The key is stored in `settings/enrichment-provider.json`. ChatGPT tokens are stored in `codex/` and are left out of backups, so sign in again after a restore. When a provider fails, the worker waits longer after each attempt and the settings page shows why.
 
@@ -144,16 +145,6 @@ The stack is driven by `.env`. The most important values are:
 | `GEMINI_API_KEY` | Optional Gemini embedding key for temporary offload or migration work |
 | `GEMINI_EMBED_MODEL` | Gemini embedding model name |
 | `GEMINI_OUTPUT_DIMENSIONALITY` | Gemini output size, kept aligned with the vector schema when used |
-| `LLM_BASE_URL` | Primary enrichment provider base URL |
-| `LLM_FREE_BASE_URL` | Fallback enrichment provider base URL |
-| `LLM_MODEL` | Primary enrichment model |
-| `LLM_API_KEY` | Primary enrichment token |
-| `LLM_FALLBACK_API_KEY` | Fallback enrichment token |
-| `NVIDIA_BASE_URL` | NVIDIA NIM base URL for the email enrichment lane |
-| `NVIDIA_MODEL` | NVIDIA NIM enrichment model |
-| `NVIDIA_REQUESTS_PER_MINUTE` | Hard rate cap for the NVIDIA email lane |
-| `NVIDIA_ENABLE_THINKING` | Whether to allow NIM thinking; defaults to `false` |
-| `ENRICH_FALLBACK_REQUESTS_PER_MINUTE` | Rate cap for the OpenCode enrichment lane |
 | `BACKUP_INTERVAL_SECONDS` | Backup cadence, daily by default |
 | `BACKUP_DB_READY_TIMEOUT_SECONDS` | How long the backup stager waits for PostgreSQL before recording an error |
 | `BACKUP_DB_DUMP_JOBS` | Parallel jobs used by the directory-format dump; keep at `1` to minimize load |
@@ -370,10 +361,10 @@ The backup stager runs daily by default. Historical versions are retained by Kop
 
 Staged backup artifacts (`backups/agentmemory-db/`, `backups/memory-hub-settings.tar.gz`, `backups/manifest.json`, and `backups/mail-journal/` when mail is enabled) and entries inside `memory-hub-settings.tar.gz` are handed off to `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`) while keeping private `0700`/`0600` modes, so non-root operators and host backup tools such as Kopia can read and extract them without `sudo`.
 
-To restore the database dump against an empty or disposable target database, first stop all active database writers (`agentmemory`, `embedding-worker`, `embedding-worker-remote`, `backup-stager`, ingestion workers, enrichment workers, and `reflection-worker`) if the stack is running so no live process mutates tables or holds locks during recovery. Note that `pg_restore --clean --if-exists` only drops and recreates objects present in the dump and does not remove extra objects created after the backup, so use an empty or disposable target database when you need a full replacement. Then run the dedicated `db-restore` one-shot service (in the `tools` profile, which shares the PostgreSQL connection variables and `/backups` mount without pulling in `agentmemory` or `ollama`; it validates `/backups/agentmemory-db` with `pg_restore --list`, waits for PostgreSQL readiness up to `RESTORE_DB_READY_TIMEOUT_SECONDS`, and runs `pg_restore` atomically with `--single-transaction --exit-on-error` so a failed restore rolls back cleanly), and extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR` (using `--no-same-owner` as defense-in-depth so restored files always match the operator UID even when restoring older root-owned archives):
+To restore the database dump against an empty or disposable target database, first stop all active database writers (`agentmemory`, `embedding-worker`, `embedding-worker-remote`, `backup-stager`, ingestion workers, and the enrichment worker) if the stack is running so no live process mutates tables or holds locks during recovery. Note that `pg_restore --clean --if-exists` only drops and recreates objects present in the dump and does not remove extra objects created after the backup, so use an empty or disposable target database when you need a full replacement. Then run the dedicated `db-restore` one-shot service (in the `tools` profile, which shares the PostgreSQL connection variables and `/backups` mount without pulling in `agentmemory` or `ollama`; it validates `/backups/agentmemory-db` with `pg_restore --list`, waits for PostgreSQL readiness up to `RESTORE_DB_READY_TIMEOUT_SECONDS`, and runs `pg_restore` atomically with `--single-transaction --exit-on-error` so a failed restore rolls back cleanly), and extract `backups/memory-hub-settings.tar.gz` directly into `MEMORY_DATA_DIR` (using `--no-same-owner` as defense-in-depth so restored files always match the operator UID even when restoring older root-owned archives):
 
 ```bash
-docker compose --profile local-backend --profile local-db --profile local-ollama --profile remote-embedding stop agentmemory embedding-worker embedding-worker-remote backup-stager docs-worker email-worker obsidian-worker github-worker enricher-worker enricher-worker-opencode reflection-worker
+docker compose --profile local-backend --profile local-db --profile local-ollama --profile remote-embedding stop agentmemory embedding-worker embedding-worker-remote backup-stager docs-worker email-worker obsidian-worker github-worker enricher-worker
 docker compose --profile tools run --rm db-restore
 tar --no-same-owner -xzf "$MEMORY_DATA_DIR/backups/memory-hub-settings.tar.gz" -C "$MEMORY_DATA_DIR"
 ```
@@ -416,9 +407,9 @@ Restore order:
 1. Restore the runtime data (including `MEMORY_DATA_DIR/backups/`) and any local source trees.
 2. Restore or recreate `.env`.
 3. Restore `/etc/docker/daemon.json` if you use a custom Docker daemon config.
-4. If the stack is already running, stop all active database writers (`agentmemory`, `embedding-worker`, `embedding-worker-remote`, `backup-stager`, ingestion workers, enrichment workers, and `reflection-worker`) before restoring so no live writers hold locks or mutate tables. Ensure `memory-db` is started (if using the local backend), then restore the PostgreSQL dump against an empty or disposable target database with the dedicated `db-restore` service (which validates `/backups/agentmemory-db` with `pg_restore --list`, waits for PostgreSQL readiness with `pg_isready`, and runs `pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges --single-transaction --exit-on-error /backups/agentmemory-db`; note that `--clean --if-exists` only drops and recreates objects present in the dump and does not guarantee a full replacement of an existing database with extra post-backup objects):
+4. If the stack is already running, stop all active database writers (`agentmemory`, `embedding-worker`, `embedding-worker-remote`, `backup-stager`, ingestion workers, and the enrichment worker) before restoring so no live writers hold locks or mutate tables. Ensure `memory-db` is started (if using the local backend), then restore the PostgreSQL dump against an empty or disposable target database with the dedicated `db-restore` service (which validates `/backups/agentmemory-db` with `pg_restore --list`, waits for PostgreSQL readiness with `pg_isready`, and runs `pg_restore --dbname="$PGDATABASE" --format=directory --clean --if-exists --no-owner --no-privileges --single-transaction --exit-on-error /backups/agentmemory-db`; note that `--clean --if-exists` only drops and recreates objects present in the dump and does not guarantee a full replacement of an existing database with extra post-backup objects):
    ```bash
-   docker compose --profile local-backend --profile local-db --profile local-ollama --profile remote-embedding stop agentmemory embedding-worker embedding-worker-remote backup-stager docs-worker email-worker obsidian-worker github-worker enricher-worker enricher-worker-opencode reflection-worker
+   docker compose --profile local-backend --profile local-db --profile local-ollama --profile remote-embedding stop agentmemory embedding-worker embedding-worker-remote backup-stager docs-worker email-worker obsidian-worker github-worker enricher-worker
    docker compose --profile local-db up -d memory-db
    docker compose --profile tools run --rm db-restore
    ```
@@ -556,7 +547,7 @@ Profiles guide retrieval. Anyone with a shared gateway credential can request ot
 
 Mark temporary handoffs with `retention=ephemeral`. Normal recall hides them after seven days by default. Set `EPHEMERAL_RECALL_DAYS=0` to disable expiry. This is a search filter on backend creation timestamps. History remains available through explicit inactive searches and through reads with `include_inactive=true`. Legacy rows without a numeric timestamp remain visible. Normal and durable memories have no time limit.
 
-The optional reflection worker only synthesizes active, non-ephemeral agent notes with explicit project or repository metadata, separately per project. It sends source text to the configured synthesis provider. Keep sensitive content out of that worker unless the provider is approved for it.
+The enrichment worker also combines related agent notes. It only uses active, non-ephemeral agent notes with explicit project or repository metadata, separately per project. It sends their text to the provider chosen in Settings → Enrichment. Keep sensitive content out of agent notes unless that provider is approved for it.
 
 Once a day the same worker archives automatic agent notes that are over 7 days old and only report finished work, such as a merge or a branch cleanup. It uses a fixed word rule, so no text leaves the server. Notes stored on purpose, durable notes, preferences and restored notes are never touched. Archived notes stay in the database: `memorex restore agent <id> --reason "..."` brings one back for good.
 

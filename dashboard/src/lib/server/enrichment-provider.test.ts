@@ -112,7 +112,6 @@ describe('enrichment provider', () => {
 		await assert.rejects(save({ type: 'chatgpt', model: 'big' }), /Choose a model/);
 		await save({ type: 'chatgpt', model: 'small' });
 		assert.deepEqual(await loadConnection(), { type: 'chatgpt', model: 'small', model_name: 'Small', effort: 'low' });
-		await save({ type: 'builtin' });
-		assert.deepEqual(await loadConnection(), { type: 'builtin' });
+		await assert.rejects(save({ type: 'builtin' }), /Choose a provider/);
 	});
 });

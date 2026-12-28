@@ -28,7 +28,6 @@ UNPROFILED_SERVICES = {
     "obsidian-worker",
     "github-worker",
     "enricher-worker",
-    "enricher-worker-opencode",
 }
 
 LOCAL_BACKEND_SERVICES = {
@@ -36,7 +35,6 @@ LOCAL_BACKEND_SERVICES = {
     "agentmemory",
     "embedding-worker",
     "backup-stager",
-    "reflection-worker",
 }
 
 LOCAL_DB_SERVICES = {"memory-db"}
