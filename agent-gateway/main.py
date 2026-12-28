@@ -1472,6 +1472,14 @@ def is_inactive_memory(memory: dict[str, Any], *, now: float | None = None) -> b
     return lifecycle_status_for(memory, now=now) != "active"
 
 
+def _has_explicit_lifecycle_filter(request: MemoryRecall) -> bool:
+    if any(key.lower() == "lifecycle_status" for key in (request.metadata or {})):
+        return True
+    if request.filters and any(f.key.lower() == "lifecycle_status" for f in request.filters):
+        return True
+    return False
+
+
 def protect_mail_identity(category: str, metadata: dict[str, Any]) -> None:
     # Only the trusted ingestion backend may bind a record to an IMAP message.
     identity = {"account", "folder", "uid", "uidvalidity", "message_id"}
@@ -1513,8 +1521,9 @@ class MemoryService:
         if not categories:
             raise HTTPException(422, "No enabled categories for this profile")
         score_cutoff = request.min_score if request.min_score is not None and request.min_score > 0.0 else None
+        enforce_active_only = not request.include_inactive and not _has_explicit_lifecycle_filter(request)
         needs_headroom = (
-            not request.include_inactive
+            enforce_active_only
             or (request.compact and "agent" in categories)
             or score_cutoff is not None
             or bool(request.project)
@@ -1718,7 +1727,7 @@ class MemoryService:
                 if dropped is not None:
                     dropped["category_excluded"] += 1
                 continue
-            if not request.include_inactive and is_inactive_memory(row):
+            if enforce_active_only and is_inactive_memory(row):
                 if dropped is not None:
                     dropped["inactive"] += 1
                 continue

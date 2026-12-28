@@ -345,21 +345,21 @@ class SearchPipelineTests(unittest.TestCase):
             )
 
     def test_build_metadata_where_not_equal_is_null_safe_and_handles_missing_column(self):
-        existing = {"id", "document", "embedding", "lifecycle_status"}
+        existing = {"id", "document", "embedding", "status"}
         where_sql, where_vals = main.build_metadata_where(
             None,
-            [main.FilterCriteria(key="lifecycle_status", op="!=", value="archived")],
+            [main.FilterCriteria(key="status", op="!=", value="archived")],
             existing,
         )
-        self.assertEqual(where_sql, "WHERE t.lifecycle_status IS DISTINCT FROM %s")
+        self.assertEqual(where_sql, "WHERE t.status IS DISTINCT FROM %s")
         self.assertEqual(where_vals, ["archived"])
 
         where_sql, where_vals = main.build_metadata_where(
             None,
-            [main.FilterCriteria(key="lifecycle_status", op="!=", value=None)],
+            [main.FilterCriteria(key="status", op="!=", value=None)],
             existing,
         )
-        self.assertEqual(where_sql, "WHERE t.lifecycle_status IS DISTINCT FROM %s")
+        self.assertEqual(where_sql, "WHERE t.status IS DISTINCT FROM %s")
         self.assertEqual(where_vals, [None])
 
         # Missing column: every row is treated as NULL
@@ -367,7 +367,7 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(
             main.build_metadata_where(
                 None,
-                [main.FilterCriteria(key="lifecycle_status", op="!=", value="archived")],
+                [main.FilterCriteria(key="status", op="!=", value="archived")],
                 absent,
             ),
             ("", []),
@@ -375,39 +375,39 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertEqual(
             main.build_metadata_where(
                 None,
-                [main.FilterCriteria(key="lifecycle_status", op="!=", value=None)],
+                [main.FilterCriteria(key="status", op="!=", value=None)],
                 absent,
             ),
             ("WHERE FALSE", []),
         )
 
     def test_build_metadata_where_equality_treats_missing_column_as_null(self):
-        existing = {"id", "document", "embedding", "source", "lifecycle_status"}
+        existing = {"id", "document", "embedding", "source", "status", "lifecycle_status"}
         absent = {"id", "document", "embedding", "source"}
 
         # Existing column: null equality emits IS NULL
         self.assertEqual(
-            main.build_metadata_where({"lifecycle_status": None}, None, existing),
-            ("WHERE t.lifecycle_status IS NULL", []),
+            main.build_metadata_where({"status": None}, None, existing),
+            ("WHERE t.status IS NULL", []),
         )
         self.assertEqual(
             main.build_metadata_where(
                 None,
-                [main.FilterCriteria(key="lifecycle_status", op="=", value=None)],
+                [main.FilterCriteria(key="status", op="=", value=None)],
                 existing,
             ),
-            ("WHERE t.lifecycle_status IS NULL", []),
+            ("WHERE t.status IS NULL", []),
         )
 
         # Missing column: every row is treated as NULL
         self.assertEqual(
-            main.build_metadata_where({"lifecycle_status": None}, None, absent),
+            main.build_metadata_where({"status": None}, None, absent),
             ("", []),
         )
         self.assertEqual(
             main.build_metadata_where(
                 None,
-                [main.FilterCriteria(key="lifecycle_status", op="=", value=None)],
+                [main.FilterCriteria(key="status", op="=", value=None)],
                 absent,
             ),
             ("", []),
@@ -415,13 +415,13 @@ class SearchPipelineTests(unittest.TestCase):
 
         # Missing column with non-null equality still fails closed
         self.assertEqual(
-            main.build_metadata_where({"lifecycle_status": "active"}, None, absent),
+            main.build_metadata_where({"status": "active"}, None, absent),
             ("WHERE FALSE", []),
         )
         self.assertEqual(
             main.build_metadata_where(
                 None,
-                [main.FilterCriteria(key="lifecycle_status", op="=", value="active")],
+                [main.FilterCriteria(key="status", op="=", value="active")],
                 absent,
             ),
             ("WHERE FALSE", []),
@@ -429,14 +429,14 @@ class SearchPipelineTests(unittest.TestCase):
 
         # Combined with present-column filter: other clauses are preserved
         self.assertEqual(
-            main.build_metadata_where({"lifecycle_status": None, "source": "docs"}, None, absent),
+            main.build_metadata_where({"status": None, "source": "docs"}, None, absent),
             ("WHERE t.source = %s", ["docs"]),
         )
         self.assertEqual(
             main.build_metadata_where(
                 None,
                 [
-                    main.FilterCriteria(key="lifecycle_status", op="=", value=None),
+                    main.FilterCriteria(key="status", op="=", value=None),
                     main.FilterCriteria(key="source", op="=", value="docs"),
                 ],
                 absent,
@@ -5738,6 +5738,209 @@ class TestSearchRecencyDecayValidation(unittest.TestCase):
             decayed[0]["_recency_multiplier"],
             places=9,
         )
+
+    def test_build_metadata_where_lifecycle_status_five_state_parity(self):
+        full_cols = {
+            "id",
+            "document",
+            "embedding",
+            "lifecycle_status",
+            "superseded_by_id",
+            "retention",
+            "created_at",
+        }
+        with patch.object(main, "EPHEMERAL_RECALL_DAYS", 7):
+            for state in ("active", "archived", "forgotten", "superseded", "expired"):
+                for include_inactive in (True, False):
+                    with self.subTest(state=state, include_inactive=include_inactive):
+                        top_level = main.build_metadata_where(
+                            None,
+                            None,
+                            full_cols,
+                            include_inactive=include_inactive,
+                            lifecycle_status=state,
+                        )
+                        from_metadata = main.build_metadata_where(
+                            {"lifecycle_status": f" {state.upper()} "},
+                            None,
+                            full_cols,
+                            include_inactive=include_inactive,
+                        )
+                        from_filter = main.build_metadata_where(
+                            None,
+                            [main.FilterCriteria(key="lifecycle_status", op="=", value=f" {state.upper()} ")],
+                            full_cols,
+                            include_inactive=include_inactive,
+                        )
+                        self.assertEqual(from_metadata, top_level)
+                        self.assertEqual(from_filter, top_level)
+
+    def test_build_metadata_where_lifecycle_status_in_not_equal_and_missing_cols(self):
+        full_cols = {
+            "id",
+            "document",
+            "embedding",
+            "lifecycle_status",
+            "superseded_by_id",
+            "retention",
+            "created_at",
+        }
+        with patch.object(main, "EPHEMERAL_RECALL_DAYS", 7):
+            # op="in" OR-joins five-state predicates and suppresses default active-only clause
+            in_sql, in_vals = main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="lifecycle_status", op="in", value=["archived", "SUPERSEDED", "archived"])],
+                full_cols,
+                include_inactive=False,
+            )
+            self.assertEqual(in_vals, ["archived"])
+            self.assertIn("t.lifecycle_status = %s", in_sql)
+            self.assertIn("btrim(t.superseded_by_id) <> ''", in_sql)
+            self.assertIn(" OR ", in_sql)
+            self.assertNotIn("t.lifecycle_status = 'active'", in_sql)
+
+            # Comma-separated string for op="in" produces identical SQL
+            csv_sql, csv_vals = main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="lifecycle_status", op="in", value="archived, superseded")],
+                full_cols,
+                include_inactive=False,
+            )
+            self.assertEqual((csv_sql, csv_vals), (in_sql, in_vals))
+
+            # op="!=" emits null-safe IS NOT TRUE negation and suppresses default active-only clause
+            neq_sql, neq_vals = main.build_metadata_where(
+                None,
+                [main.FilterCriteria(key="lifecycle_status", op="!=", value="superseded")],
+                full_cols,
+                include_inactive=False,
+            )
+            self.assertEqual(neq_vals, [])
+            self.assertTrue(neq_sql.startswith("WHERE (("))
+            self.assertTrue(neq_sql.endswith(") IS NOT TRUE)"))
+            self.assertIn("btrim(t.superseded_by_id) <> ''", neq_sql)
+            self.assertNotIn("t.lifecycle_status = 'active'", neq_sql)
+
+            # Missing all lifecycle columns: legacy rows are active
+            minimal_cols = {"id", "document", "embedding"}
+            self.assertEqual(
+                main.build_metadata_where({"lifecycle_status": "active"}, None, minimal_cols),
+                ("", []),
+            )
+            for inactive_state in ("archived", "forgotten", "superseded", "expired"):
+                self.assertEqual(
+                    main.build_metadata_where({"lifecycle_status": inactive_state}, None, minimal_cols),
+                    ("WHERE FALSE", []),
+                )
+                self.assertEqual(
+                    main.build_metadata_where(
+                        None,
+                        [main.FilterCriteria(key="lifecycle_status", op="!=", value=inactive_state)],
+                        minimal_cols,
+                    ),
+                    ("", []),
+                )
+            self.assertEqual(
+                main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="lifecycle_status", op="!=", value="active")],
+                    minimal_cols,
+                ),
+                ("WHERE FALSE", []),
+            )
+            self.assertEqual(
+                main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="lifecycle_status", op="in", value=["archived", "expired"])],
+                    minimal_cols,
+                ),
+                ("WHERE FALSE", []),
+            )
+            self.assertEqual(
+                main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="lifecycle_status", op="in", value=["active", "archived"])],
+                    minimal_cols,
+                ),
+                ("", []),
+            )
+
+            # Partial columns: superseded_by_id without lifecycle_status
+            superseded_only_cols = {"id", "document", "superseded_by_id"}
+            self.assertEqual(
+                main.build_metadata_where({"lifecycle_status": "superseded"}, None, superseded_only_cols),
+                main.build_metadata_where(None, None, superseded_only_cols, lifecycle_status="superseded"),
+            )
+
+            # Partial columns: archived satisfiable, expired unsatisfiable -> reduces to archived predicate
+            no_ephemeral_cols = {"id", "document", "lifecycle_status", "superseded_by_id"}
+            self.assertEqual(
+                main.build_metadata_where(
+                    None,
+                    [main.FilterCriteria(key="lifecycle_status", op="in", value=["archived", "expired"])],
+                    no_ephemeral_cols,
+                ),
+                main.build_metadata_where(None, None, no_ephemeral_cols, lifecycle_status="archived"),
+            )
+
+    def test_build_metadata_where_lifecycle_status_rejects_invalid_values_and_operators(self):
+        cols = {"id", "document", "embedding", "lifecycle_status", "superseded_by_id", "retention", "created_at"}
+        for bad_val in (None, "", "   ", "unknown", 123, True):
+            with self.subTest(metadata_val=bad_val):
+                with self.assertRaises(ValueError):
+                    main.build_metadata_where({"lifecycle_status": bad_val}, None, cols)
+            for op in ("=", "!="):
+                with self.subTest(op=op, filter_val=bad_val):
+                    with self.assertRaises(ValueError):
+                        main.build_metadata_where(
+                            None,
+                            [main.FilterCriteria(key="lifecycle_status", op=op, value=bad_val)],
+                            cols,
+                        )
+
+        for bad_in in (["archived", "bogus"], [123], [True]):
+            with self.subTest(bad_in=bad_in):
+                with self.assertRaises(ValueError):
+                    main.build_metadata_where(
+                        None,
+                        [main.FilterCriteria(key="lifecycle_status", op="in", value=bad_in)],
+                        cols,
+                    )
+
+        for bad_op in ("contains", ">", ">=", "<", "<="):
+            with self.subTest(bad_op=bad_op):
+                with self.assertRaises(ValueError):
+                    main.build_metadata_where(
+                        None,
+                        [main.FilterCriteria(key="lifecycle_status", op=bad_op, value="active")],
+                        cols,
+                    )
+                with self.assertRaises(HTTPException) as ctx:
+                    main._build_category_search_plan(
+                        category="agent",
+                        table_name="memory_agent",
+                        existing_cols=cols,
+                        lexical_ready=False,
+                        query_text="hello",
+                        emb_str="[0.1,0.2]",
+                        limit=5,
+                        metadata=None,
+                        filters=[main.FilterCriteria(key="lifecycle_status", op=bad_op, value="active")],
+                    )
+                self.assertEqual(ctx.exception.status_code, 422)
+
+        with self.assertRaises(HTTPException) as ctx:
+            main._build_category_search_plan(
+                category="agent",
+                table_name="memory_agent",
+                existing_cols=cols,
+                lexical_ready=False,
+                query_text="hello",
+                emb_str="[0.1,0.2]",
+                limit=5,
+                metadata={"lifecycle_status": "bogus"},
+            )
+        self.assertEqual(ctx.exception.status_code, 422)
 
 
 
