@@ -1182,6 +1182,13 @@ def test_reconcile_triggers_silent_on_standalone_and_current_schemas(monkeypatch
     assert "hub_notify" in queries[0]
     assert "hub_notify_update" in queries[0]
     assert "hub_historical_cat_rev" in queries[0]
+    assert "hub_historical_ready_cat_rev" in queries[0]
+    assert "hub_live_pending_due" in queries[0]
+    assert "reloptions" in queries[0]
+    assert "autovacuum_vacuum_threshold" in queries[0]
+    assert "autovacuum_vacuum_scale_factor" in queries[0]
+    assert "autovacuum_analyze_threshold" in queries[0]
+    assert "autovacuum_analyze_scale_factor" in queries[0]
     assert "CREATE OR REPLACE FUNCTION" not in queries[0]
     assert "CREATE OR REPLACE TRIGGER" not in queries[0]
 
@@ -1200,6 +1207,30 @@ def test_reconcile_triggers_silent_on_standalone_and_current_schemas(monkeypatch
         (
             ["missing:hub_historical_cat_rev"],
             ["hub_historical_cat_rev"],
+        ),
+        (
+            ["missing:hub_historical_ready_cat_rev"],
+            ["hub_historical_ready_cat_rev"],
+        ),
+        (
+            ["missing:hub_live_pending_due"],
+            ["hub_live_pending_due"],
+        ),
+        (
+            ["missing:hub_pending autovacuum"],
+            ["hub_pending autovacuum"],
+        ),
+        (
+            [
+                "missing:hub_historical_ready_cat_rev",
+                "missing:hub_live_pending_due",
+                "missing:hub_pending autovacuum",
+            ],
+            [
+                "hub_historical_ready_cat_rev",
+                "hub_live_pending_due",
+                "hub_pending autovacuum",
+            ],
         ),
     ],
 )

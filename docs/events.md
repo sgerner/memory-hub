@@ -6,7 +6,9 @@ reports which category tables had `hub_change_event` and
 `hub_change_event_update` installed and which absent tables were skipped. During
 upgrades and after restoring a database backup, run
 `python3 scripts/hub-pump.py --install --limit 0` to keep `hub_notify()`,
-`hub_notify_update()`, and the `hub_historical_cat_rev` index current without
+`hub_notify_update()`, the `hub_historical_cat_rev`,
+`hub_historical_ready_cat_rev`, and `hub_live_pending_due` indexes, and
+`hub_pending` autovacuum settings current without
 draining events during maintenance. Once `hub_notify()` and
 `hub_notify_update()` are installed, `memorex-api` automatically attaches
 `hub_change_event` and `hub_change_event_update` when creating a late
@@ -21,7 +23,9 @@ attaching `hub_change_event` and `hub_change_event_update` and queuing existing
 active rows as historical entries. Scheduled runs never apply
 `scripts/outbox.sql` automatically: if a partial or legacy outbox schema is
 detected (for example, `hub_pending` or `hub_notify()` exists while
-`hub_notify_update()` or `hub_historical_cat_rev` is missing), `hub-pump.py`
+`hub_notify_update()`, `hub_historical_cat_rev`,
+`hub_historical_ready_cat_rev`, `hub_live_pending_due`, or `hub_pending`
+autovacuum settings are missing), `hub-pump.py`
 prints an error to stderr listing the missing objects and
 `python3 scripts/hub-pump.py --install` and exits non-zero so
 `scripts/pilot-jobs.sh events` quarantines proactive dispatch via
