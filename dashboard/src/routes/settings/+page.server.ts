@@ -31,19 +31,6 @@ type SecretDefinition = {
 	description: string;
 };
 
-const enrichmentSecretDefinitions: SecretDefinition[] = [
-	{
-		key: 'llm_api_key',
-		label: 'Primary enrichment token',
-		description: 'Used by the main remote summarizer.'
-	},
-	{
-		key: 'fallback_llm_api_key',
-		label: 'Fallback enrichment token',
-		description: 'Used when the primary provider is rate limited or unavailable.'
-	}
-];
-
 const sourceSecretDefinitions: SecretDefinition[] = [
 	{
 		key: 'github_token',
@@ -52,9 +39,7 @@ const sourceSecretDefinitions: SecretDefinition[] = [
 	}
 ];
 
-const secretKeys = new Set(
-	[...enrichmentSecretDefinitions, ...sourceSecretDefinitions].map((definition) => definition.key)
-);
+const secretKeys = new Set(sourceSecretDefinitions.map((definition) => definition.key));
 
 export const load: PageServerLoad = async ({ url }) => {
 	const hasDocsPath = url.searchParams.has('docs_path');
@@ -125,10 +110,6 @@ export const load: PageServerLoad = async ({ url }) => {
 		workerSettings,
 		enrichmentConnection,
 		enrichmentStatus,
-		enrichmentSecretDefinitions: enrichmentSecretDefinitions.map((definition) => ({
-			...definition,
-			configured: Boolean(secrets[definition.key])
-		})),
 		sourceSecretDefinitions: sourceSecretDefinitions.map((definition) => ({
 			...definition,
 			configured: Boolean(secrets[definition.key])

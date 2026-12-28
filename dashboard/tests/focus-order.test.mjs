@@ -2085,38 +2085,7 @@ test('Settings forms, IMAP account saves/renames, supersede validation failure, 
 
 	// Expand Enrichment section
 	await openAccordion('Provider & Parameters');
-	await cdp.waitForCondition(`!!document.querySelector('form[action="?/secret"] button[type="submit"]')`);
-
-	// Enrichment secret Save
-	const enrichmentSecretLabel = await cdp.evaluate(`(() => {
-		const form = document.querySelector('form[action="?/secret"]');
-		const input = form.querySelector('input[name="value"]');
-		input.value = 'test-enrichment-secret-value';
-		input.dispatchEvent(new Event('input', { bubbles: true }));
-		const saveBtn = form.querySelector('button[type="submit"]:not([name="secret_action"])');
-		saveBtn.focus();
-		return saveBtn.getAttribute('aria-label');
-	})()`);
-	await cdp.pressEnter();
-	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('saved.')`);
-	const afterEnrichmentSave = await activeSummary();
-	assert.notEqual(afterEnrichmentSave.tag, 'BODY', 'Enrichment secret save must not drop focus to BODY');
-	assert.equal(afterEnrichmentSave.tag, 'BUTTON');
-	assert.equal(afterEnrichmentSave.ariaLabel, enrichmentSecretLabel);
-
-	// Enrichment secret Clear
-	const enrichmentClearLabel = await cdp.evaluate(`(() => {
-		const form = document.querySelector('form[action="?/secret"]');
-		const clearBtn = form.querySelector('button[name="secret_action"][value="delete"]');
-		clearBtn.focus();
-		return clearBtn.getAttribute('aria-label');
-	})()`);
-	await cdp.pressEnter();
-	await cdp.waitForCondition(`document.querySelector('[role="status"]')?.textContent?.includes('deleted.')`);
-	const afterEnrichmentClear = await activeSummary();
-	assert.notEqual(afterEnrichmentClear.tag, 'BODY', 'Enrichment secret clear must not drop focus to BODY');
-	assert.equal(afterEnrichmentClear.tag, 'BUTTON');
-	assert.equal(afterEnrichmentClear.ariaLabel, enrichmentClearLabel);
+	await cdp.waitForCondition(`!!document.querySelector('form[action="?/worker_settings"] button[type="submit"]')`);
 
 	// Enrichment worker parameters Save
 	await cdp.evaluate(`document.querySelector('form[action="?/worker_settings"] button[type="submit"]').focus()`);

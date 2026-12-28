@@ -101,55 +101,16 @@ const definitions: WorkerDefinition[] = [
 		name: 'Enrichment',
 		description: 'Remote summarization followed by local vector refresh.',
 		file: 'enrichment.json',
-		defaults: {
-			batch_size: 100,
-			sleep_interval: 10,
-			concurrency: 50,
-			text_limit: 8000,
-			email_model: 'deepseek-v4-flash',
-			email_fallback_model: 'deepseek-v4-flash-free',
-			knowledge_model: 'deepseek-v4-flash',
-			knowledge_fallback_model: 'deepseek-v4-flash-free',
-			fallback_requests_per_minute: 4
-		},
+		defaults: { sleep_interval: 10, text_limit: 8000 },
 		fields: [
-			numberField('batch_size', 'Batch size', 'Pending records fetched per category.', 1, 1000),
 			numberField('sleep_interval', 'Idle interval', 'Seconds before checking again when idle.', 5, 3600),
-			numberField(
-				'concurrency',
-				'Concurrency',
-				'Concurrent summaries and local embedding updates.',
-				1,
-				100
-			),
-			numberField('text_limit', 'Prompt limit', 'Maximum source characters sent for summarization.', 500, 32000),
-			numberField(
-				'fallback_requests_per_minute',
-				'Fallback RPM',
-				'Maximum fallback requests per minute.',
-				1,
-				120
-			),
-			selectField('email_model', 'Email model', ['deepseek-v4-flash', 'deepseek-v4-pro']),
-			selectField('email_fallback_model', 'Email fallback model', [
-				'deepseek-v4-flash-free',
-				'mimo-v2.5-free'
-			]),
-			selectField('knowledge_model', 'Knowledge model', ['deepseek-v4-flash', 'deepseek-v4-pro']),
-			selectField('knowledge_fallback_model', 'Knowledge fallback model', [
-				'deepseek-v4-flash-free',
-				'mimo-v2.5-free'
-			])
+			numberField('text_limit', 'Prompt limit', 'Maximum source characters sent for summarization.', 500, 32000)
 		]
 	}
 ];
 
 function numberField(key: string, label: string, description: string, min: number, max: number): SettingField {
 	return { key, label, description, type: 'number', min, max };
-}
-
-function selectField(key: string, label: string, options: string[]): SettingField {
-	return { key, label, description: 'Used by the server defaults only.', type: 'select', options };
 }
 
 export async function getWorkerSettings() {

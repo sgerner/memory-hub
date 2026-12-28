@@ -198,8 +198,7 @@
 		const connection = data.enrichmentConnection;
 		if (connection.type === 'chatgpt') return `ChatGPT subscription, ${connection.model_name}`;
 		if (connection.type === 'api_key') return `${connection.provider_name}, ${connection.model_name}`;
-		const active = data.enrichmentSecretDefinitions.filter((s: { configured: boolean }) => s.configured).length;
-		return `Server defaults, ${active} of ${data.enrichmentSecretDefinitions.length} tokens active`;
+		return 'Using the server\'s .env settings';
 	};
 
 	function focusExplorerHeading(root: BrowserRoot) {
@@ -465,72 +464,6 @@
 
 					<EnrichmentProvider connection={data.enrichmentConnection} initialStatus={data.enrichmentStatus} />
 
-					<!-- Server default tokens -->
-					<div class="border-t border-surface-800 pt-8">
-						<h3 class="text-base font-semibold tracking-tight text-surface-100">Server Default Tokens</h3>
-						<div class="mt-2 divide-y divide-surface-800">
-							{#each data.enrichmentSecretDefinitions as secret}
-								<div class="py-6">
-									<div class="flex flex-wrap items-start justify-between gap-3">
-										<div class="min-w-0">
-											<p id="secret-{secret.key}-title" class="text-sm font-semibold text-surface-100">{secret.label}</p>
-											<p id="secret-{secret.key}-desc" class="mt-1 text-sm leading-relaxed text-surface-300">{secret.description}</p>
-										</div>
-										<span class="badge {secret.configured ? 'preset-tonal-success' : 'preset-tonal-warning'}">
-											{secret.configured ? 'active' : 'missing'}
-										</span>
-									</div>
-									<form
-										method="POST"
-										action="?/secret"
-										use:enhance={makeEnhancer(`secret-${secret.key}`)}
-										class="mt-4"
-										aria-labelledby="secret-{secret.key}-title"
-										aria-busy={actionBusy(`secret-${secret.key}`)}
-									>
-										<input type="hidden" name="key" value={secret.key} />
-										<fieldset class="m-0 min-w-0 border-0 p-0">
-											<legend class="sr-only">{secret.label}</legend>
-											<div class="flex flex-wrap items-end gap-3">
-												<div class="min-w-56 flex-1">
-													<label class="mb-1.5 block text-sm font-medium text-surface-300" for="secret-{secret.key}">New {secret.label.toLowerCase()}</label>
-													<input
-														id="secret-{secret.key}"
-														aria-describedby="secret-{secret.key}-desc"
-														class="input"
-														type="password"
-														name="value"
-														autocomplete="new-password"
-														placeholder={secret.configured ? '••••••••••••••••' : 'Enter API token…'}
-													/>
-												</div>
-												<button
-													class="btn preset-filled-primary-500"
-													type="submit"
-													aria-label="Save {secret.label}"
-													disabled={actionBusy(`secret-${secret.key}`)}
-												>
-													{actionBusy(`secret-${secret.key}`) ? '…' : 'save'}
-												</button>
-												<button
-													class="btn preset-tonal-error"
-													type="submit"
-													name="secret_action"
-													value="delete"
-													formnovalidate
-													aria-label="Clear {secret.label}"
-													disabled={actionBusy(`secret-${secret.key}`)}
-												>
-													clear
-												</button>
-											</div>
-										</fieldset>
-									</form>
-								</div>
-							{/each}
-						</div>
-					</div>
-
 					<!-- Enrichment Worker Parameters -->
 					{#if workerById('enrichment')}
 						{@const enrichmentWorker = workerById('enrichment')!}
@@ -551,30 +484,17 @@
 											<p id="enrichment-{field.key}-desc" class="mt-1 text-sm text-surface-300">{field.description}</p>
 										</div>
 										<div>
-											{#if field.type === 'number'}
-												<input
-													id="enrichment-{field.key}"
-													aria-describedby="enrichment-{field.key}-desc"
-													class="input w-28 text-center"
-													type="number"
-													name={field.key}
-													value={enrichmentWorker.values[field.key]}
-													min={field.min}
-													max={field.max}
-													required
-												/>
-											{:else}
-												<select
-													id="enrichment-{field.key}"
-													aria-describedby="enrichment-{field.key}-desc"
-													class="select w-44"
-													name={field.key}
-												>
-													{#each field.options ?? [] as option}
-														<option value={option} selected={option === enrichmentWorker.values[field.key]}>{option}</option>
-													{/each}
-												</select>
-											{/if}
+											<input
+												id="enrichment-{field.key}"
+												aria-describedby="enrichment-{field.key}-desc"
+												class="input w-28 text-center"
+												type="number"
+												name={field.key}
+												value={enrichmentWorker.values[field.key]}
+												min={field.min}
+												max={field.max}
+												required
+											/>
 										</div>
 									</div>
 								{/each}

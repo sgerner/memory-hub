@@ -80,8 +80,8 @@ This stack is intentionally opinionated.
    Choose the provider in the dashboard under Settings → Enrichment. It overrides the enrichment providers set in `.env`:
 
    - **ChatGPT subscription:** sign in with a device code. Usage counts towards the plan's Codex limits. Your ChatGPT security settings may need device code login turned on.
-   - **API key:** pick any supported provider and model from [models.dev](https://models.dev).
-   - **Server defaults:** the NVIDIA and OpenCode settings from `.env`.
+   - **API key:** pick any supported provider and model from [models.dev](https://models.dev). Reasoning is turned off, or set to the lowest level the model allows.
+   - **Server .env:** the NVIDIA and OpenCode providers, keys, and models from `.env`.
 
    The key is stored in `settings/enrichment-provider.json`. ChatGPT tokens are stored in `codex/` and are left out of backups, so sign in again after a restore. When a provider fails, the worker waits longer after each attempt and the settings page shows why.
 

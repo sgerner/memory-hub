@@ -19,7 +19,7 @@ registerHooks({
 
 const root = await mkdtemp(join(tmpdir(), 'memory-hub-provider-test-'));
 process.env.MEMORY_HUB_DATA_DIR = root;
-const { listModels, listProviders, loadConnection, loadPublicConnection, saveConnection } = await import(
+const { listModels, listProviders, loadConnection, loadPublicConnection, lowestEffort, saveConnection } = await import(
 	'./enrichment-provider'
 );
 
@@ -69,6 +69,16 @@ describe('enrichment provider', () => {
 		assert.equal(saved.type === 'api_key' && saved.base_url, 'https://mixed.example/v1');
 		assert.equal(saved.type === 'api_key' && saved.protocol, 'openai');
 		assert.equal((await readFile(join(root, 'settings/enrichment-provider.json'), 'utf8')).includes('evil'), false);
+	});
+
+	it('asks for the least reasoning the model allows', () => {
+		const effort = (...values: string[]) => ({ type: 'effort', values });
+		assert.equal(lowestEffort('responses', { reasoning_options: [effort('none', 'low', 'high')] }), 'none');
+		assert.equal(lowestEffort('openai', { reasoning_options: [effort('high', 'low', 'minimal')] }), 'minimal');
+		assert.equal(lowestEffort('anthropic', { reasoning_options: [effort('low', 'max')] }), 'low');
+		assert.equal(lowestEffort('anthropic', { reasoning_options: [{ type: 'toggle' }, effort('low', 'max')] }), 'none');
+		assert.equal(lowestEffort('openai', { reasoning_options: [{ type: 'toggle' }] }), undefined);
+		assert.equal(lowestEffort('openai', {}), undefined);
 	});
 
 	it('never exposes the key to the page', async () => {

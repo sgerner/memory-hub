@@ -15,6 +15,7 @@ type CatalogModel = {
 	release_date?: string;
 	modalities?: { input?: string[]; output?: string[] };
 	cost?: { input?: number; output?: number };
+	reasoning_options?: { type?: string; values?: (string | null)[] }[];
 	provider?: { npm?: string; api?: string; shape?: string };
 };
 
@@ -39,6 +40,7 @@ export type Connection =
 			model_name: string;
 			protocol: Protocol;
 			base_url: string;
+			effort?: string;
 			api_key: string;
 	  };
 
@@ -100,6 +102,15 @@ export function resolveModel(
 	return compatible ? { protocol: shape === 'responses' ? 'responses' : 'openai', base_url } : null;
 }
 
+/** Summaries need no reasoning, so use the least the model allows. Undefined keeps the model's own setting. */
+export function lowestEffort(protocol: Protocol, model: CatalogModel): string | undefined {
+	const options = model.reasoning_options ?? [];
+	// Only the Anthropic protocol has one standard way to switch reasoning off.
+	if (protocol === 'anthropic' && options.some((option) => option.type === 'toggle')) return 'none';
+	const values = options.find((option) => option.type === 'effort')?.values ?? [];
+	return ['none', 'minimal', 'low'].find((effort) => values.includes(effort));
+}
+
 function usableModels(providerId: string, provider: CatalogProvider) {
 	return Object.entries(provider.models ?? {}).filter(
 		([id, model]) =>
@@ -156,7 +167,7 @@ export async function loadConnection(): Promise<Connection> {
 export async function loadPublicConnection() {
 	const connection = await loadConnection();
 	if (connection.type !== 'api_key') return connection;
-	const { api_key, base_url, protocol, ...visible } = connection;
+	const { api_key, base_url, protocol, effort, ...visible } = connection;
 	return visible;
 }
 
@@ -205,6 +216,7 @@ export async function saveConnection(form: FormData, catalog: () => Promise<Cata
 		model,
 		model_name: choice[1].name ?? model,
 		...target,
+		effort: lowestEffort(target.protocol, choice[1]),
 		api_key
 	});
 }
