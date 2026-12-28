@@ -129,6 +129,7 @@ INDEXED_ATTACHMENT_EXTENSIONS = ('txt', 'pdf', 'docx')
 THREAD_HEADERS_VERSION = 1
 BACKFILL_PAGE_SIZE = 250
 BACKFILL_FETCH_CHUNK_SIZE = 50
+BACKFILL_RECONCILE_SEARCH_BATCH_SIZE = 25
 _MAX_REFERENCES = 200
 
 def _configure_session_pool(target_session, pool_size):
@@ -3113,6 +3114,28 @@ def _matches_legacy_header_fingerprint(summary, metadata):
     )
 
 
+def _build_message_id_or_search_criteria(message_ids):
+    """Build RFC 3501 prefix OR SEARCH criteria for one or more Message-IDs."""
+    criteria = []
+    count = len(message_ids)
+    for index, message_id in enumerate(message_ids):
+        if index < count - 1:
+            criteria.append("OR")
+        criteria.extend(["HEADER", "Message-ID", f"<{message_id}>"])
+    return criteria
+
+
+def _reconcile_search_criteria(candidate):
+    """Build single-candidate IMAP SEARCH criteria for legacy reconciliation."""
+    identity = candidate["identity"]
+    if identity["message_id"]:
+        return ["HEADER", "Message-ID", f"<{identity['message_id']}>"]
+    return [
+        "HEADER", "Subject", sanitize_str(candidate["metadata"].get("subject")),
+        "HEADER", "From", sanitize_str(candidate["metadata"].get("sender")),
+    ]
+
+
 def _backfill_candidate(record, account_name, stats):
     metadata = record.get("metadata") if isinstance(record, dict) else None
     if not isinstance(metadata, dict):
@@ -3616,32 +3639,38 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                         if c["identity"]["uidvalidity"]
                         and _same_uidvalidity(c["identity"]["uidvalidity"], uidvalidity)
                     ))
-                    try:
-                        header_map = fetch_message_headers(client, uids) if uids else {}
-                    except Exception as error:
-                        logger.warning("Backfill: header fetch failed in %s (%s)",
-                                       folder_name, type(error).__name__)
-                        stats["skipped"] += len(chunk)
-                        defer(chunk)
-                        continue
+                    if uids:
+                        try:
+                            header_map = fetch_message_headers(client, uids)
+                        except Exception as error:
+                            logger.warning("Backfill: header fetch failed in %s (%s)",
+                                           folder_name, type(error).__name__)
+                            stats["skipped"] += len(chunk)
+                            defer(chunk)
+                            continue
 
-                    try:
-                        selected = client.select_folder(folder_name, readonly=True)
-                        uidvalidity_after = sanitize_str(
-                            selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
-                    except Exception as error:
-                        logger.warning("Backfill: UIDVALIDITY re-check failed in %s (%s)",
-                                       folder_name, type(error).__name__)
-                        stats["skipped"] += len(chunk)
-                        defer(chunk)
-                        continue
+                        try:
+                            selected = client.select_folder(folder_name, readonly=True)
+                            uidvalidity_after = sanitize_str(
+                                selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
+                        except Exception as error:
+                            logger.warning("Backfill: UIDVALIDITY re-check failed in %s (%s)",
+                                           folder_name, type(error).__name__)
+                            stats["skipped"] += len(chunk)
+                            defer(chunk)
+                            continue
+                    else:
+                        header_map = {}
+                        uidvalidity_after = uidvalidity
+
                     if not (uidvalidity.isdigit() and int(uidvalidity) > 0 and _same_uidvalidity(uidvalidity, uidvalidity_after)):
                         logger.warning("Backfill: UIDVALIDITY changed in %s; skipping chunk", folder_name)
                         stats["skipped"] += len(chunk)
                         defer(chunk)
                         continue
 
-                    chunk_ready = []
+                    resolved_by_id = {}
+                    unresolved = []
                     for candidate in chunk:
                         identity = candidate["identity"]
                         summary = None
@@ -3657,55 +3686,244 @@ def backfill_thread_headers(*, apply_changes=False, limit=200, account_name=None
                                 elif not _matches_legacy_header_fingerprint(summary, candidate["metadata"]):
                                     summary = None
                         if summary is None:
-                            # An old UID is unsafe after UIDVALIDITY changes (or if
-                            # the legacy row has no epoch). Resolve by exact
-                            # Message-ID, or by a three-field legacy fingerprint.
+                            unresolved.append(candidate)
+                        else:
+                            resolved_by_id[candidate["id"]] = (live_uid, summary)
+
+                    handled_ids = set()
+                    if unresolved:
+                        # Batch reconciliation per chunk: compound OR SEARCH for
+                        # Message-IDs in bounded sub-batches, deduplicated header
+                        # FETCH via fetch_message_headers_with_errors, and one
+                        # post-chunk read-only SELECT to verify UIDVALIDITY.
+                        reconcile_search_batch_size = max(1, int(BACKFILL_RECONCILE_SEARCH_BATCH_SIZE))
+                        with_mid = [c for c in unresolved if c["identity"]["message_id"]]
+                        without_mid = [c for c in unresolved if not c["identity"]["message_id"]]
+
+                        compound_batches = []
+                        per_candidate_entries = []
+
+                        def _record_reconcile_error(cand, err):
+                            logger.warning("Backfill: Message-ID reconciliation failed for memory %s (%s)",
+                                           cand["id"], type(err).__name__)
+                            stats["skipped"] += 1
+                            if isinstance(err, ValueError) or str(err) == "Incomplete header search results":
+                                defer_deterministic(cand, err)
+                            else:
+                                defer([cand])
+                            handled_ids.add(cand["id"])
+
+                        def _search_single_candidate(cand):
                             try:
-                                if identity["message_id"]:
-                                    criteria = [
-                                        "HEADER", "Message-ID", f"<{identity['message_id']}>"
-                                    ]
-                                else:
-                                    criteria = [
-                                        "HEADER", "Subject", sanitize_str(candidate["metadata"].get("subject")),
-                                        "HEADER", "From", sanitize_str(candidate["metadata"].get("sender")),
-                                    ]
-                                found_uids = client.search(criteria)
-                                found_uids = list(dict.fromkeys(int(found) for found in found_uids))
-                                if len(found_uids) > 250:
-                                    stats["skipped"] += 1
+                                raw_uids = client.search(_reconcile_search_criteria(cand))
+                                found = list(dict.fromkeys(int(uid) for uid in raw_uids))
+                            except Exception as error:
+                                _record_reconcile_error(cand, error)
+                                return None
+                            if len(found) > 250:
+                                stats["skipped"] += 1
+                                handled_ids.add(cand["id"])
+                                return None
+                            return found
+
+                        for start in range(0, len(with_mid), reconcile_search_batch_size):
+                            sub_batch = with_mid[start:start + reconcile_search_batch_size]
+                            unique_mids = list(dict.fromkeys(c["identity"]["message_id"] for c in sub_batch))
+                            criteria = _build_message_id_or_search_criteria(unique_mids)
+                            if len(unique_mids) == 1:
+                                try:
+                                    raw_uids = client.search(criteria)
+                                    found_uids = list(dict.fromkeys(int(uid) for uid in raw_uids))
+                                except Exception as error:
+                                    for cand in sub_batch:
+                                        _record_reconcile_error(cand, error)
                                     continue
-                                found_headers = fetch_message_headers(client, found_uids) if found_uids else {}
-                                if any(not found_headers.get(uid) for uid in found_uids):
-                                    raise RuntimeError("Incomplete header search results")
+                                if len(found_uids) > 250:
+                                    for cand in sub_batch:
+                                        stats["skipped"] += 1
+                                        handled_ids.add(cand["id"])
+                                    continue
+                                for cand in sub_batch:
+                                    per_candidate_entries.append((cand, found_uids))
+                            else:
+                                fallback_to_single = False
+                                try:
+                                    raw_uids = client.search(criteria)
+                                    found_uids = list(dict.fromkeys(int(uid) for uid in raw_uids))
+                                except (IMAPClientError, ValueError):
+                                    fallback_to_single = True
+                                except Exception as error:
+                                    for cand in sub_batch:
+                                        _record_reconcile_error(cand, error)
+                                    continue
+                                if not fallback_to_single and len(found_uids) > 250:
+                                    fallback_to_single = True
+                                if fallback_to_single:
+                                    for cand in sub_batch:
+                                        cand_uids = _search_single_candidate(cand)
+                                        if cand_uids is not None:
+                                            per_candidate_entries.append((cand, cand_uids))
+                                else:
+                                    compound_batches.append((sub_batch, found_uids))
+
+                        for cand in without_mid:
+                            cand_uids = _search_single_candidate(cand)
+                            if cand_uids is not None:
+                                per_candidate_entries.append((cand, cand_uids))
+
+                        reconcile_uids = list(dict.fromkeys(
+                            uid
+                            for uid_list in (
+                                [uids_batch for _, uids_batch in compound_batches]
+                                + [cand_uids for _, cand_uids in per_candidate_entries]
+                            )
+                            for uid in uid_list
+                        ))
+                        reconcile_headers = {}
+                        reconcile_parse_errors = {}
+                        failed_fetch_uids = set()
+                        for start in range(0, len(reconcile_uids), fetch_chunk_size):
+                            uid_slice = reconcile_uids[start:start + fetch_chunk_size]
+                            try:
+                                batch_headers, batch_errors = fetch_message_headers_with_errors(client, uid_slice)
+                                reconcile_headers.update(batch_headers)
+                                reconcile_parse_errors.update(batch_errors)
+                            except Exception as error:
+                                logger.warning("Backfill: reconciliation header fetch failed in %s (%s)",
+                                               folder_name, type(error).__name__)
+                                failed_fetch_uids.update(uid_slice)
+
+                        reconciled_matches = {}
+
+                        def _verify_per_candidate(cand, cand_uids, hdrs, errs):
+                            try:
+                                for found_uid in cand_uids:
+                                    if found_uid in errs:
+                                        raise errs[found_uid]
+                                    if not hdrs.get(found_uid):
+                                        raise RuntimeError("Incomplete header search results")
                                 matches = []
-                                for found_uid in found_uids:
-                                    found_summary = found_headers.get(found_uid)
+                                for found_uid in cand_uids:
+                                    found_summary = hdrs.get(found_uid)
                                     if not found_summary:
                                         continue
-                                    if identity["message_id"]:
-                                        verified = normalize_message_id(found_summary.get("message_id")) == identity["message_id"]
+                                    if cand["identity"]["message_id"]:
+                                        verified = (
+                                            normalize_message_id(found_summary.get("message_id"))
+                                            == cand["identity"]["message_id"]
+                                        )
                                     else:
                                         verified = _matches_legacy_header_fingerprint(
-                                            found_summary, candidate["metadata"])
+                                            found_summary, cand["metadata"])
                                     if verified:
                                         matches.append((found_uid, found_summary))
+                                if len(matches) == 1:
+                                    reconciled_matches[cand["id"]] = matches[0]
+                            except Exception as error:
+                                _record_reconcile_error(cand, error)
+
+                        for sub_batch, sub_batch_uids in compound_batches:
+                            if any(uid in failed_fetch_uids for uid in sub_batch_uids):
+                                for cand in sub_batch:
+                                    if cand["id"] not in handled_ids:
+                                        stats["skipped"] += 1
+                                        defer([cand])
+                                        handled_ids.add(cand["id"])
+                                continue
+                            has_incomplete_or_error = any(
+                                uid in reconcile_parse_errors or not reconcile_headers.get(uid)
+                                for uid in sub_batch_uids
+                            )
+                            if has_incomplete_or_error:
+                                # Isolate partial fetches or parse errors to the specific
+                                # failing candidate via per-candidate SEARCH + verification.
+                                for cand in sub_batch:
+                                    cand_uids = _search_single_candidate(cand)
+                                    if cand_uids is None:
+                                        continue
+                                    needs_refetch = any(
+                                        uid not in reconcile_headers and uid not in reconcile_parse_errors
+                                        for uid in cand_uids
+                                    )
+                                    if needs_refetch:
+                                        cand_headers = {}
+                                        cand_errors = {}
+                                        fetch_failed = False
+                                        for f_start in range(0, len(cand_uids), fetch_chunk_size):
+                                            f_slice = cand_uids[f_start:f_start + fetch_chunk_size]
+                                            try:
+                                                bh, be = fetch_message_headers_with_errors(client, f_slice)
+                                                cand_headers.update(bh)
+                                                cand_errors.update(be)
+                                            except Exception as error:
+                                                _record_reconcile_error(cand, error)
+                                                fetch_failed = True
+                                                break
+                                        if fetch_failed:
+                                            continue
+                                        _verify_per_candidate(cand, cand_uids, cand_headers, cand_errors)
+                                    else:
+                                        _verify_per_candidate(
+                                            cand, cand_uids, reconcile_headers, reconcile_parse_errors
+                                        )
+                                continue
+
+                            matches_by_message_id = {}
+                            for found_uid in sub_batch_uids:
+                                found_summary = reconcile_headers.get(found_uid)
+                                if not found_summary:
+                                    continue
+                                found_mid = normalize_message_id(found_summary.get("message_id"))
+                                if found_mid:
+                                    matches_by_message_id.setdefault(found_mid, []).append(
+                                        (found_uid, found_summary)
+                                    )
+                            for cand in sub_batch:
+                                matches = matches_by_message_id.get(cand["identity"]["message_id"], [])
+                                if len(matches) == 1:
+                                    reconciled_matches[cand["id"]] = matches[0]
+
+                        for cand, cand_uids in per_candidate_entries:
+                            if cand["id"] in handled_ids:
+                                continue
+                            if any(uid in failed_fetch_uids for uid in cand_uids):
+                                stats["skipped"] += 1
+                                defer([cand])
+                                handled_ids.add(cand["id"])
+                                continue
+                            _verify_per_candidate(
+                                cand, cand_uids, reconcile_headers, reconcile_parse_errors
+                            )
+
+                        remaining_reconciled = [c for c in unresolved if c["id"] not in handled_ids]
+                        if remaining_reconciled:
+                            try:
                                 selected = client.select_folder(folder_name, readonly=True)
                                 validity_check = sanitize_str(
                                     selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")).strip()
                                 if not _same_uidvalidity(validity_check, uidvalidity_after):
                                     raise RuntimeError("UIDVALIDITY changed during reconciliation")
-                                if len(matches) == 1:
-                                    live_uid, summary = matches[0]
                             except Exception as error:
-                                logger.warning("Backfill: Message-ID reconciliation failed for memory %s (%s)",
-                                               candidate["id"], type(error).__name__)
-                                stats["skipped"] += 1
-                                if isinstance(error, ValueError) or str(error) == "Incomplete header search results":
-                                    defer_deterministic(candidate, error)
-                                else:
-                                    defer([candidate])
-                                continue
+                                logger.warning(
+                                    "Backfill: reconciliation UIDVALIDITY check failed in %s (%s)",
+                                    folder_name, type(error).__name__,
+                                )
+                                stats["skipped"] += len(remaining_reconciled)
+                                defer(remaining_reconciled)
+                                handled_ids.update(c["id"] for c in remaining_reconciled)
+                            else:
+                                resolved_by_id.update(reconciled_matches)
+
+                    chunk_ready = []
+                    for candidate in chunk:
+                        if candidate["id"] in handled_ids:
+                            continue
+                        identity = candidate["identity"]
+                        resolved = resolved_by_id.get(candidate["id"])
+                        if resolved is None:
+                            live_uid, summary = identity["uid"], None
+                        else:
+                            live_uid, summary = resolved
                         if summary is None or int(summary.get("uid", -1)) != live_uid:
                             stats["skipped"] += 1
                             attempts.pop(candidate["id"], None)
