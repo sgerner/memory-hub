@@ -4036,12 +4036,70 @@ def test_recent_returns_compact_active_notes_for_one_project(monkeypatch):
         for query in ("", "?project=%20", "?project=x&limit=0", "?project=x&limit=51"):
             assert client.get(f"/v1/recent{query}", headers=headers).status_code == 422
     assert [hit["id"] for hit in body["results"]] == [3]
+    assert body["results"][0]["category"] == "agent"
     assert len(body["results"][0]["summary"]) == 260
     assert body["results"][0]["recorded_at"] == "2026-12-20"
     assert calls == [("/memories/agent", {
         "project": "demo-app", "limit": 5, "include_inactive": False,
         "document_max_chars": module.COMPACT_DOCUMENT_MAX_CHARS,
     })]
+
+
+def test_recent_resolves_custom_writable_category_and_rejects_synced_only(monkeypatch):
+    module = app(monkeypatch)
+    calls = []
+
+    async def get(path, params=None):
+        calls.append((path, params))
+        return {
+            "memories": [
+                {
+                    "id": 7,
+                    "document": "shipped alpha fix",
+                    "metadata": {"project": "alpha", "recorded_at": "2026-12-21T00:00:00Z"},
+                },
+            ]
+        }
+
+    monkeypatch.setattr(module.service.backend, "get", get, raising=False)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Custom writable categories without 'agent' use the first enabled non-synced category.
+        monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["emails", "notes", "work", "code"])
+        resp = client.get("/v1/recent?project=alpha&limit=5", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [hit["id"] for hit in body["results"]] == [7]
+        assert body["results"][0]["category"] == "notes"
+        assert calls[-1][0] == "/memories/notes"
+
+        # When 'agent' is enabled alongside custom writable categories, 'agent' is preferred.
+        monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["notes", "agent", "code"])
+        resp_agent = client.get("/v1/recent?project=alpha&limit=5", headers=headers)
+        assert resp_agent.status_code == 200
+        agent_body = resp_agent.json()
+        assert agent_body["results"][0]["category"] == "agent"
+        assert calls[-1][0] == "/memories/agent"
+
+        # Synced-only gateways have no writable category and must return HTTP 422.
+        monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["emails", "obsidian", "documents", "code"])
+        resp_none = client.get("/v1/recent?project=alpha&limit=5", headers=headers)
+        assert resp_none.status_code == 422
+        assert resp_none.json()["detail"] == "No writable memory category is enabled"
+
+    # MCP memory_recent follows the same category resolution rules.
+    monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["emails", "notes", "work", "code"])
+    mcp_body = asyncio.run(module.memory_recent(project="alpha", limit=5))
+    assert [hit["id"] for hit in mcp_body["results"]] == [7]
+    assert mcp_body["results"][0]["category"] == "notes"
+    assert calls[-1][0] == "/memories/notes"
+
+    monkeypatch.setattr(module, "DEFAULT_CATEGORIES", ["emails", "obsidian", "documents", "code"])
+    with pytest.raises(module.HTTPException) as exc_info:
+        asyncio.run(module.memory_recent(project="alpha", limit=5))
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.detail == "No writable memory category is enabled"
 
 
 def test_matches_project_folds_case_and_separators(monkeypatch):

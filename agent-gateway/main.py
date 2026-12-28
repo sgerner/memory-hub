@@ -1908,9 +1908,16 @@ class MemoryService:
             raise HTTPException(422, "project must be 1 to 200 characters")
         if not 1 <= limit <= 50:
             raise HTTPException(422, "limit must be between 1 and 50")
-        require_category("agent")
+        category = default_write_category()
+        if category is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="No writable memory category is enabled",
+            )
+        category = require_category(category)
+        encoded_category = quote(category, safe="")
         result = await self.backend.get(
-            "/memories/agent",
+            f"/memories/{encoded_category}",
             {
                 "project": project,
                 "limit": limit,
@@ -1918,7 +1925,7 @@ class MemoryService:
                 "document_max_chars": COMPACT_DOCUMENT_MAX_CHARS,
             },
         )
-        rows = [{**row, "category": "agent"} for row in result.get("memories", [])]
+        rows = [{**row, "category": category} for row in result.get("memories", [])]
         # A backend that predates the project filter ignores it, so check again.
         hits = [
             compact_hit(row)
