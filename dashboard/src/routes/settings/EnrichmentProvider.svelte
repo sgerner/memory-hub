@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { enhance } from '$app/forms';
 	import { createEnrichmentPoller } from '$lib/enrichment-poller';
+	import { enhance } from '$app/forms';
 	import type { ConnectionStatus, loadPublicConnection } from '$lib/server/enrichment-provider';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 
 	type Props = {
 		connection: Awaited<ReturnType<typeof loadPublicConnection>>;
@@ -30,7 +30,11 @@
 	let failed = $state(false);
 	let saving = $state(false);
 	let waitingFor = $state<{ id: string; action: string; until: number } | null>(null);
+	let chatgptStateChanged = false;
 	let modelRequest = 0;
+	let pendingSubmitter: HTMLElement | null = null;
+	let providerTitleEl = $state<HTMLHeadingElement | undefined>();
+	let chatgptAccountFormEl = $state<HTMLFormElement | undefined>();
 
 	const chatgpt = $derived(status.chatgpt);
 	const selectedModel = $derived(models.find((model) => model.id === modelId));
@@ -74,12 +78,36 @@
 		}
 	}
 
+	async function restoreFocus(submitter: HTMLElement | null) {
+		await tick();
+		if (document.activeElement !== document.body) return;
+		if (
+			submitter instanceof HTMLElement &&
+			submitter.isConnected &&
+			!(submitter instanceof HTMLButtonElement && submitter.disabled) &&
+			!(submitter instanceof HTMLInputElement && submitter.disabled)
+		) {
+			submitter.focus();
+			return;
+		}
+		const accountButton = chatgptAccountFormEl?.querySelector<HTMLButtonElement>('button');
+		if (accountButton && accountButton.isConnected && !accountButton.disabled) {
+			accountButton.focus();
+			return;
+		}
+		if (providerTitleEl?.isConnected) {
+			providerTitleEl.focus();
+		}
+	}
+
 	const poller = createEnrichmentPoller<ConnectionStatus>({
 		fetchStatus: (signal) => getJson<ConnectionStatus>('status', signal),
 		onStatus: (nextStatus) => {
+			chatgptStateChanged = nextStatus.chatgpt.state !== status.chatgpt.state;
 			status = nextStatus;
 		},
 		onSettled: () => {
+			const hadWaitingFor = waitingFor !== null;
 			if (waitingFor) {
 				if (status.request_id === waitingFor.id && !status.busy) {
 					if (waitingFor.action === 'test' && status.test) {
@@ -93,14 +121,22 @@
 					message = 'The enrichment worker did not answer. Check that it is running.';
 				}
 			}
+			const waitingCleared = hadWaitingFor && waitingFor === null;
+			if (waitingCleared || chatgptStateChanged) {
+				const target = waitingCleared ? pendingSubmitter : null;
+				if (waitingCleared) pendingSubmitter = null;
+				chatgptStateChanged = false;
+				void restoreFocus(target);
+			}
 		},
 		shouldContinue: () => Boolean(waitingFor || status.chatgpt.state === 'pending')
 	});
 
-	const submit = () => {
+	const submit = ({ submitter }: { submitter: HTMLElement | null }) => {
 		saving = true;
 		message = '';
 		failed = false;
+		pendingSubmitter = submitter;
 		return async ({
 			result,
 			update
@@ -109,8 +145,11 @@
 			update: (options: { reset: boolean }) => Promise<void>;
 		}) => {
 			// The page banner would sit off screen, so this form shows its own message.
-			await update({ reset: false });
-			saving = false;
+			try {
+				await update({ reset: false });
+			} finally {
+				saving = false;
+			}
 			message = String(result.data?.providerMessage ?? '');
 			failed = result.type !== 'success';
 			if (result.data?.requestId) {
@@ -121,6 +160,10 @@
 					until: Date.now() + (action === 'test' ? TEST_WAIT_MS : WORKER_WAIT_MS)
 				};
 				void poller.trigger();
+			} else if (waitingFor === null) {
+				const target = pendingSubmitter;
+				pendingSubmitter = null;
+				await restoreFocus(target);
 			}
 		};
 	};
@@ -139,7 +182,7 @@
 </script>
 
 <div>
-	<h3 id="enrichment-provider-title" class="text-base font-semibold tracking-tight text-surface-100">Provider</h3>
+	<h3 id="enrichment-provider-title" tabindex="-1" bind:this={providerTitleEl} class="text-base font-semibold tracking-tight text-surface-100">Provider</h3>
 	<p class="mt-1 text-sm text-surface-300">
 		Summarizes new notes, emails, documents and code, and combines related agent notes into broader ones (reflection). Their text is
 		sent to this provider.
@@ -187,7 +230,7 @@
 		{:else if chatgpt.state === 'error'}
 			<p class="mt-5 text-sm text-error-300">{chatgpt.message}</p>
 		{/if}
-		<form method="POST" action="?/chatgpt_account" use:enhance={submit} class="mt-3">
+		<form method="POST" action="?/chatgpt_account" use:enhance={submit} bind:this={chatgptAccountFormEl} class="mt-3">
 			{#if chatgpt.state === 'signed_in'}
 				<button class="btn preset-tonal" name="action" value="logout" disabled={saving || waitingFor !== null}>Sign out</button>
 			{:else}

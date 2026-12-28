@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -2353,5 +2353,379 @@ test('Settings forms, IMAP account saves/renames, supersede validation failure, 
 	assert.notEqual(afterFallbackCopy.tag, 'BODY', 'Fallback textarea copy link must not drop focus to BODY');
 	assert.equal(afterFallbackCopy.tag, 'BUTTON');
 	assert.equal(afterFallbackCopy.text, 'copy link');
+});
+
+test('Enrichment provider controls and records project filter Clear restore keyboard focus without dropping to document.body', async (t) => {
+	const chromePath = await findChromeBinary();
+	if (!chromePath) {
+		t.skip('Headless Chrome is not installed in this environment');
+		return;
+	}
+
+	const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-enrichment-filter-focus-'));
+	const dataDir = path.join(tempRoot, 'data');
+	const settingsDir = path.join(dataDir, 'settings');
+	const statusDir = path.join(dataDir, 'status');
+	const ingestDir = path.join(tempRoot, 'ingest');
+	const obsidianDir = path.join(tempRoot, 'obsidian');
+	const chromeProfile = path.join(tempRoot, 'chrome-profile');
+
+	await mkdir(settingsDir, { recursive: true });
+	await mkdir(statusDir, { recursive: true });
+	await mkdir(ingestDir, { recursive: true });
+	await mkdir(obsidianDir, { recursive: true });
+	await mkdir(chromeProfile, { recursive: true });
+
+	const connectionPath = path.join(settingsDir, 'enrichment-provider.json');
+	const requestPath = path.join(settingsDir, 'enrichment-request.json');
+	const statusPath = path.join(statusDir, 'enrichment-connection.json');
+
+	const signedInModels = [{ id: 'gpt-5-mini', name: 'GPT-5 mini', default: true, effort: 'low' }];
+	const writeConnectionStatus = (status) =>
+		writeFile(statusPath, JSON.stringify(status), 'utf-8');
+
+	await writeFile(
+		connectionPath,
+		JSON.stringify({
+			type: 'chatgpt',
+			model: 'gpt-5-mini',
+			model_name: 'GPT-5 mini',
+			effort: 'low'
+		}),
+		'utf-8'
+	);
+	await writeConnectionStatus({
+		request_id: null,
+		busy: false,
+		chatgpt: {
+			state: 'signed_in',
+			plan: 'Plus',
+			models: signedInModels
+		},
+		test: null
+	});
+
+	const waitForWorkerRequest = async (expectedAction, previousId = null) => {
+		const deadline = Date.now() + 10000;
+		while (Date.now() < deadline) {
+			try {
+				const raw = await readFile(requestPath, 'utf-8');
+				const parsed = JSON.parse(raw);
+				if (parsed?.action === expectedAction && parsed?.id && parsed.id !== previousId) {
+					return parsed;
+				}
+			} catch {
+				// Request file not written yet.
+			}
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		throw new Error(`Timed out waiting for worker request action=${expectedAction}`);
+	};
+
+	const gatewayPort = await getFreePort();
+	const gatewayServer = await startFakeGateway(gatewayPort);
+	const port = await getFreePort();
+	const debugPort = await getFreePort();
+	const baseUrl = `http://127.0.0.1:${port}`;
+	const password = 'enrichment-filter-focus-password';
+	const authHeader = 'Basic ' + Buffer.from(`memory:${password}`).toString('base64');
+
+	const serverProc = spawn(process.execPath, [serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(port),
+			ORIGIN: baseUrl,
+			MEMORY_DASHBOARD_PASSWORD: password,
+			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
+			MEMORY_GATEWAY_TOKEN: 'test-gateway-token',
+			MEMORY_HUB_DATA_DIR: dataDir,
+			MEMORY_INGEST_DIR: ingestDir,
+			MEMORY_OBSIDIAN_DIR: obsidianDir
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+
+	const chromeProc = spawn(
+		chromePath,
+		[
+			'--headless=new',
+			'--no-sandbox',
+			'--disable-gpu',
+			'--disable-dev-shm-usage',
+			`--remote-debugging-port=${debugPort}`,
+			`--user-data-dir=${chromeProfile}`,
+			'about:blank'
+		],
+		{ stdio: ['ignore', 'pipe', 'pipe'] }
+	);
+
+	let cdp = null;
+	t.after(async () => {
+		cdp?.close();
+		for (const proc of [chromeProc, serverProc]) {
+			if (proc.exitCode === null) {
+				proc.kill('SIGTERM');
+				await new Promise((resolve) => proc.once('exit', resolve));
+			}
+		}
+		await new Promise((resolve) => gatewayServer.close(resolve));
+		await rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+	});
+
+	await waitForServer(`${baseUrl}/settings`, serverProc);
+	cdp = createCdpClient(await waitForDevToolsWebSocket(debugPort, chromeProc));
+	await cdp.ready();
+	await cdp.send('Page.enable');
+	await cdp.send('Network.enable');
+	await cdp.send('Network.setExtraHTTPHeaders', {
+		headers: {
+			Authorization: authHeader,
+			Origin: baseUrl
+		}
+	});
+	await cdp.send('Runtime.enable');
+
+	const activeSummary = () =>
+		cdp.evaluate(`({
+			tag: document.activeElement?.tagName ?? null,
+			id: document.activeElement?.id ?? null,
+			text: document.activeElement?.textContent?.trim() ?? null,
+			disabled: Boolean(document.activeElement?.disabled)
+		})`);
+
+	// =========================================================================
+	// 1. /: Records project filter Clear button (Enter and Space)
+	// =========================================================================
+	for (const activation of ['Enter', 'Space']) {
+		await cdp.send('Page.navigate', { url: `${baseUrl}/?project=memory-hub#records` });
+		await cdp.waitForCondition(`
+			(() => {
+				const clearBtn = Array.from(document.querySelectorAll('#records form button[type="button"]')).find(
+					(b) => b.textContent?.trim() === 'Clear'
+				);
+				return !!clearBtn && Object.getOwnPropertySymbols(clearBtn).length > 0;
+			})()
+		`);
+		await cdp.evaluate(`
+			(() => {
+				const clearBtn = Array.from(document.querySelectorAll('#records form button[type="button"]')).find(
+					(b) => b.textContent?.trim() === 'Clear'
+				);
+				clearBtn.focus();
+			})()
+		`);
+		if (activation === 'Enter') {
+			await cdp.pressEnter();
+		} else {
+			await cdp.pressSpace();
+		}
+		await cdp.waitForCondition(`
+			!Array.from(document.querySelectorAll('#records form button[type="button"]')).some(
+				(b) => b.textContent?.trim() === 'Clear'
+			) && !window.location.search.includes('project=')
+		`);
+		await new Promise((r) => setTimeout(r, 150));
+		const afterClear = await activeSummary();
+		assert.notEqual(
+			afterClear.tag,
+			'BODY',
+			`Records project filter Clear via ${activation} must not drop focus to BODY`
+		);
+		assert.equal(afterClear.tag, 'INPUT');
+		assert.equal(afterClear.id, 'records-project');
+	}
+
+	// =========================================================================
+	// 2. /settings: EnrichmentProvider.svelte (Save and test, Sign out, Sign in)
+	// =========================================================================
+	await cdp.send('Page.navigate', { url: `${baseUrl}/settings` });
+	await cdp.waitForCondition(`
+		(() => {
+			const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
+				b.textContent && b.textContent.includes('Provider & Parameters')
+			);
+			const hydratedEl = document.querySelector('a[aria-label="root: Documents File Explorer"]');
+			return !!trigger && !!hydratedEl && Object.getOwnPropertySymbols(hydratedEl).length > 0;
+		})()
+	`);
+	await cdp.evaluate(`
+		(() => {
+			const trigger = Array.from(document.querySelectorAll('summary')).find((b) =>
+				b.textContent && b.textContent.includes('Provider & Parameters')
+			);
+			trigger.focus();
+		})()
+	`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(
+		`!!document.querySelector('form[action="?/enrichment_provider"] button') && !!document.querySelector('form[action="?/chatgpt_account"] button')`
+	);
+
+	// 2a. Save and test validation error via Enter -> focus returns to Save and test
+	await writeConnectionStatus({
+		request_id: null,
+		busy: false,
+		chatgpt: {
+			state: 'signed_in',
+			plan: 'Plus',
+			models: []
+		},
+		test: null
+	});
+	await cdp.evaluate(`document.querySelector('form[action="?/enrichment_provider"] button').focus()`);
+	await cdp.pressEnter();
+	await cdp.waitForCondition(`
+		document.querySelector('[role="alert"]')?.textContent?.includes('Choose a model from the list.') &&
+		document.querySelector('form[action="?/enrichment_provider"] button')?.disabled === false
+	`);
+	const afterSaveValidationError = await activeSummary();
+	assert.notEqual(
+		afterSaveValidationError.tag,
+		'BODY',
+		'Save and test validation error must not drop focus to BODY'
+	);
+	assert.equal(afterSaveValidationError.tag, 'BUTTON');
+	assert.equal(afterSaveValidationError.text, 'Save and test');
+
+	// 2b. Save and test polling completion via Space -> focus returns to Save and test
+	await writeConnectionStatus({
+		request_id: null,
+		busy: false,
+		chatgpt: {
+			state: 'signed_in',
+			plan: 'Plus',
+			models: signedInModels
+		},
+		test: null
+	});
+	await cdp.evaluate(`document.querySelector('form[action="?/enrichment_provider"] button').focus()`);
+	await cdp.pressSpace();
+	const testReq1 = await waitForWorkerRequest('test');
+	await writeConnectionStatus({
+		request_id: testReq1.id,
+		busy: false,
+		chatgpt: {
+			state: 'signed_in',
+			plan: 'Plus',
+			models: signedInModels
+		},
+		test: { ok: true, message: 'Connected', at: Date.now() }
+	});
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('[role="status"]')).some((el) =>
+			el.textContent?.includes('Test passed. Connected.')
+		) && document.querySelector('form[action="?/enrichment_provider"] button')?.disabled === false
+	`);
+	const afterSavePoll = await activeSummary();
+	assert.notEqual(afterSavePoll.tag, 'BODY', 'Save and test polling completion must not drop focus to BODY');
+	assert.equal(afterSavePoll.tag, 'BUTTON');
+	assert.equal(afterSavePoll.text, 'Save and test');
+
+	// 2c. Save and test polling completion while user moved focus away -> focus stays untouched
+	await cdp.evaluate(`document.querySelector('form[action="?/enrichment_provider"] button').focus()`);
+	await cdp.pressEnter();
+	const testReq2 = await waitForWorkerRequest('test', testReq1.id);
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('[role="status"]')).some((el) =>
+			el.textContent?.includes('Testing…')
+		)
+	`);
+	await cdp.evaluate(`document.querySelector('#chatgpt-model').focus()`);
+	const duringMovedFocus = await activeSummary();
+	assert.equal(duringMovedFocus.id, 'chatgpt-model');
+	await writeConnectionStatus({
+		request_id: testReq2.id,
+		busy: false,
+		chatgpt: {
+			state: 'signed_in',
+			plan: 'Plus',
+			models: signedInModels
+		},
+		test: { ok: true, message: 'Second pass', at: Date.now() }
+	});
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('[role="status"]')).some((el) =>
+			el.textContent?.includes('Test passed. Second pass.')
+		) && document.querySelector('form[action="?/enrichment_provider"] button')?.disabled === false
+	`);
+	const afterMovedFocus = await activeSummary();
+	assert.equal(afterMovedFocus.tag, 'SELECT');
+	assert.equal(afterMovedFocus.id, 'chatgpt-model');
+
+	// 2d. Sign out via Enter -> swaps to Sign in with ChatGPT and moves focus to replacement button
+	await cdp.evaluate(`document.querySelector('form[action="?/chatgpt_account"] button[value="logout"]').focus()`);
+	await cdp.pressEnter();
+	const logoutReq = await waitForWorkerRequest('logout', testReq2.id);
+	await writeConnectionStatus({
+		request_id: logoutReq.id,
+		busy: false,
+		chatgpt: {
+			state: 'signed_out'
+		},
+		test: null
+	});
+	await cdp.waitForCondition(`
+		(() => {
+			const btn = document.querySelector('form[action="?/chatgpt_account"] button[value="login"]');
+			return !!btn && !btn.disabled && btn.textContent?.trim() === 'Sign in with ChatGPT';
+		})()
+	`);
+	const afterSignOut = await activeSummary();
+	assert.notEqual(afterSignOut.tag, 'BODY', 'Sign out must not drop focus to BODY');
+	assert.equal(afterSignOut.tag, 'BUTTON');
+	assert.equal(afterSignOut.text, 'Sign in with ChatGPT');
+
+	// 2e. Sign in with ChatGPT via Space -> transitions to pending (Get a new code) and restores focus
+	await cdp.evaluate(`document.querySelector('form[action="?/chatgpt_account"] button[value="login"]').focus()`);
+	await cdp.pressSpace();
+	const loginReq = await waitForWorkerRequest('login', logoutReq.id);
+	await writeConnectionStatus({
+		request_id: loginReq.id,
+		busy: false,
+		chatgpt: {
+			state: 'pending',
+			url: 'https://auth.openai.com/codex/device',
+			code: 'ABCD-1234'
+		},
+		test: null
+	});
+	await cdp.waitForCondition(`
+		(() => {
+			const btn = document.querySelector('form[action="?/chatgpt_account"] button[value="login"]');
+			return !!btn && !btn.disabled && btn.textContent?.trim() === 'Get a new code';
+		})()
+	`);
+	const afterSignInPending = await activeSummary();
+	assert.notEqual(afterSignInPending.tag, 'BODY', 'Sign in with ChatGPT must not drop focus to BODY');
+	assert.equal(afterSignInPending.tag, 'BUTTON');
+	assert.equal(afterSignInPending.text, 'Get a new code');
+
+	// 2f. Background poll transitioning pending -> signed_in swaps to Sign out and restores focus
+	await writeConnectionStatus({
+		request_id: loginReq.id,
+		busy: false,
+		chatgpt: {
+			state: 'signed_in',
+			plan: 'Plus',
+			models: signedInModels
+		},
+		test: null
+	});
+	await cdp.waitForCondition(`
+		(() => {
+			const btn = document.querySelector('form[action="?/chatgpt_account"] button[value="logout"]');
+			return !!btn && !btn.disabled && btn.textContent?.trim() === 'Sign out';
+		})()
+	`);
+	const afterPendingToSignedIn = await activeSummary();
+	assert.notEqual(
+		afterPendingToSignedIn.tag,
+		'BODY',
+		'Transitioning from pending to signed_in must not drop focus to BODY'
+	);
+	assert.equal(afterPendingToSignedIn.tag, 'BUTTON');
+	assert.equal(afterPendingToSignedIn.text, 'Sign out');
 });
 
