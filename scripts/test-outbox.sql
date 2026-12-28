@@ -13,6 +13,8 @@ SET search_path TO pg_temp;
 DO $$
 DECLARE
     idx_def text;
+    rel_opts text[];
+    opt_key text;
 BEGIN
     SELECT indexdef INTO idx_def
     FROM pg_indexes
@@ -47,6 +49,26 @@ BEGIN
     IF idx_def NOT LIKE '%(due, attempts)%' OR idx_def !~* 'NOT\s+historical' THEN
         RAISE EXCEPTION 'Unexpected definition for hub_live_pending_due: %', idx_def;
     END IF;
+    SELECT c.reloptions INTO rel_opts
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema()
+      AND c.relname = 'hub_pending'
+      AND c.relkind IN ('r', 'p');
+    FOREACH opt_key IN ARRAY ARRAY[
+        'autovacuum_vacuum_threshold',
+        'autovacuum_vacuum_scale_factor',
+        'autovacuum_analyze_threshold',
+        'autovacuum_analyze_scale_factor'
+    ] LOOP
+        IF rel_opts IS NULL OR NOT EXISTS (
+            SELECT 1
+            FROM unnest(rel_opts) AS opt
+            WHERE split_part(opt, '=', 1) = opt_key
+        ) THEN
+            RAISE EXCEPTION 'Missing autovacuum setting % on hub_pending (reloptions=%)', opt_key, rel_opts;
+        END IF;
+    END LOOP;
 END $$;
 INSERT INTO memory_agent(document) VALUES ('one');
 BEGIN;

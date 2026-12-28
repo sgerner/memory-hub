@@ -296,7 +296,40 @@ def reconcile_triggers():
                     WHERE schemaname = current_schema()
                       AND tablename = 'hub_pending'
                       AND indexname = 'hub_historical_cat_rev'
-                ) AS has_historical_idx
+                ) AS has_historical_idx,
+                EXISTS (
+                    SELECT 1
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND tablename = 'hub_pending'
+                      AND indexname = 'hub_historical_ready_cat_rev'
+                ) AS has_historical_ready_idx,
+                EXISTS (
+                    SELECT 1
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND tablename = 'hub_pending'
+                      AND indexname = 'hub_live_pending_due'
+                ) AS has_live_pending_idx,
+                EXISTS (
+                    SELECT 1
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = current_schema()
+                      AND c.relname = 'hub_pending'
+                      AND c.relkind IN ('r', 'p')
+                      AND c.reloptions IS NOT NULL
+                      AND (
+                        SELECT count(DISTINCT split_part(opt, '=', 1))
+                        FROM unnest(c.reloptions) AS opt
+                        WHERE split_part(opt, '=', 1) IN (
+                            'autovacuum_vacuum_threshold',
+                            'autovacuum_vacuum_scale_factor',
+                            'autovacuum_analyze_threshold',
+                            'autovacuum_analyze_scale_factor'
+                        )
+                      ) = 4
+                ) AS has_pending_autovacuum
         )
         SELECT 'missing:' || req.obj
         FROM schema_state
@@ -304,19 +337,28 @@ def reconcile_triggers():
             ('hub_pending', schema_state.has_pending),
             ('hub_notify()', schema_state.has_notify),
             ('hub_notify_update()', schema_state.has_notify_update),
-            ('hub_historical_cat_rev', schema_state.has_historical_idx)
+            ('hub_historical_cat_rev', schema_state.has_historical_idx),
+            ('hub_historical_ready_cat_rev', schema_state.has_historical_ready_idx),
+            ('hub_live_pending_due', schema_state.has_live_pending_idx),
+            ('hub_pending autovacuum', schema_state.has_pending_autovacuum)
         ) AS req(obj, present)
         WHERE (
             schema_state.has_pending
             OR schema_state.has_notify
             OR schema_state.has_notify_update
             OR schema_state.has_historical_idx
+            OR schema_state.has_historical_ready_idx
+            OR schema_state.has_live_pending_idx
+            OR schema_state.has_pending_autovacuum
         )
           AND NOT (
             schema_state.has_pending
             AND schema_state.has_notify
             AND schema_state.has_notify_update
             AND schema_state.has_historical_idx
+            AND schema_state.has_historical_ready_idx
+            AND schema_state.has_live_pending_idx
+            AND schema_state.has_pending_autovacuum
         )
           AND NOT req.present
         UNION ALL
@@ -327,6 +369,9 @@ def reconcile_triggers():
           AND schema_state.has_notify
           AND schema_state.has_notify_update
           AND schema_state.has_historical_idx
+          AND schema_state.has_historical_ready_idx
+          AND schema_state.has_live_pending_idx
+          AND schema_state.has_pending_autovacuum
           AND to_regclass('memory_' || cat) IS NOT NULL
           AND (
             SELECT count(DISTINCT tgname)

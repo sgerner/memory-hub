@@ -49,8 +49,10 @@ dashboard, mail actions and email worker. Run `python3 scripts/pilot-setup.py`
 to refresh client grants and migrate an existing `state/radar.sqlite` store
 to schema v2 in place. A missing store is left untouched. Run
 `python3 scripts/hub-pump.py --install --limit 0` during upgrades and after
-restoring a database backup so `hub_notify()`, `hub_notify_update()` and the
-`hub_historical_cat_rev` index are current. Keep the Hub home private to the
+restoring a database backup so `hub_notify()`, `hub_notify_update()`, the
+`hub_historical_cat_rev`, `hub_historical_ready_cat_rev`, and
+`hub_live_pending_due` indexes, and `hub_pending` autovacuum settings are
+current. Keep the Hub home private to the
 service owner. The host requires Python 3.11 or later, Docker access to the
 existing services and the pilot databases.
 
@@ -80,8 +82,10 @@ scheduler, database server or always-on model is needed. The manual check
 publishes local observations and passive proposals. It does not advance mail
 intake. Logs contain feed status, counts and error types only. If an upgrade or
 restore skips `--install` and leaves a partial or legacy outbox schema (for
-example, `hub_pending` or `hub_notify()` exists while `hub_notify_update()` or
-`hub_historical_cat_rev` is missing), scheduled `scripts/hub-pump.py` runs
+example, `hub_pending` or `hub_notify()` exists while `hub_notify_update()`,
+`hub_historical_cat_rev`, `hub_historical_ready_cat_rev`,
+`hub_live_pending_due`, or `hub_pending` autovacuum settings are missing),
+scheduled `scripts/hub-pump.py` runs
 print an error to stderr listing the missing objects and
 `python3 scripts/hub-pump.py --install` and exit non-zero without running DDL
 automatically. `scripts/pilot-jobs.sh events` then invokes
