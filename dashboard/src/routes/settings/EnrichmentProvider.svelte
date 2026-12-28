@@ -37,7 +37,7 @@
 	const savedKey = $derived(connection.type === 'api_key' && connection.provider === providerId);
 	const current = $derived(
 		connection.type === 'builtin'
-			? 'Server defaults'
+			? 'the server\'s .env settings'
 			: connection.type === 'chatgpt'
 				? `ChatGPT subscription, ${connection.model_name}`
 				: `${connection.provider_name}, ${connection.model_name}`
@@ -148,7 +148,7 @@
 
 	<fieldset class="mt-4 flex flex-wrap gap-x-6 gap-y-3 border-0 p-0">
 		<legend class="sr-only">Provider type</legend>
-		{#each [['chatgpt', 'ChatGPT subscription'], ['api_key', 'API key'], ['builtin', 'Server defaults']] as [value, label]}
+		{#each [['chatgpt', 'ChatGPT subscription'], ['api_key', 'API key'], ['builtin', 'Server .env']] as [value, label]}
 			<label class="flex items-center gap-2 text-sm font-medium text-surface-100">
 				<input
 					class="radio"
@@ -276,7 +276,7 @@
 					</p>
 				{/if}
 			{:else}
-				<p class="text-sm text-surface-300">Uses the providers set in the server's environment and the tokens below.</p>
+				<p class="text-sm text-surface-300">Uses the providers and keys in the server's .env file.</p>
 			{/if}
 			<div class="flex flex-wrap items-center gap-3">
 				<button class="btn preset-filled-primary-500" disabled={saving || waitingFor !== null}>

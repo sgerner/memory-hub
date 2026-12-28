@@ -102,6 +102,35 @@ def test_errors_hide_the_key_and_say_who_is_at_fault(status, headers, record, re
     assert (caught.value.record, caught.value.retry_after) == (record, retry_after)
 
 
+@pytest.mark.parametrize(
+    "protocol,effort,expected",
+    [
+        ("openai", "minimal", {"reasoning_effort": "minimal"}),
+        ("responses", "none", {"reasoning": {"effort": "none"}}),
+        ("anthropic", "low", {"output_config": {"effort": "low"}}),
+        ("anthropic", "none", {"thinking": {"type": "disabled"}}),
+        ("anthropic", None, {}),
+    ],
+)
+def test_effort_uses_each_protocols_own_setting(protocol, effort, expected):
+    payload = provider._request({**API, "protocol": protocol, "effort": effort}, "system", "user")[2]
+    settings = ("reasoning_effort", "reasoning", "output_config", "thinking")
+    assert {key: payload[key] for key in settings if key in payload} == expected
+
+
+def test_a_rejected_effort_is_retried_once_without_it():
+    seen = []
+
+    async def handler(request):
+        seen.append("reasoning_effort" in await request.json())
+        if seen[-1]:
+            return web.json_response({"error": {"message": "Unknown setting"}}, status=400)
+        return web.json_response({"choices": [{"message": {"content": "hello"}}]})
+
+    assert asyncio.run(call_server(handler, {**API, "effort": "low"})) == "hello"
+    assert seen == [True, False]
+
+
 def test_opencode_gets_a_session_id_and_other_providers_do_not():
     assert provider.opencode_headers("https://opencode.ai/zen/go/v1")["x-opencode-session"]
     assert provider.opencode_headers("https://opencode.ai.example.com/v1") == {}

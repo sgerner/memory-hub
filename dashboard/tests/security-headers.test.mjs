@@ -352,7 +352,7 @@ test('early 403 responses fail closed across all routes when auth is unconfigure
 				'content-type': 'application/x-www-form-urlencoded',
 				origin: baseUrl
 			},
-			body: 'key=llm_api_key&value=should-not-save'
+			body: 'key=github_token&value=should-not-save'
 		});
 		assert.equal(actionRes.status, 403, `POST /settings?/secret should be 403; stderr=${stderr()}`);
 		assertBaseSecurityHeaders(actionRes, 'POST /settings?/secret (403)');

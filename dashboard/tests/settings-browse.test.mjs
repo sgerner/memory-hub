@@ -130,7 +130,7 @@ test('GET /settings lazy-loads directory browsers, deep links SSR-load bounded p
 				origin: baseUrl,
 				authorization: authHeader
 			},
-			body: new URLSearchParams({ key: 'llm_api_key', value: 'sk-test-token' }).toString()
+			body: new URLSearchParams({ key: 'github_token', value: 'test-token' }).toString()
 		});
 		assert.equal(secretRes.status, 200, `POST /settings?/secret failed; stderr=${stderr}`);
 		await secretRes.text();

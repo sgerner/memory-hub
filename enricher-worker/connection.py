@@ -66,10 +66,11 @@ enabled = false
 class ProviderError(Exception):
     """A failed call. `retry_after` is the provider's own wait; `record` blames the note, not the provider."""
 
-    def __init__(self, message, retry_after=None, record=False):
+    def __init__(self, message, retry_after=None, record=False, rejected=False):
         super().__init__(message)
         self.retry_after = retry_after
         self.record = record
+        self.rejected = rejected
 
 
 def _read_json(path):
@@ -137,16 +138,22 @@ class Pause:
 
 
 def _request(connection, system, user):
-    model = connection["model"]
+    model, effort = connection["model"], connection.get("effort")
     headers = {"Authorization": f"Bearer {connection['api_key']}", "User-Agent": USER_AGENT}
     messages = [{"role": "user", "content": user}]
     if connection["protocol"] == "anthropic":
         headers = {"x-api-key": connection["api_key"], "anthropic-version": "2023-06-01", "User-Agent": USER_AGENT}
-        path, payload = "/messages", {"model": model, "max_tokens": 2048, "system": system, "messages": messages}
+        path, payload = "/messages", {"model": model, "max_tokens": 8192, "system": system, "messages": messages}
+        if effort:
+            payload |= {"thinking": {"type": "disabled"}} if effort == "none" else {"output_config": {"effort": effort}}
     elif connection["protocol"] == "responses":
         path, payload = "/responses", {"model": model, "instructions": system, "input": user, "store": False}
+        if effort:
+            payload["reasoning"] = {"effort": effort}
     else:
         path, payload = "/chat/completions", {"model": model, "messages": [{"role": "system", "content": system}, *messages]}
+        if effort:
+            payload["reasoning_effort"] = effort
     return connection["base_url"].rstrip("/") + path, {**headers, **opencode_headers(connection["base_url"])}, payload
 
 
@@ -180,6 +187,16 @@ def _error_message(body, api_key):
 
 
 async def call_api(session, connection, system, user):
+    try:
+        return await _call_api(session, connection, system, user)
+    except ProviderError as exc:
+        # The model list can be wrong about reasoning settings, so a rejected request gets one try without them.
+        if not (exc.rejected and connection.get("effort")):
+            raise
+    return await _call_api(session, {**connection, "effort": None}, system, user)
+
+
+async def _call_api(session, connection, system, user):
     url, headers, payload = _request(connection, system, user)
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
     try:
@@ -192,6 +209,7 @@ async def call_api(session, connection, system, user):
                     f"HTTP {response.status}: {_error_message(body, connection['api_key'])}",
                     retry_after=int(retry_after) if retry_after.isdigit() else None,
                     record=response.status in (400, 413, 422),
+                    rejected=response.status in (400, 422),
                 )
         text = _response_text(connection["protocol"], json.loads(body))
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -278,6 +296,8 @@ class Codex:
         finally:
             if process.returncode is None:
                 process.kill()
+            # Until the exit is recorded, a new request would be written to the dead process.
+            await process.wait()
             error = ProviderError("Codex stopped unexpectedly")
             for future in (*self.pending.values(), *self.logins.values()):
                 if not future.done():
