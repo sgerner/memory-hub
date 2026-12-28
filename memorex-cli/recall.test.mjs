@@ -1162,3 +1162,98 @@ test("CLI and both MCP adapters preserve non-active lifecycle_status in compact 
   }
 });
 
+for (const plugin of ["memory-hub", "antigravity-memory-hub"]) {
+  test(plugin + " MCP omits configured project on non-coding profiles, explicit categories, and 4-key project filters, while honoring explicit project overrides", async t => {
+    const calls = [];
+    const server = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      calls.push(body);
+      const category = body.categories?.[0] ?? "agent";
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        results: [{ category, id: 1, summary: "useful" }],
+        ...(body.categories ? { searched_categories: body.categories } : {}),
+      }));
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const url = "http://127.0.0.1:" + server.address().port;
+    const env = {
+      PATH: process.env.PATH,
+      MEMORY_HUB_PROJECT: "demo",
+      MEMORY_GATEWAY_URL: url,
+      MEMORY_GATEWAY_TOKEN: "test",
+    };
+    const script = fileURLToPath(new URL("../plugins/" + plugin + "/scripts/memory-hub-mcp.mjs", import.meta.url));
+    const require = createRequire(script);
+    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [script], env }));
+    t.after(() => client.close());
+
+    const call = (args) => client.callTool({ name: "memory_recall", arguments: args });
+
+    // Unfiltered coding recall uses configured MEMORY_HUB_PROJECT ("demo").
+    let res = await call({ query: "policy" });
+    assert.ok(!res.isError, res.content[0].text);
+    assert.equal(calls.at(-1).project, "demo");
+
+    // Non-project metadata/filters still use configured project.
+    res = await call({
+      query: "policy",
+      metadata: { topic: "infra" },
+      filters: [{ key: "tag", op: "=", value: "prod" }],
+    });
+    assert.ok(!res.isError, res.content[0].text);
+    assert.equal(calls.at(-1).project, "demo");
+
+    // Non-coding profiles omit configured project when project override is omitted.
+    for (const profile of ["personal", "email", "all"]) {
+      res = await call({ query: "receipt", profile });
+      assert.ok(!res.isError, res.content[0].text);
+      assert.equal("project" in calls.at(-1), false, `${plugin}: profile=${profile} should omit project`);
+    }
+
+    // Explicit categories omit configured project when project override is omitted.
+    res = await call({ query: "receipt", categories: ["emails"] });
+    assert.ok(!res.isError, res.content[0].text);
+    assert.equal("project" in calls.at(-1), false, `${plugin}: explicit categories should omit project`);
+
+    // All four project filter keys in metadata (object and JSON string) and filters (array and JSON string, mixed case & whitespace) omit configured project.
+    for (const key of ["project", "Repo", " repository ", "ENRICHMENT_PROJECT"]) {
+      res = await call({ query: "policy", metadata: { [key]: "other-repo" } });
+      assert.ok(!res.isError, res.content[0].text);
+      assert.equal("project" in calls.at(-1), false, `${plugin}: metadata.${key} should omit project`);
+
+      res = await call({ query: "policy", metadata: JSON.stringify({ [key]: "other-repo" }) });
+      assert.ok(!res.isError, res.content[0].text);
+      assert.equal("project" in calls.at(-1), false, `${plugin}: JSON metadata.${key} should omit project`);
+
+      res = await call({ query: "policy", filters: [{ key, op: "=", value: "other-repo" }] });
+      assert.ok(!res.isError, res.content[0].text);
+      assert.equal("project" in calls.at(-1), false, `${plugin}: filters.${key} should omit project`);
+
+      res = await call({ query: "policy", filters: JSON.stringify([{ key, op: "=", value: "other-repo" }]) });
+      assert.ok(!res.isError, res.content[0].text);
+      assert.equal("project" in calls.at(-1), false, `${plugin}: JSON filters.${key} should omit project`);
+    }
+
+    // Explicit project override still takes highest priority across all bypass conditions.
+    for (const args of [
+      { query: "receipt", profile: "personal", project: "forced-repo" },
+      { query: "receipt", profile: "email", project: "forced-repo" },
+      { query: "receipt", profile: "all", project: "forced-repo" },
+      { query: "receipt", categories: ["emails"], project: "forced-repo" },
+      { query: "policy", metadata: { repo: "other-repo" }, project: "forced-repo" },
+      { query: "policy", filters: [{ key: "enrichment_project", op: "=", value: "other-repo" }], project: "forced-repo" },
+    ]) {
+      res = await call(args);
+      assert.ok(!res.isError, res.content[0].text);
+      assert.equal(calls.at(-1).project, "forced-repo");
+    }
+  });
+}
+

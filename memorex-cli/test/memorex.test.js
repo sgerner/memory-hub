@@ -53,16 +53,17 @@ function startMockGateway() {
           }),
         );
       } else {
+        const mockCategory = parsed?.categories?.[0] ?? "agent";
         res.end(
           JSON.stringify({
             results: [
               {
                 id: "1",
-                category: "agent",
+                category: mockCategory,
                 document: "Authentication uses bearer tokens.",
               },
             ],
-            searched_categories: ["agent"],
+            searched_categories: [mockCategory],
           }),
         );
       }
@@ -1126,19 +1127,65 @@ test("memorex recall and context skip inferred Git project when project metadata
       { key: "project", op: "in", value: ["other-repo", "third-repo"] },
     ]);
 
-    // Explicit --project still sends top-level project even when --meta or --filter specifies project.
+    // All four project filter keys (including mixed case) omit inferred project.
+    for (const [metaKey, filterKey] of [
+      ["repo", "repo"],
+      ["Repository", "Repository"],
+      ["Enrichment_Project", "Enrichment_Project"],
+    ]) {
+      await run([command, "deploy", "--meta", `${metaKey}=other-repo`]);
+      assert.equal("project" in gateway.requests.at(-1).body, false, `${command} --meta ${metaKey}`);
+
+      await run([command, "deploy", "--filter", `${filterKey}:=:other-repo`]);
+      assert.equal("project" in gateway.requests.at(-1).body, false, `${command} --filter ${filterKey}`);
+
+      await run([
+        command,
+        "deploy",
+        "--filter-json",
+        JSON.stringify([{ key: filterKey, op: "=", value: "other-repo" }]),
+      ]);
+      assert.equal("project" in gateway.requests.at(-1).body, false, `${command} --filter-json ${filterKey}`);
+    }
+
+    // Explicit --project still sends top-level project even when --meta, --filter, --profile, or --category bypasses default scope.
     await run([command, "deploy", "--project", "forced-repo", "--meta", "project=other-repo"]);
     assert.equal(gateway.requests.at(-1).body.project, "forced-repo");
 
-    await run([command, "deploy", "--project", "forced-repo", "--filter", "project:=:other-repo"]);
+    await run([command, "deploy", "--project", "forced-repo", "--filter", "repo:=:other-repo"]);
     assert.equal(gateway.requests.at(-1).body.project, "forced-repo");
 
-    // MEMORY_HUB_PROJECT precedence is preserved even when --filter specifies project.
-    await run(
-      [command, "deploy", "--filter", "project:=:other-repo"],
-      { ...baseEnv, MEMORY_HUB_PROJECT: "env-repo" },
-    );
+    await run([command, "deploy", "--project", "forced-repo", "--profile", "email"]);
+    assert.equal(gateway.requests.at(-1).body.project, "forced-repo");
+
+    await run([command, "deploy", "--project", "forced-repo", "--category", "emails"]);
+    assert.equal(gateway.requests.at(-1).body.project, "forced-repo");
+
+    // Configured MEMORY_HUB_PROJECT is used on unfiltered coding calls, but omitted on non-coding profiles,
+    // explicit categories, and any of the four project filter keys.
+    const configuredEnv = { ...baseEnv, MEMORY_HUB_PROJECT: "env-repo" };
+    await run([command, "deploy"], configuredEnv);
     assert.equal(gateway.requests.at(-1).body.project, "env-repo");
+
+    for (const profile of ["personal", "email", "all"]) {
+      await run([command, "deploy", "--profile", profile], configuredEnv);
+      assert.equal("project" in gateway.requests.at(-1).body, false, `${command} --profile ${profile} with MEMORY_HUB_PROJECT`);
+    }
+
+    await run([command, "deploy", "--category", "emails"], configuredEnv);
+    assert.equal("project" in gateway.requests.at(-1).body, false, `${command} --category emails with MEMORY_HUB_PROJECT`);
+
+    for (const key of ["project", "repo", "repository", "enrichment_project"]) {
+      await run([command, "deploy", "--meta", `${key}=other-repo`], configuredEnv);
+      assert.equal("project" in gateway.requests.at(-1).body, false, `${command} --meta ${key} with MEMORY_HUB_PROJECT`);
+
+      await run([command, "deploy", "--filter", `${key}:=:other-repo`], configuredEnv);
+      assert.equal("project" in gateway.requests.at(-1).body, false, `${command} --filter ${key} with MEMORY_HUB_PROJECT`);
+    }
+
+    // Explicit --project still overrides configured MEMORY_HUB_PROJECT on bypassed calls.
+    await run([command, "deploy", "--project", "forced-repo", "--profile", "personal"], configuredEnv);
+    assert.equal(gateway.requests.at(-1).body.project, "forced-repo");
   }
 });
 
