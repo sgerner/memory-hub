@@ -10,6 +10,7 @@ const STATE_SUFFIXES = [
   ["sent", "completed"],
 ];
 const OFFLINE_USAGE = "usage: memorex offline status [--verbose] | inspect <id> | replay --confirm | requeue <id> --confirm | discard <id>";
+const REPLAY_CONCURRENCY = 5;
 
 const defaultRoot = path.join(os.homedir(), ".local", "state", "memorex");
 const cacheRoot = () => process.env.MEMOREX_CACHE_DIR || path.join(os.homedir(), ".cache", "memorex", "responses");
@@ -396,73 +397,91 @@ export async function handleOfflineCommand(args, config, request) {
       throw new Error("cannot replay while MEMOREX_OFFLINE=1");
     }
     const queued = (await readdir(directory)).filter((name) => name.endsWith(".queued.json")).sort();
-    const outcomes = [];
-    for (const name of queued) {
-      const source = path.join(directory, name);
-      const claimed = source.replace(/\.queued\.json$/, ".claimed.json");
-      try {
-        await rename(source, claimed);
-      } catch (error) {
-        if (error.code === "ENOENT") continue; // Another process claimed this item.
-        throw error;
-      }
-      let item;
-      try {
-        const parsed = JSON.parse(await readFile(claimed, "utf8"));
-        if (!isPlainObject(parsed)) {
-          throw new Error("queued item must be a JSON object");
+    const outcomes = new Array(queued.length);
+    let nextIndex = 0;
+    let failed = false;
+    let fatalError;
+    let cacheInvalidationNeeded = false;
+
+    async function worker() {
+      while (!failed && nextIndex < queued.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        const name = queued[index];
+        const source = path.join(directory, name);
+        const claimed = source.replace(/\.queued\.json$/, ".claimed.json");
+        try {
+          await rename(source, claimed);
+        } catch (error) {
+          if (error.code === "ENOENT") continue; // Another process claimed this item.
+          if (!failed) {
+            failed = true;
+            fatalError = error;
+          }
+          return;
         }
-        item = { ...parsed, claimed_at: new Date().toISOString() };
-        await writeJsonAtomic(claimed, item);
-        if (item.url !== config.url || item.token_hash !== hash(config.token || "anonymous") ||
-            item.agent !== (process.env.MEMOREX_AGENT || "agent") ||
-            item.device !== (process.env.MEMOREX_DEVICE || os.hostname())) {
-          throw new Error("queued item gateway or token does not match current configuration");
+        let item;
+        try {
+          const parsed = JSON.parse(await readFile(claimed, "utf8"));
+          if (!isPlainObject(parsed)) {
+            throw new Error("queued item must be a JSON object");
+          }
+          item = { ...parsed, claimed_at: new Date().toISOString() };
+          await writeJsonAtomic(claimed, item);
+          if (item.url !== config.url || item.token_hash !== hash(config.token || "anonymous") ||
+              item.agent !== (process.env.MEMOREX_AGENT || "agent") ||
+              item.device !== (process.env.MEMOREX_DEVICE || os.hostname())) {
+            throw new Error("queued item gateway or token does not match current configuration");
+          }
+          if (item.method !== "POST" || item.path !== "/v1/memories" ||
+              typeof item.body?.content !== "string" || !item.body.content.trim() ||
+              item.body.category === "emails" || !/^[a-z][a-z0-9_]{0,62}$/.test(item.body.category || "agent")) {
+            throw new Error("queued item is not a valid memory store");
+          }
+          const replayBody = withProvenanceMetadata(item.body, {
+            createdAt: item.created_at,
+            id: item.id,
+            overwrite: false,
+          });
+          const result = await request(item.path, item.method, replayBody, config);
+          if (result?.success !== false) cacheInvalidationNeeded = true;
+          const sent = claimed.replace(/\.claimed\.json$/, ".sent.json");
+          const completedReceipt = {
+            id: item.id,
+            completed_at: new Date().toISOString(),
+            created_at: item.created_at ?? null,
+            queued_at: replayBody.metadata?.queued_at ?? item.created_at ?? null,
+            category: result?.category ?? replayBody.category ?? null,
+            memory_id: result?.id ?? null,
+          };
+          if (replayBody.metadata?.project !== undefined) {
+            completedReceipt.project = replayBody.metadata.project;
+          }
+          await writeJsonExclusiveAtomic(sent, completedReceipt);
+          await rm(claimed);
+          outcomes[index] = { id: item.id, status: "sent", result };
+        } catch (error) {
+          // A claim is never automatically retried because the server may have committed it.
+          if (isPlainObject(item)) {
+            try {
+              await writeJsonAtomic(claimed, {
+                ...item,
+                last_error: error.message,
+                failed_at: new Date().toISOString(),
+              });
+            } catch {}
+          }
+          outcomes[index] = { id: name.split(".")[0], status: "quarantined", error: error.message };
         }
-        if (item.method !== "POST" || item.path !== "/v1/memories" ||
-            typeof item.body?.content !== "string" || !item.body.content.trim() ||
-            item.body.category === "emails" || !/^[a-z][a-z0-9_]{0,62}$/.test(item.body.category || "agent")) {
-          throw new Error("queued item is not a valid memory store");
-        }
-        const replayBody = withProvenanceMetadata(item.body, {
-          createdAt: item.created_at,
-          id: item.id,
-          overwrite: false,
-        });
-        const result = await request(item.path, item.method, replayBody, config);
-        const sent = claimed.replace(/\.claimed\.json$/, ".sent.json");
-        const completedReceipt = {
-          id: item.id,
-          completed_at: new Date().toISOString(),
-          created_at: item.created_at ?? null,
-          queued_at: replayBody.metadata?.queued_at ?? item.created_at ?? null,
-          category: result?.category ?? replayBody.category ?? null,
-          memory_id: result?.id ?? null,
-        };
-        if (replayBody.metadata?.project !== undefined) {
-          completedReceipt.project = replayBody.metadata.project;
-        }
-        await writeJsonExclusiveAtomic(sent, completedReceipt);
-        await rm(claimed);
-        outcomes.push({ id: item.id, status: "sent", result });
-      } catch (error) {
-        // A claim is never automatically retried because the server may have committed it.
-        if (isPlainObject(item)) {
-          try {
-            await writeJsonAtomic(claimed, {
-              ...item,
-              last_error: error.message,
-              failed_at: new Date().toISOString(),
-            });
-          } catch {}
-        }
-        outcomes.push({ id: name.split(".")[0], status: "quarantined", error: error.message });
       }
     }
-    if (outcomes.some((outcome) => outcome.status === "sent")) {
-      await clearCacheScope(config);
-    }
-    return { handled: true, result: { outcomes } };
+
+
+    const workerCount = Math.min(REPLAY_CONCURRENCY, queued.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (cacheInvalidationNeeded) await clearCacheScope(config);
+    if (failed) throw fatalError;
+    return { handled: true, result: { outcomes: outcomes.filter((outcome) => outcome !== undefined) } };
   }
   throw new Error(OFFLINE_USAGE);
 }
