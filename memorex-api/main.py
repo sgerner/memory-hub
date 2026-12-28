@@ -2517,6 +2517,62 @@ def lifecycle_status_predicate(
         return clauses, vals, False
     raise ValueError("lifecycle_status must be one of: active, archived, forgotten, superseded, expired")
 
+
+def _require_lifecycle_status(value: Any) -> str:
+    normalized = normalize_lifecycle_status(value)
+    if normalized is None:
+        raise ValueError("lifecycle_status must be one of: active, archived, forgotten, superseded, expired")
+    return normalized
+
+
+def _compile_lifecycle_status_filter(
+    existing_cols: set[str],
+    op: str,
+    value: Any,
+    alias: str = "t",
+) -> tuple[list[str], list[Any], bool]:
+    if op == "=":
+        normalized_status = _require_lifecycle_status(value)
+        return lifecycle_status_predicate(existing_cols, normalized_status, alias=alias)
+    if op == "!=":
+        normalized_status = _require_lifecycle_status(value)
+        status_clauses, status_vals, status_unsatisfiable = lifecycle_status_predicate(
+            existing_cols, normalized_status, alias=alias
+        )
+        if status_unsatisfiable:
+            return [], [], False
+        if not status_clauses:
+            return [], [], True
+        return [f"(({' AND '.join(status_clauses)}) IS NOT TRUE)"], status_vals, False
+    if op == "in":
+        in_items = normalize_in_scalar_values(value)
+        normalized_states = list(dict.fromkeys(_require_lifecycle_status(item) for item in in_items))
+        or_branches: list[tuple[list[str], list[Any]]] = []
+        for state in normalized_states:
+            status_clauses, status_vals, status_unsatisfiable = lifecycle_status_predicate(
+                existing_cols, state, alias=alias
+            )
+            if status_unsatisfiable:
+                continue
+            if not status_clauses:
+                return [], [], False
+            or_branches.append((status_clauses, status_vals))
+        if not or_branches:
+            return [], [], True
+        if len(or_branches) == 1:
+            return or_branches[0][0], or_branches[0][1], False
+        branch_sqls = [
+            f"({' AND '.join(branch_clauses)})" if len(branch_clauses) > 1 else branch_clauses[0]
+            for branch_clauses, _ in or_branches
+        ]
+        combined_vals: list[Any] = []
+        for _, branch_vals in or_branches:
+            combined_vals.extend(branch_vals)
+        return [f"({' OR '.join(branch_sqls)})"], combined_vals, False
+    raise ValueError(
+        f"Filter operator '{op}' is not supported for lifecycle_status; supported operators: =, !=, in"
+    )
+
 NUMERIC_METADATA_REGEX = r"^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]{1,4})?$"
 NUMERIC_METADATA_PATTERN = re.compile(NUMERIC_METADATA_REGEX)
 CUSTOM_KEY_NUMERIC_METADATA_PATTERN = re.compile(
@@ -2611,6 +2667,7 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
     where_clauses: list[str] = []
     where_vals: list[Any] = []
     unsatisfiable = False
+    has_explicit_lifecycle_filter = False
     if project is not None:
         # Prefer explicit scope over inferred enrichment. Never drop a filter
         # simply because this category has no matching metadata columns.
@@ -2627,6 +2684,17 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
             safe_key = validate_filter_key(key)
             if value is not None and not isinstance(value, (str, int, float, bool)):
                 raise ValueError(f"Metadata filter value must be scalar: {key}")
+            if safe_key == "lifecycle_status":
+                has_explicit_lifecycle_filter = True
+                status_clauses, status_vals, status_unsatisfiable = _compile_lifecycle_status_filter(
+                    existing_cols, "=", value, alias=alias
+                )
+                if status_unsatisfiable:
+                    unsatisfiable = True
+                else:
+                    where_clauses.extend(status_clauses)
+                    where_vals.extend(status_vals)
+                continue
             if safe_key not in existing_cols:
                 if value is not None:
                     unsatisfiable = True
@@ -2651,6 +2719,17 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
         for f in filters:
             safe_key = validate_filter_key(f.key)
             op = validate_filter_operator(f.op)
+            if safe_key == "lifecycle_status":
+                has_explicit_lifecycle_filter = True
+                status_clauses, status_vals, status_unsatisfiable = _compile_lifecycle_status_filter(
+                    existing_cols, op, f.value, alias=alias
+                )
+                if status_unsatisfiable:
+                    unsatisfiable = True
+                else:
+                    where_clauses.extend(status_clauses)
+                    where_vals.extend(status_vals)
+                continue
             if op == "in":
                 in_vals = normalize_in_values(f.value)
                 if safe_key not in existing_cols:
@@ -2751,7 +2830,7 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
             return ("WHERE FALSE", [])
         where_clauses.extend(status_clauses)
         where_vals.extend(status_vals)
-    else:
+    elif not has_explicit_lifecycle_filter:
         if not include_inactive and EPHEMERAL_RECALL_DAYS and {"retention", "created_at"} <= existing_cols:
             # The backend writes Unix seconds as text. Preserve undated legacy rows.
             where_clauses.append(
