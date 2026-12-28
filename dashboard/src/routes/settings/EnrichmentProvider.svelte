@@ -270,9 +270,12 @@
 						type="password"
 						name="api_key"
 						autocomplete="new-password"
+						aria-describedby={savedKey ? 'api-key-detail' : undefined}
 						required={!savedKey}
-						placeholder={savedKey ? 'Leave blank to keep the saved key' : ''}
 					/>
+					{#if savedKey}
+						<p id="api-key-detail" class="mt-1.5 text-sm text-surface-300">Leave blank to keep the saved key.</p>
+					{/if}
 				</div>
 				{#if loadError}
 					<p class="text-sm text-error-300" role="alert">

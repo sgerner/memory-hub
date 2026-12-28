@@ -390,7 +390,10 @@
 					<option value="" selected={searchCategory === ''}>All categories</option>
 					{#each data.categories as cat}<option value={cat} selected={searchCategory === cat}>{categoryInfo(cat).title}</option>{/each}
 				</select>
-				<input bind:this={projectInput} bind:value={searchProject} id="query-project" type="text" class="input min-h-11 w-full min-w-0 text-sm sm:w-48" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Project (optional)" aria-label="Project filter"/>
+				<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
+					<label for="query-project" class="text-xs whitespace-nowrap text-surface-300">Project</label>
+					<input bind:this={projectInput} bind:value={searchProject} id="query-project" type="text" class="input min-h-11 w-full min-w-0 text-sm sm:w-48" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Filter by project…"/>
+				</div>
 				<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
 					<input id="query-explain" type="checkbox" class="checkbox" name="explain" value="true"
 						checked={form?.operation === 'recall' ? Boolean(form.explain) : false}/>

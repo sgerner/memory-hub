@@ -321,6 +321,8 @@ test('home header reflows cleanly at 320x800 without clipping buttons or causing
 					const r = el.getBoundingClientRect();
 					return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
 				};
+				const queryProjectInput = document.querySelector('#query-project');
+				const queryProjectLabel = document.querySelector('label[for="query-project"]');
 				return {
 					innerWidth: window.innerWidth,
 					docScrollWidth: document.documentElement.scrollWidth,
@@ -335,7 +337,10 @@ test('home header reflows cleanly at 320x800 without clipping buttons or causing
 					headerRect: rect(header),
 					h1Rect: rect(h1),
 					buttonRect: rect(button),
-					nextElRect: rect(nextEl)
+					nextElRect: rect(nextEl),
+					queryProjectLabelText: queryProjectLabel?.textContent?.trim() ?? null,
+					queryProjectLabelRect: rect(queryProjectLabel),
+					queryProjectInputRect: rect(queryProjectInput)
 				};
 			})()`);
 
@@ -373,6 +378,20 @@ test('home header reflows cleanly at 320x800 without clipping buttons or causing
 		assert.ok(
 			narrowQuery.nextElRect.top >= narrowQuery.headerRect.bottom - 0.5,
 			`Expected header not to overlap content below: header.bottom=${narrowQuery.headerRect.bottom}, next.top=${narrowQuery.nextElRect.top}`
+		);
+		assert.equal(narrowQuery.queryProjectLabelText, 'Project');
+		assert.ok(narrowQuery.queryProjectLabelRect && narrowQuery.queryProjectInputRect);
+		assert.ok(
+			narrowQuery.queryProjectLabelRect.bottom <= narrowQuery.queryProjectInputRect.top + 0.5,
+			`Expected Project label stacked above #query-project at 320px: label=${JSON.stringify(narrowQuery.queryProjectLabelRect)} input=${JSON.stringify(narrowQuery.queryProjectInputRect)}`
+		);
+		assert.ok(
+			narrowQuery.queryProjectInputRect.right <= narrowQuery.innerWidth + 0.5,
+			`Expected #query-project not to overflow at 320px: input=${JSON.stringify(narrowQuery.queryProjectInputRect)}`
+		);
+		assert.ok(
+			narrowQuery.queryProjectInputRect.height >= 44,
+			`Expected #query-project touch target >= 44px at 320px, got ${narrowQuery.queryProjectInputRect.height}`
 		);
 
 		// 2. Toggle to Record mode ("Search") at 320x800.
@@ -416,6 +435,22 @@ test('home header reflows cleanly at 320x800 without clipping buttons or causing
 		assert.ok(
 			desktop1280.buttonRect.top < desktop1280.h1Rect.bottom && desktop1280.h1Rect.top < desktop1280.buttonRect.bottom,
 			`Expected single-row header at 1280px: h1=${JSON.stringify(desktop1280.h1Rect)} button=${JSON.stringify(desktop1280.buttonRect)}`
+		);
+		assert.equal(desktop1280.queryProjectLabelText, 'Project');
+		assert.ok(desktop1280.queryProjectLabelRect && desktop1280.queryProjectInputRect);
+		assert.ok(
+			desktop1280.queryProjectLabelRect.right <= desktop1280.queryProjectInputRect.left + 0.5 &&
+				desktop1280.queryProjectLabelRect.top < desktop1280.queryProjectInputRect.bottom &&
+				desktop1280.queryProjectInputRect.top < desktop1280.queryProjectLabelRect.bottom,
+			`Expected Project label inline to the left of #query-project at 1280px: label=${JSON.stringify(desktop1280.queryProjectLabelRect)} input=${JSON.stringify(desktop1280.queryProjectInputRect)}`
+		);
+		assert.ok(
+			desktop1280.queryProjectInputRect.right <= desktop1280.innerWidth + 0.5,
+			`Expected #query-project not to overflow at 1280px: input=${JSON.stringify(desktop1280.queryProjectInputRect)}`
+		);
+		assert.ok(
+			desktop1280.queryProjectInputRect.height >= 44,
+			`Expected #query-project touch target >= 44px at 1280px, got ${desktop1280.queryProjectInputRect.height}`
 		);
 	} finally {
 		if (cdp) cdp.close();
