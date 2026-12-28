@@ -1403,7 +1403,7 @@ test("render finds maximal hit prefix and clip on large 200-hit envelopes across
     }
   }
 
-  // Non-summary full hits stop cleanly at whole-hit boundary without clipping.
+  // Full document hits clip the boundary hit rather than dropping it whole.
   const fullHits = {
     results: Array.from({ length: 20 }, (_, i) => ({
       category: "code",
@@ -1416,7 +1416,11 @@ test("render finds maximal hit prefix and clip on large 200-hit envelopes across
   const boundedFull = JSON.parse(await render(fullHits, "compact", halfBudget));
   assert.equal(boundedFull.truncated, true);
   assert.ok(boundedFull.results.length > 0 && boundedFull.results.length < 20);
-  assert.equal(boundedFull.results.every(r => r.clipped === undefined), true);
+  assert.equal(boundedFull.results.slice(0, -1).every(r => r.clipped === undefined), true);
+  const clippedBoundary = boundedFull.results.at(-1);
+  assert.equal(clippedBoundary.clipped, true);
+  assert.ok(clippedBoundary.document.endsWith("…"));
+  assert.ok(clippedBoundary.document.length < fullHits.results[boundedFull.results.length - 1].document.length);
   assert.equal(boundedFull.omitted_count, 20 - boundedFull.results.length);
 });
 
@@ -2072,4 +2076,143 @@ test("render never returns an empty read or get slice as success", async () => {
     const budget = countTokens(JSON.stringify(empty) + "\n", opts);
     await assert.rejects(render(envelope, "compact", budget), /increase --max-tokens/);
   }
+});
+
+test("render clips single long document hit (>1024 chars) in results envelopes across formats", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const longDoc = "alpha beta gamma delta epsilon zeta ".repeat(45); // >1500 chars
+  assert.ok(longDoc.length > 1024);
+  const makeEnvelope = () => ({
+    results: [
+      {
+        category: "documents",
+        id: "doc-1",
+        recorded_at: "2026-12-01",
+        document: longDoc,
+      },
+    ],
+    explanation: {
+      reranker_applied: false,
+      dropped: { inactive: 1 },
+    },
+  });
+
+  for (const format of ["compact", "json", "text"]) {
+    const input = makeEnvelope();
+    const snapshot = structuredClone(input);
+    const budget = 150;
+    const output = await render(input, format, budget);
+    assert.ok(countTokens(output + "\n", opts) <= budget, `${format} exceeded budget`);
+    assert.deepEqual(input, snapshot, `${format} must not mutate caller input`);
+
+    if (format === "text") {
+      assert.match(output, /\[documents\/doc-1\]/);
+      assert.match(output, /… \[clipped\]/);
+      assert.match(output, /\[truncated\]$/);
+      assert.doesNotMatch(output, /omitted=/);
+    } else {
+      const parsed = JSON.parse(output);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.results.length, 1);
+      assert.equal(parsed.results[0].clipped, true);
+      assert.ok(parsed.results[0].document.endsWith("…"));
+      assert.ok(parsed.results[0].document.length > 1 && parsed.results[0].document.length < longDoc.length);
+      assert.equal(parsed.omitted_count, 0);
+      assert.equal(parsed.explanation.dropped.token_budget, 0);
+    }
+  }
+});
+
+test("render clips content hits and >1024-char summary hits in results envelopes with accurate eviction counts", async () => {
+  const opts = { disallowedSpecial: new Set() };
+  const longContent = "thread reply body detail ".repeat(60); // 1500 chars
+  const longSummary = "concise summary sentence ".repeat(60); // 1500 chars
+  assert.ok(longContent.length > 1024);
+  assert.ok(longSummary.length > 1024);
+
+  // Content hit in results envelope across all formats.
+  const contentEnvelope = {
+    results: [
+      { category: "email", id: "msg-1", content: longContent },
+      { category: "email", id: "msg-2", content: longContent },
+    ],
+    explanation: {
+      dropped: { token_budget: 2 },
+    },
+  };
+  for (const format of ["compact", "json", "text"]) {
+    const output = await render(structuredClone(contentEnvelope), format, 150);
+    assert.ok(countTokens(output + "\n", opts) <= 150, `content ${format} exceeded budget`);
+    if (format === "text") {
+      assert.match(output, /\[email\/msg-1\]/);
+      assert.match(output, /… \[clipped\]/);
+      assert.match(output, /\[truncated: omitted=1\]$/);
+    } else {
+      const parsed = JSON.parse(output);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.results.length, 1);
+      assert.equal(parsed.results[0].id, "msg-1");
+      assert.equal(parsed.results[0].clipped, true);
+      assert.ok(parsed.results[0].content.endsWith("…"));
+      assert.ok(parsed.results[0].content.length < longContent.length);
+      assert.equal(parsed.omitted_count, 1);
+      assert.equal(parsed.explanation.dropped.token_budget, 3); // base 2 + omitted 1
+    }
+  }
+
+  // Summary hit exceeding 1024 characters is clipped instead of dropped.
+  const summaryEnvelope = {
+    results: [
+      { category: "agent", id: "sum-1", summary: longSummary },
+      { category: "agent", id: "sum-2", summary: longSummary },
+    ],
+    explanation: { dropped: {} },
+  };
+  const boundedSummary = JSON.parse(await render(summaryEnvelope, "compact", 150));
+  assert.equal(boundedSummary.truncated, true);
+  assert.equal(boundedSummary.results.length, 1);
+  assert.equal(boundedSummary.results[0].clipped, true);
+  assert.ok(boundedSummary.results[0].summary.endsWith("…"));
+  assert.ok(boundedSummary.results[0].summary.length < longSummary.length);
+  assert.equal(boundedSummary.omitted_count, 1);
+  assert.equal(boundedSummary.explanation.dropped.token_budget, 1);
+
+  // When a hit has both summary and document, LIST_CLIP_FIELDS clips summary first.
+  const dualFieldEnvelope = {
+    results: [
+      {
+        category: "agent",
+        id: "dual-1",
+        summary: longSummary,
+        document: "short doc",
+      },
+    ],
+  };
+  const boundedDual = JSON.parse(await render(dualFieldEnvelope, "compact", 120));
+  assert.equal(boundedDual.results.length, 1);
+  assert.equal(boundedDual.results[0].clipped, true);
+  assert.ok(boundedDual.results[0].summary.endsWith("…"));
+  assert.equal(boundedDual.results[0].document, "short doc");
+  assert.equal(boundedDual.omitted_count, 0);
+
+  // When even 1 char + "…" exceeds remaining budget, boundary hit is omitted cleanly.
+  const tinyBase = {
+    results: [],
+    truncated: true,
+    omitted_count: 1,
+    explanation: { dropped: { token_budget: 1 } },
+  };
+  const tinyBudget = countTokens(JSON.stringify(tinyBase) + "\n", opts);
+  const omittedAll = JSON.parse(await render(
+    {
+      results: [{ category: "documents", id: "doc-tiny", document: longContent }],
+      explanation: { dropped: {} },
+    },
+    "compact",
+    tinyBudget,
+  ));
+  assert.equal(omittedAll.truncated, true);
+  assert.deepEqual(omittedAll.results, []);
+  assert.equal(omittedAll.omitted_count, 1);
+  assert.equal(omittedAll.explanation.dropped.token_budget, 1);
 });
