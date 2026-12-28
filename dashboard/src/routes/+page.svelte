@@ -245,6 +245,7 @@
 	let recordsProject = $state(untrack(() => data.project));
 	let queryInput = $state<HTMLTextAreaElement>();
 	let projectInput = $state<HTMLInputElement>();
+	let recordsProjectInput = $state<HTMLInputElement>();
 	let recordInput = $state<HTMLTextAreaElement>();
 
 	$effect(() => {
@@ -304,6 +305,11 @@
 
 	function clearRecordsProject() {
 		recordsProject = '';
+		if (recordsProjectInput?.isConnected) {
+			recordsProjectInput.focus();
+		} else if (recordsHeadingEl?.isConnected) {
+			recordsHeadingEl.focus();
+		}
 		navigateRecords({ project: '' });
 	}
 	const categories: Record<string, { title: string; icon: 'agent' | 'mail' | 'note' | 'file' | 'code' }> = {
@@ -590,7 +596,8 @@
 				<label class="flex min-w-0 flex-1 flex-col gap-1 text-xs text-surface-300 sm:w-52 sm:flex-initial">
 					<span>Project</span>
 					<input id="records-project" type="text" class="input min-h-11 min-w-0 text-sm" name="project"
-						maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Filter by project…" bind:value={recordsProject}/>
+						maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Filter by project…" bind:value={recordsProject}
+						bind:this={recordsProjectInput}/>
 				</label>
 				<button type="submit" class="btn preset-tonal min-h-11 text-sm">Apply</button>
 				{#if data.project}
