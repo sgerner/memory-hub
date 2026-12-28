@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -660,4 +661,201 @@ test("createOfflineRequest never caches partial, degraded, or embedding_fallback
     assert.deepEqual(cached, { results: [{ id: "fresh" }] });
     assert.equal(calls, 2);
   }
+});
+
+test("offline replay runs with bounded concurrency (>1 and <=5)", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-replay-concurrency-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  process.env.MEMOREX_OFFLINE = "1";
+  const config = { url: "https://hub.example", token: "token-concurrency" };
+  const enqueue = createOfflineRequest(assert.fail);
+  const queuedIds = [];
+  for (let i = 0; i < 12; i += 1) {
+    const queued = await enqueue("/v1/memories", "POST", { content: `queued note ${i}`, category: "agent" }, config);
+    queuedIds.push(queued.id);
+  }
+  delete process.env.MEMOREX_OFFLINE;
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const replay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async (_p, _m, body) => {
+    inFlight += 1;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    inFlight -= 1;
+    return { id: `mem-${body.metadata.offline_queue_id}`, category: "agent" };
+  });
+
+  assert.equal(replay.result.outcomes.length, 12);
+  assert.ok(replay.result.outcomes.every((outcome) => outcome.status === "sent"));
+  assert.ok(maxInFlight > 1, `expected concurrent replay (maxInFlight > 1), got ${maxInFlight}`);
+  assert.ok(maxInFlight <= 5, `expected bounded concurrency (maxInFlight <= 5), got ${maxInFlight}`);
+  assert.deepEqual(replay.result.outcomes.map((outcome) => outcome.id), [...queuedIds].sort());
+});
+
+test("offline replay preserves sorted queue filename order even when earlier items respond slower", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-replay-order-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  process.env.MEMOREX_OFFLINE = "1";
+  const config = { url: "https://hub.example", token: "token-order" };
+  const enqueue = createOfflineRequest(assert.fail);
+  const queuedIds = [];
+  for (let i = 0; i < 8; i += 1) {
+    const queued = await enqueue("/v1/memories", "POST", { content: `ordered note ${i}`, category: "agent" }, config);
+    queuedIds.push(queued.id);
+  }
+  delete process.env.MEMOREX_OFFLINE;
+
+  const sortedIds = [...queuedIds].sort();
+  const rankById = new Map(sortedIds.map((id, index) => [id, index]));
+  const completionOrder = [];
+
+  const replay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async (_p, _m, body) => {
+    const id = body.metadata.offline_queue_id;
+    const rank = rankById.get(id);
+    const delayMs = (sortedIds.length - rank) * 15;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    completionOrder.push(id);
+    return { id: `mem-${rank}`, category: "agent" };
+  });
+
+  assert.deepEqual(replay.result.outcomes.map((outcome) => outcome.id), sortedIds);
+  assert.notDeepEqual(completionOrder, sortedIds);
+});
+
+test("offline replay isolates a failing item during concurrent replay and CLI exits with code 1", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-replay-partial-fail-test-"));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  let failingId;
+  const server = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/v1/memories") {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        const body = JSON.parse(raw);
+        const queueId = body.metadata?.offline_queue_id;
+        setTimeout(() => {
+          if (queueId === failingId) {
+            res.writeHead(503, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ detail: "simulated item failure" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: `mem-${queueId}`, category: body.category || "agent" }));
+        }, 15);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}`;
+  const baseEnv = {
+    ...process.env,
+    MEMOREX_QUEUE_DIR: root,
+    MEMOREX_URL: url,
+    MEMOREX_TOKEN: "cli-partial-fail-token",
+    MEMORY_HUB_PROJECT: "",
+  };
+
+  const queuedIds = [];
+  for (let i = 0; i < 6; i += 1) {
+    const stored = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "store", `concurrent partial failure note ${i}`],
+      { env: { ...baseEnv, MEMOREX_OFFLINE: "1" } },
+    );
+    queuedIds.push(JSON.parse(stored.stdout).id);
+  }
+  const sortedIds = [...queuedIds].sort();
+  failingId = sortedIds[2];
+
+  let replayOut;
+  await assert.rejects(
+    execFileAsync(process.execPath, [CLI_PATH, "offline", "replay", "--confirm"], { env: baseEnv }),
+    (error) => {
+      assert.equal(error.code, 1);
+      replayOut = JSON.parse(error.stdout);
+      return true;
+    },
+  );
+
+  assert.equal(replayOut.outcomes.length, 6);
+  assert.deepEqual(replayOut.outcomes.map((outcome) => outcome.id), sortedIds);
+  for (const outcome of replayOut.outcomes) {
+    if (outcome.id === failingId) {
+      assert.equal(outcome.status, "quarantined");
+      assert.match(outcome.error, /503/);
+    } else {
+      assert.equal(outcome.status, "sent");
+    }
+  }
+
+  const config = { url, token: baseEnv.MEMOREX_TOKEN };
+  const claimedPath = path.join(scopedQueueDir(root, config), `${failingId}.claimed.json`);
+  const claimedInfo = await stat(claimedPath);
+  assert.equal(claimedInfo.mode & 0o777, 0o600);
+  const claimedDisk = JSON.parse(await readFile(claimedPath, "utf8"));
+  assert.ok(claimedDisk.claimed_at);
+  assert.ok(claimedDisk.failed_at);
+  assert.match(claimedDisk.last_error, /503/);
+});
+
+test("overlapping offline replay calls deliver each queued item once with no undefined outcomes", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-replay-overlap-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  process.env.MEMOREX_OFFLINE = "1";
+  const config = { url: "https://hub.example", token: "token-overlap" };
+  const enqueue = createOfflineRequest(assert.fail);
+  const queuedIds = [];
+  for (let i = 0; i < 12; i += 1) {
+    const queued = await enqueue("/v1/memories", "POST", { content: `overlap note ${i}`, category: "agent" }, config);
+    queuedIds.push(queued.id);
+  }
+  delete process.env.MEMOREX_OFFLINE;
+
+  const deliveredIds = [];
+  const runReplay = () => handleOfflineCommand(["offline", "replay", "--confirm"], config, async (_p, _m, body) => {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    deliveredIds.push(body.metadata.offline_queue_id);
+    return { id: `mem-${body.metadata.offline_queue_id}`, category: "agent" };
+  });
+
+  const [first, second] = await Promise.all([runReplay(), runReplay()]);
+  assert.ok(first.result.outcomes.every((outcome) => outcome !== undefined));
+  assert.ok(second.result.outcomes.every((outcome) => outcome !== undefined));
+
+  const combinedOutcomes = [...first.result.outcomes, ...second.result.outcomes];
+  assert.equal(deliveredIds.length, 12);
+  assert.deepEqual([...deliveredIds].sort(), [...queuedIds].sort());
+  assert.equal(combinedOutcomes.length, 12);
+  assert.ok(combinedOutcomes.every((outcome) => outcome.status === "sent"));
+  assert.deepEqual(combinedOutcomes.map((outcome) => outcome.id).sort(), [...queuedIds].sort());
 });
