@@ -547,10 +547,10 @@ function updateEvictionCounts(bounded, omittedCount, baseTokenBudget, pruneZeros
 
 const LIST_CLIP_FIELDS = ["summary", "document", "content"];
 
-function findClipField(item, fields, maxLength = Infinity) {
+function findClipField(item, fields) {
   if (!isRecord(item)) return null;
   for (const field of fields) {
-    if (typeof item[field] === "string" && item[field].length > 0 && item[field].length <= maxLength) {
+    if (typeof item[field] === "string" && item[field].length > 0) {
       return field;
     }
   }
@@ -823,7 +823,7 @@ export async function render(value, format, budget) {
 
   if (low < total) {
     const hit = envelope.results[low];
-    const clipField = findClipField(hit, ["summary"], 1024);
+    const clipField = findClipField(hit, LIST_CLIP_FIELDS);
     if (clipField) {
       bounded.results = envelope.results.slice(0, low);
       findMaxFittingPrefix(hit[clipField], clipped => {
