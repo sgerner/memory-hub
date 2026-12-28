@@ -256,6 +256,30 @@ function validateProject(value) {
   return project;
 }
 
+const PROJECT_FILTER_KEYS = new Set(["project", "repo", "repository", "enrichment_project"]);
+
+function hasExplicitProjectFilter(parsedMetadata, parsedFilters) {
+  if (
+    parsedMetadata &&
+    Object.keys(parsedMetadata).some((key) => PROJECT_FILTER_KEYS.has(key.trim().toLowerCase()))
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(parsedFilters) &&
+    parsedFilters.some((entry) => typeof entry?.key === "string" && PROJECT_FILTER_KEYS.has(entry.key.trim().toLowerCase()))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function recallProject(profile, hasExplicitCategories, override, explicitProjectFilter = false) {
+  if (override !== undefined) return validateProject(override);
+  if (profile !== "coding" || hasExplicitCategories || explicitProjectFilter) return undefined;
+  return configuredProject();
+}
+
 function validateCategories(categories) {
   if (categories.length > 10) throw new Error("Use at most 10 categories");
   for (const category of categories) {
@@ -464,12 +488,17 @@ server.registerTool(
   },
   async ({ query, profile, project, categories, limit, full, includeInactive, explain, minScore, metadata, filters }) => {
     const selectedProfile = profile || DEFAULT_PROFILE;
+    const hasExplicitCategories = Array.isArray(categories) && categories.length > 0;
     const rawCategories = categories ?? PROFILE_CATEGORIES[selectedProfile];
     const requestedCategories = rawCategories ? validateCategories(rawCategories) : null;
-    const selectedProject = project !== undefined
-      ? validateProject(project)
-      : configuredProject();
+    const parsedMetadata = objectMetadata(metadata);
     const parsedFilters = parseFilters(filters);
+    const selectedProject = recallProject(
+      selectedProfile,
+      hasExplicitCategories,
+      project,
+      hasExplicitProjectFilter(parsedMetadata, parsedFilters),
+    );
     const response = await gatewayRequest("/v1/recall", {
       method: "POST",
       body: {
@@ -482,7 +511,7 @@ server.registerTool(
         include_inactive: includeInactive ?? false,
         ...(explain ? { explain: true } : {}),
         ...(minScore !== undefined ? { min_score: minScore } : {}),
-        metadata: objectMetadata(metadata),
+        metadata: parsedMetadata,
         ...(parsedFilters ? { filters: parsedFilters } : {}),
       },
     });

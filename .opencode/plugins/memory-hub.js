@@ -260,11 +260,19 @@ function parseFilters(value) {
   });
 }
 
+const PROJECT_FILTER_KEYS = new Set(["project", "repo", "repository", "enrichment_project"]);
+
 function hasExplicitProjectFilter(metadata, filters) {
-  if (metadata && Object.keys(metadata).some((key) => key.toLowerCase() === "project")) {
+  if (
+    metadata &&
+    Object.keys(metadata).some((key) => PROJECT_FILTER_KEYS.has(key.trim().toLowerCase()))
+  ) {
     return true;
   }
-  if (Array.isArray(filters) && filters.some((entry) => typeof entry?.key === "string" && entry.key.trim().toLowerCase() === "project")) {
+  if (
+    Array.isArray(filters) &&
+    filters.some((entry) => typeof entry?.key === "string" && PROJECT_FILTER_KEYS.has(entry.key.trim().toLowerCase()))
+  ) {
     return true;
   }
   return false;
@@ -395,7 +403,7 @@ function memoryTools(worktree) {
         const scope = args.project ?? (
           profile === "coding" && !explicit.length && !hasExplicitProjectFilter(metadata, parsedFilters)
             ? project
-            : configuredProject
+            : undefined
         );
         const result = await gatewayRequest("/v1/recall", {
           method: "POST",

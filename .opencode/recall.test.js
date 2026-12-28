@@ -744,23 +744,75 @@ test("OpenCode memory_recall skips inferred worktree project when metadata or fi
   });
   assert.equal("project" in requests.at(-1), false);
 
-  // Explicit args.project still sends top-level project even when metadata/filters specify project.
-  await tool.memory_recall.execute({
-    query: "policy",
-    project: "forced-repo",
-    metadata: { project: "other-repo" },
-    filters: [{ key: "project", op: "=", value: "other-repo" }],
-  });
-  assert.equal(requests.at(-1).project, "forced-repo");
+  // All four project filter keys (mixed-case, trimmed, object/JSON metadata, array/JSON filters) omit inferred project.
+  for (const key of ["repo", "Repository", "  enrichment_project  "]) {
+    await tool.memory_recall.execute({ query: "policy", metadata: { [key]: "other-repo" } });
+    assert.equal("project" in requests.at(-1), false, `metadata.${key} should omit inferred project`);
 
-  // MEMORY_HUB_PROJECT still takes precedence when metadata/filters specify project.
+    await tool.memory_recall.execute({ query: "policy", metadata: JSON.stringify({ [key]: "other-repo" }) });
+    assert.equal("project" in requests.at(-1), false, `JSON metadata.${key} should omit inferred project`);
+
+    await tool.memory_recall.execute({
+      query: "policy",
+      filters: [{ key, op: "=", value: "other-repo" }],
+    });
+    assert.equal("project" in requests.at(-1), false, `filters.${key} should omit inferred project`);
+
+    await tool.memory_recall.execute({
+      query: "policy",
+      filters: JSON.stringify([{ key, op: "=", value: "other-repo" }]),
+    });
+    assert.equal("project" in requests.at(-1), false, `JSON filters.${key} should omit inferred project`);
+  }
+
+  // Explicit args.project still sends top-level project even when metadata/filters/profile/categories bypass default scope.
+  for (const args of [
+    { query: "policy", project: "forced-repo", metadata: { project: "other-repo" }, filters: [{ key: "project", op: "=", value: "other-repo" }] },
+    { query: "policy", project: "forced-repo", profile: "personal" },
+    { query: "policy", project: "forced-repo", categories: "emails" },
+    { query: "policy", project: "forced-repo", filters: [{ key: "repo", op: "=", value: "other-repo" }] },
+  ]) {
+    await tool.memory_recall.execute(args);
+    assert.equal(requests.at(-1).project, "forced-repo");
+  }
+
+  // Configured MEMORY_HUB_PROJECT is used on unfiltered coding recall, but omitted on non-coding profiles,
+  // explicit categories, and any of the four project filter keys.
   process.env.MEMORY_HUB_PROJECT = "env-repo";
   const configured = await MemoryHubPlugin({ worktree: "/projects/demo" });
-  await configured.tool.memory_recall.execute({
-    query: "policy",
-    filters: [{ key: "project", op: "=", value: "other-repo" }],
-  });
+
+  await configured.tool.memory_recall.execute({ query: "policy" });
   assert.equal(requests.at(-1).project, "env-repo");
+
+  for (const profile of ["personal", "email", "all"]) {
+    await configured.tool.memory_recall.execute({ query: "receipt", profile });
+    assert.equal("project" in requests.at(-1), false, `profile=${profile} should omit configured project`);
+  }
+
+  await configured.tool.memory_recall.execute({ query: "receipt", categories: "emails" });
+  assert.equal("project" in requests.at(-1), false, "explicit categories should omit configured project");
+
+  for (const key of ["project", "repo", "repository", "enrichment_project"]) {
+    await configured.tool.memory_recall.execute({
+      query: "policy",
+      metadata: { [key]: "other-repo" },
+    });
+    assert.equal("project" in requests.at(-1), false, `metadata.${key} should omit configured project`);
+
+    await configured.tool.memory_recall.execute({
+      query: "policy",
+      filters: [{ key, op: "=", value: "other-repo" }],
+    });
+    assert.equal("project" in requests.at(-1), false, `filters.${key} should omit configured project`);
+  }
+
+  // Explicit args.project still overrides configured MEMORY_HUB_PROJECT on bypassed calls.
+  await configured.tool.memory_recall.execute({
+    query: "receipt",
+    profile: "email",
+    project: "forced-repo",
+  });
+  assert.equal(requests.at(-1).project, "forced-repo");
 });
 
 test("OpenCode memory_supersede omits category when unspecified and forwards explicit category", async (t) => {

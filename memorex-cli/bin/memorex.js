@@ -556,11 +556,19 @@ function explicitProjectOption(override) {
   return trimmed;
 }
 
+const PROJECT_FILTER_KEYS = new Set(["project", "repo", "repository", "enrichment_project"]);
+
 function hasExplicitProjectFilter(parsedMetadata, parsedFilters) {
-  if (parsedMetadata && Object.keys(parsedMetadata).some((key) => key.toLowerCase() === "project")) {
+  if (
+    parsedMetadata &&
+    Object.keys(parsedMetadata).some((key) => PROJECT_FILTER_KEYS.has(key.trim().toLowerCase()))
+  ) {
     return true;
   }
-  if (Array.isArray(parsedFilters) && parsedFilters.some((entry) => entry?.key?.toLowerCase() === "project")) {
+  if (
+    Array.isArray(parsedFilters) &&
+    parsedFilters.some((entry) => typeof entry?.key === "string" && PROJECT_FILTER_KEYS.has(entry.key.trim().toLowerCase()))
+  ) {
     return true;
   }
   return false;
@@ -568,9 +576,9 @@ function hasExplicitProjectFilter(parsedMetadata, parsedFilters) {
 
 function recallProject(profile, hasExplicitCategories, override, explicitProjectFilter = false) {
   if (override !== undefined) return explicitProjectOption(override);
+  if (profile !== "coding" || hasExplicitCategories || explicitProjectFilter) return undefined;
   const project = configuredProject();
   if (project !== undefined) return project || undefined;
-  if (profile !== "coding" || hasExplicitCategories || explicitProjectFilter) return undefined;
   return inferredProject() || undefined;
 }
 
