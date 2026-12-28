@@ -1943,6 +1943,20 @@ def parse_memory_id(memory_id: Any) -> int:
         raise HTTPException(status_code=404, detail="Memory not found")
     return parsed
 
+def _table_exists(cur, table_name: str) -> bool:
+    with schema_cache_lock:
+        cached = schema_cache.get(table_name)
+    if cached and cached[0]:
+        return True
+    cur.execute("SELECT to_regclass(%s) AS to_regclass", (table_name,))
+    row = cur.fetchone()
+    if not row:
+        return False
+    if hasattr(row, "get"):
+        return bool(row.get("to_regclass"))
+    return bool(row[0])
+
+
 def existing_columns(cur, table_name: str) -> set[str]:
     with schema_cache_lock:
         cached = schema_cache.get(table_name)
@@ -5332,8 +5346,7 @@ def get_memories_endpoint(
 
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass(%s)", (table_name,))
-                if not cur.fetchone()['to_regclass']:
+                if not _table_exists(cur, table_name):
                     return {"success": True, "memories": []}
 
                 join_sql = ""
@@ -5433,8 +5446,13 @@ def get_memories_endpoint(
                                  FROM {table_name} t {join_sql} {where_sql} ORDER BY id DESC LIMIT %s OFFSET %s"""
                     params = select_vals + where_vals + [effective_limit, offset]
 
-                cur.execute(query, params)
-                rows = cur.fetchall()
+                try:
+                    cur.execute(query, params)
+                    rows = cur.fetchall()
+                except psycopg2.errors.UndefinedTable:
+                    conn.rollback()
+                    _invalidate_schema_cache(table_name)
+                    return {"success": True, "memories": []}
 
                 results = []
                 for row in rows:
@@ -5487,30 +5505,34 @@ def get_memory_endpoint(
     try:
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass(%s)", (table_name,))
-                if not cur.fetchone()['to_regclass']:
+                if not _table_exists(cur, table_name):
                     raise HTTPException(status_code=404, detail="Memory not found")
                 columns = existing_columns(cur, table_name)
                 metadata_sql = metadata_projection_for_columns(columns, 't')
 
-                if not include_document:
-                    query = f"""SELECT id,
-                                 {metadata_sql}
-                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (parsed_id,))
-                elif document_offset is not None and document_limit is not None:
-                    query = f"""SELECT id,
-                                 SUBSTRING(COALESCE(document, '') FROM %s FOR %s) AS document,
-                                 CHAR_LENGTH(COALESCE(document, '')) AS document_length,
-                                 {metadata_sql}
-                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (document_offset + 1, document_limit, parsed_id))
-                else:
-                    query = f"""SELECT id, document,
-                                 {metadata_sql}
-                                 FROM {table_name} t WHERE id = %s LIMIT 1"""
-                    cur.execute(query, (parsed_id,))
-                row = cur.fetchone()
+                try:
+                    if not include_document:
+                        query = f"""SELECT id,
+                                     {metadata_sql}
+                                     FROM {table_name} t WHERE id = %s LIMIT 1"""
+                        cur.execute(query, (parsed_id,))
+                    elif document_offset is not None and document_limit is not None:
+                        query = f"""SELECT id,
+                                     SUBSTRING(COALESCE(document, '') FROM %s FOR %s) AS document,
+                                     CHAR_LENGTH(COALESCE(document, '')) AS document_length,
+                                     {metadata_sql}
+                                     FROM {table_name} t WHERE id = %s LIMIT 1"""
+                        cur.execute(query, (document_offset + 1, document_limit, parsed_id))
+                    else:
+                        query = f"""SELECT id, document,
+                                     {metadata_sql}
+                                     FROM {table_name} t WHERE id = %s LIMIT 1"""
+                        cur.execute(query, (parsed_id,))
+                    row = cur.fetchone()
+                except psycopg2.errors.UndefinedTable:
+                    conn.rollback()
+                    _invalidate_schema_cache(table_name)
+                    raise HTTPException(status_code=404, detail="Memory not found")
                 if not row:
                     raise HTTPException(status_code=404, detail="Memory not found")
 
@@ -5648,14 +5670,7 @@ def get_memory_history_endpoint(
                     if cat in table_cache:
                         return table_cache[cat]
                     table_name = table_for(cat)
-                    cur.execute("SELECT to_regclass(%s)", (table_name,))
-                    reg_row = cur.fetchone()
-                    reg_val = (
-                        reg_row.get("to_regclass")
-                        if hasattr(reg_row, "get")
-                        else (reg_row[0] if reg_row else None)
-                    )
-                    if not reg_val:
+                    if not _table_exists(cur, table_name):
                         table_cache[cat] = None
                         return None
                     columns = existing_columns(cur, table_name)
@@ -5675,8 +5690,15 @@ def get_memory_history_endpoint(
                         f"{metadata_sql} "
                         f"FROM {table_name} t WHERE id = %s LIMIT 1"
                     )
-                    cur.execute(query, (document_limit, parsed_id))
-                    row = cur.fetchone()
+                    try:
+                        cur.execute(query, (document_limit, parsed_id))
+                        row = cur.fetchone()
+                    except psycopg2.errors.UndefinedTable:
+                        conn.rollback()
+                        _invalidate_schema_cache(table_name)
+                        table_cache[cat] = None
+                        cur.execute("SET LOCAL statement_timeout = '4s'")
+                        return None
                     if not row:
                         return None
                     return {
@@ -5958,25 +5980,27 @@ def get_email_thread_endpoint(
         with get_db_connection() as conn:
             table_name = table_for("emails")
             with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass(%s)", (table_name,))
-                regclass_row = cur.fetchone()
-                regclass_value = regclass_row.get("to_regclass") if hasattr(regclass_row, "get") else None
-                if not regclass_value:
+                if not _table_exists(cur, table_name):
                     raise HTTPException(status_code=404, detail="Memory not found")
                 columns = existing_columns(cur, table_name)
 
-                rows = []
-                if EMAIL_THREAD_REQUIRED_COLUMNS.issubset(columns):
-                    cur.execute("SET LOCAL statement_timeout = '4s'")
-                    cur.execute(build_email_thread_sql(table_name, columns),
-                                (parsed_id, EMAIL_THREAD_MAX_NODES + 1, EMAIL_THREAD_PREVIEW_CHARS))
-                    rows = cur.fetchall()
-                if not rows:
-                    anchor = _fetch_single_active_email(cur, table_name, columns, parsed_id)
-                    if not anchor:
-                        raise HTTPException(404, "Memory not found")
-                    return {"messages": [] if offset_value else [_thread_message_from_row(anchor)],
-                            "total": 1, "partial": True}
+                try:
+                    rows = []
+                    if EMAIL_THREAD_REQUIRED_COLUMNS.issubset(columns):
+                        cur.execute("SET LOCAL statement_timeout = '4s'")
+                        cur.execute(build_email_thread_sql(table_name, columns),
+                                    (parsed_id, EMAIL_THREAD_MAX_NODES + 1, EMAIL_THREAD_PREVIEW_CHARS))
+                        rows = cur.fetchall()
+                    if not rows:
+                        anchor = _fetch_single_active_email(cur, table_name, columns, parsed_id)
+                        if not anchor:
+                            raise HTTPException(404, "Memory not found")
+                        return {"messages": [] if offset_value else [_thread_message_from_row(anchor)],
+                                "total": 1, "partial": True}
+                except psycopg2.errors.UndefinedTable:
+                    conn.rollback()
+                    _invalidate_schema_cache(table_name)
+                    raise HTTPException(status_code=404, detail="Memory not found")
 
         partial = len(rows) > EMAIL_THREAD_MAX_NODES
         rows = sorted(rows[:EMAIL_THREAD_MAX_NODES], key=_thread_chrono_sort_key)
@@ -6048,13 +6072,9 @@ def update(data: MemoryUpdate, token: str = Depends(verify_token)):
         table_name = table_for(data.category)
         memory_id = parse_memory_id(data.id)
         with get_db_connection() as conn:
-            with schema_cache_lock:
-                known_table = table_name in schema_cache
-            if not known_table:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT to_regclass(%s)", (table_name,))
-                    if not cur.fetchone()['to_regclass']:
-                        raise HTTPException(status_code=404, detail="Memory not found")
+            with conn.cursor() as cur:
+                if not _table_exists(cur, table_name):
+                    raise HTTPException(status_code=404, detail="Memory not found")
 
             metadata = dict(data.metadata or {})
             if data.related_to is not None:
@@ -6252,8 +6272,7 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
         # Ensure schema columns before the write transaction because _ensure_table commits.
         with get_db_connection() as ddl_conn:
             with ddl_conn.cursor() as cur:
-                cur.execute("SELECT to_regclass(%s)", (prev_table_name,))
-                if not cur.fetchone()['to_regclass']:
+                if not _table_exists(cur, prev_table_name):
                     raise HTTPException(status_code=404, detail="Memory not found")
                 if need_project_scope or need_related_to:
                     prev_cols = existing_columns(cur, prev_table_name)
@@ -6263,11 +6282,16 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
                     if need_related_to and "related_to" in prev_cols:
                         select_cols.append("related_to")
                     if select_cols:
-                        cur.execute(
-                            f"SELECT {', '.join(select_cols)} FROM {prev_table_name} WHERE id = %s",
-                            (previous_id,),
-                        )
-                        prev_row = cur.fetchone()
+                        try:
+                            cur.execute(
+                                f"SELECT {', '.join(select_cols)} FROM {prev_table_name} WHERE id = %s",
+                                (previous_id,),
+                            )
+                            prev_row = cur.fetchone()
+                        except psycopg2.errors.UndefinedTable:
+                            ddl_conn.rollback()
+                            _invalidate_schema_cache(prev_table_name)
+                            raise HTTPException(status_code=404, detail="Memory not found")
                         if prev_row:
                             if need_project_scope:
                                 inherited_scope: dict[str, str] = {}
@@ -6343,44 +6367,50 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
 
         with get_db_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass(%s)", (prev_table_name,))
-                if not cur.fetchone()['to_regclass']:
+                if not _table_exists(cur, prev_table_name):
                     raise HTTPException(status_code=404, detail="Memory not found")
 
-                cur.execute(
-                    f"SELECT superseded_by_category, superseded_by_id FROM {prev_table_name} WHERE id = %s FOR UPDATE",
-                    (previous_id,),
-                )
-                prev_lock_row = cur.fetchone()
-                if not prev_lock_row:
-                    raise HTTPException(status_code=404, detail="Memory not found")
-                existing_superseded_by_id = str(prev_lock_row.get("superseded_by_id") or "").strip()
-                if existing_superseded_by_id:
-                    existing_superseded_by_category = (
-                        str(prev_lock_row.get("superseded_by_category") or "").strip()
-                        or data.previous_category
+                try:
+                    cur.execute(
+                        f"SELECT superseded_by_category, superseded_by_id FROM {prev_table_name} WHERE id = %s FOR UPDATE",
+                        (previous_id,),
                     )
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            f"Memory {data.previous_category}/{data.previous_id} has already been superseded by "
-                            f"{existing_superseded_by_category}/{existing_superseded_by_id}"
-                        ),
+                    prev_lock_row = cur.fetchone()
+                    if not prev_lock_row:
+                        raise HTTPException(status_code=404, detail="Memory not found")
+                    existing_superseded_by_id = str(prev_lock_row.get("superseded_by_id") or "").strip()
+                    if existing_superseded_by_id:
+                        existing_superseded_by_category = (
+                            str(prev_lock_row.get("superseded_by_category") or "").strip()
+                            or data.previous_category
+                        )
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Memory {data.previous_category}/{data.previous_id} has already been superseded by "
+                                f"{existing_superseded_by_category}/{existing_superseded_by_id}"
+                            ),
+                        )
+
+                    cur.execute(f"UPDATE {prev_table_name} SET {set_sql} WHERE id = %s", set_vals)
+                    if cur.rowcount == 0:
+                        raise HTTPException(status_code=404, detail="Memory not found")
+
+                    cur.execute(
+                        f"INSERT INTO {table_name} ({col_str}) VALUES ({placeholders}) RETURNING id",
+                        vals,
                     )
-
-                cur.execute(f"UPDATE {prev_table_name} SET {set_sql} WHERE id = %s", set_vals)
-                if cur.rowcount == 0:
+                    mem_id = cur.fetchone()['id']
+                    cur.execute(
+                        f"UPDATE {prev_table_name} SET superseded_by_id = %s WHERE id = %s",
+                        (str(mem_id), previous_id),
+                    )
+                except psycopg2.errors.UndefinedTable:
+                    conn.rollback()
+                    _invalidate_schema_cache(prev_table_name)
+                    if table_name != prev_table_name:
+                        _invalidate_schema_cache(table_name)
                     raise HTTPException(status_code=404, detail="Memory not found")
-
-                cur.execute(
-                    f"INSERT INTO {table_name} ({col_str}) VALUES ({placeholders}) RETURNING id",
-                    vals,
-                )
-                mem_id = cur.fetchone()['id']
-                cur.execute(
-                    f"UPDATE {prev_table_name} SET superseded_by_id = %s WHERE id = %s",
-                    (str(mem_id), previous_id),
-                )
             conn.commit()
 
         invalidate_search_cache([data.previous_category, data.category])
@@ -6436,170 +6466,191 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
         memory_id = parse_memory_id(data.id)
         touched_categories: list[str] = [data.category]
         with get_db_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass(%s)", (table_name,))
-                regclass_row = cur.fetchone()
-                if not regclass_row or not regclass_row["to_regclass"]:
-                    raise HTTPException(status_code=404, detail="Memory not found")
-
-                cols = existing_columns(cur, table_name)
-                link_cols = [
-                    col
-                    for col in (
-                        "supersedes_category",
-                        "supersedes_id",
-                        "superseded_by_category",
-                        "superseded_by_id",
-                    )
-                    if col in cols
-                ]
-
-                if link_cols:
-                    # Deleting adjacent records locks them in opposite order; serialize link repair.
-                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("memorex:delete-links",))
-                    cur.execute(
-                        f"SELECT {', '.join(link_cols)} FROM {table_name} WHERE id = %s FOR UPDATE",
-                        (memory_id,),
-                    )
-                    target_row = cur.fetchone()
-                    if not target_row:
+            for attempt in range(2):
+                touched_categories = [data.category]
+                retry_after_neighbor_drop = False
+                with conn.cursor() as cur:
+                    if not _table_exists(cur, table_name):
                         raise HTTPException(status_code=404, detail="Memory not found")
 
-                    self_key = (data.category, memory_id)
-                    pred_ref = _parse_supersession_link_ref(
-                        target_row,
-                        "supersedes_category",
-                        "supersedes_id",
-                        data.category,
-                        self_key,
-                    )
-                    succ_ref = _parse_supersession_link_ref(
-                        target_row,
-                        "superseded_by_category",
-                        "superseded_by_id",
-                        data.category,
-                        self_key,
-                    )
+                    cols = existing_columns(cur, table_name)
+                    link_cols = [
+                        col
+                        for col in (
+                            "supersedes_category",
+                            "supersedes_id",
+                            "superseded_by_category",
+                            "superseded_by_id",
+                        )
+                        if col in cols
+                    ]
 
-                    # Verify neighbor tables and lock distinct neighbor rows in deterministic
-                    # order before issuing any updates.
-                    table_exists_cache: dict[str, bool] = {table_name: True}
-                    neighbor_exists: dict[tuple[str, int], bool] = {}
-                    neighbor_rows: dict[tuple[str, int], dict] = {}
-                    neighbor_cols_map: dict[str, set[str]] = {table_name: cols}
-                    candidate_refs = [ref for ref in (pred_ref, succ_ref) if ref is not None]
-                    distinct_neighbors = sorted(
-                        {(ref[1], ref[2], ref[0]) for ref in candidate_refs},
-                        key=lambda item: (item[0], item[1]),
-                    )
-                    for n_table, n_id, n_cat in distinct_neighbors:
-                        if n_table not in table_exists_cache:
-                            cur.execute("SELECT to_regclass(%s)", (n_table,))
-                            n_reg = cur.fetchone()
-                            table_exists_cache[n_table] = bool(n_reg and n_reg["to_regclass"])
-                        if not table_exists_cache[n_table]:
-                            neighbor_exists[(n_cat, n_id)] = False
+                    if link_cols:
+                        # Deleting adjacent records locks them in opposite order; serialize link repair.
+                        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("memorex:delete-links",))
+                        try:
+                            cur.execute(
+                                f"SELECT {', '.join(link_cols)} FROM {table_name} WHERE id = %s FOR UPDATE",
+                                (memory_id,),
+                            )
+                            target_row = cur.fetchone()
+                        except psycopg2.errors.UndefinedTable:
+                            conn.rollback()
+                            _invalidate_schema_cache(table_name)
+                            raise HTTPException(status_code=404, detail="Memory not found")
+                        if not target_row:
+                            raise HTTPException(status_code=404, detail="Memory not found")
+
+                        self_key = (data.category, memory_id)
+                        pred_ref = _parse_supersession_link_ref(
+                            target_row,
+                            "supersedes_category",
+                            "supersedes_id",
+                            data.category,
+                            self_key,
+                        )
+                        succ_ref = _parse_supersession_link_ref(
+                            target_row,
+                            "superseded_by_category",
+                            "superseded_by_id",
+                            data.category,
+                            self_key,
+                        )
+
+                        # Verify neighbor tables and lock distinct neighbor rows in deterministic
+                        # order before issuing any updates.
+                        table_exists_cache: dict[str, bool] = {table_name: True}
+                        neighbor_exists: dict[tuple[str, int], bool] = {}
+                        neighbor_rows: dict[tuple[str, int], dict] = {}
+                        neighbor_cols_map: dict[str, set[str]] = {table_name: cols}
+                        candidate_refs = [ref for ref in (pred_ref, succ_ref) if ref is not None]
+                        distinct_neighbors = sorted(
+                            {(ref[1], ref[2], ref[0]) for ref in candidate_refs},
+                            key=lambda item: (item[0], item[1]),
+                        )
+                        for n_table, n_id, n_cat in distinct_neighbors:
+                            if n_table not in table_exists_cache:
+                                table_exists_cache[n_table] = _table_exists(cur, n_table)
+                            if not table_exists_cache[n_table]:
+                                neighbor_exists[(n_cat, n_id)] = False
+                                continue
+                            if n_table not in neighbor_cols_map:
+                                neighbor_cols_map[n_table] = existing_columns(cur, n_table)
+                            back_cols = [
+                                col
+                                for col in (
+                                    "supersedes_category",
+                                    "supersedes_id",
+                                    "superseded_by_category",
+                                    "superseded_by_id",
+                                )
+                                if col in neighbor_cols_map[n_table]
+                            ]
+                            try:
+                                cur.execute(
+                                    f"SELECT {', '.join(['id', *back_cols])} FROM {n_table} WHERE id = %s FOR UPDATE",
+                                    (n_id,),
+                                )
+                                neighbor_row = cur.fetchone()
+                            except psycopg2.errors.UndefinedTable:
+                                conn.rollback()
+                                _invalidate_schema_cache(n_table)
+                                if attempt == 0:
+                                    retry_after_neighbor_drop = True
+                                    break
+                                raise
+                            if neighbor_row is not None:
+                                neighbor_exists[(n_cat, n_id)] = True
+                                neighbor_rows[(n_cat, n_id)] = neighbor_row
+                            else:
+                                neighbor_exists[(n_cat, n_id)] = False
+
+                        if retry_after_neighbor_drop:
                             continue
-                        if n_table not in neighbor_cols_map:
-                            neighbor_cols_map[n_table] = existing_columns(cur, n_table)
-                        back_cols = [
-                            col
-                            for col in (
-                                "supersedes_category",
-                                "supersedes_id",
-                                "superseded_by_category",
-                                "superseded_by_id",
-                            )
-                            if col in neighbor_cols_map[n_table]
-                        ]
-                        cur.execute(
-                            f"SELECT {', '.join(['id', *back_cols])} FROM {n_table} WHERE id = %s FOR UPDATE",
-                            (n_id,),
+
+                        pred = (
+                            pred_ref
+                            if pred_ref is not None and neighbor_exists.get((pred_ref[0], pred_ref[2]), False)
+                            else None
                         )
-                        neighbor_row = cur.fetchone()
-                        if neighbor_row is not None:
-                            neighbor_exists[(n_cat, n_id)] = True
-                            neighbor_rows[(n_cat, n_id)] = neighbor_row
-                        else:
-                            neighbor_exists[(n_cat, n_id)] = False
-
-                    pred = (
-                        pred_ref
-                        if pred_ref is not None and neighbor_exists.get((pred_ref[0], pred_ref[2]), False)
-                        else None
-                    )
-                    succ = (
-                        succ_ref
-                        if succ_ref is not None and neighbor_exists.get((succ_ref[0], succ_ref[2]), False)
-                        else None
-                    )
-
-                    # Only rewrite a neighbour pointer that names the deleted record. A stray
-                    # one-sided link on the target must not erase the neighbour's real link.
-                    def points_back(ref: tuple[str, str, int], category_key: str, id_key: str) -> bool:
-                        back = _parse_supersession_link_ref(
-                            neighbor_rows[(ref[0], ref[2])], category_key, id_key, ref[0], (ref[0], ref[2])
+                        succ = (
+                            succ_ref
+                            if succ_ref is not None and neighbor_exists.get((succ_ref[0], succ_ref[2]), False)
+                            else None
                         )
-                        return back is not None and (back[0], back[2]) == self_key
 
-                    if pred is not None and points_back(pred, "superseded_by_category", "superseded_by_id"):
-                        pred_cat, pred_table, pred_id = pred
-                        pred_cols = neighbor_cols_map.get(pred_table, set())
-                        new_forward = succ if (succ is not None and (succ[0], succ[2]) != (pred_cat, pred_id)) else None
-                        if (
-                            new_forward is not None
-                            and new_forward[0] != pred_cat
-                            and "superseded_by_category" not in pred_cols
-                        ):
-                            new_forward = None
-                        pred_sets: list[str] = []
-                        pred_vals: list[Any] = []
-                        if "superseded_by_id" in pred_cols:
-                            pred_sets.append("superseded_by_id = %s")
-                            pred_vals.append(str(new_forward[2]) if new_forward is not None else None)
-                        if "superseded_by_category" in pred_cols:
-                            pred_sets.append("superseded_by_category = %s")
-                            pred_vals.append(new_forward[0] if new_forward is not None else None)
-                        if pred_sets:
-                            pred_vals.append(pred_id)
-                            cur.execute(
-                                f"UPDATE {pred_table} SET {', '.join(pred_sets)} WHERE id = %s",
-                                pred_vals,
+                        # Only rewrite a neighbour pointer that names the deleted record. A stray
+                        # one-sided link on the target must not erase the neighbour's real link.
+                        def points_back(ref: tuple[str, str, int], category_key: str, id_key: str) -> bool:
+                            back = _parse_supersession_link_ref(
+                                neighbor_rows[(ref[0], ref[2])], category_key, id_key, ref[0], (ref[0], ref[2])
                             )
-                            if pred_cat not in touched_categories:
-                                touched_categories.append(pred_cat)
+                            return back is not None and (back[0], back[2]) == self_key
 
-                    if succ is not None and points_back(succ, "supersedes_category", "supersedes_id"):
-                        succ_cat, succ_table, succ_id = succ
-                        succ_cols = neighbor_cols_map.get(succ_table, set())
-                        new_backward = pred if (pred is not None and (pred[0], pred[2]) != (succ_cat, succ_id)) else None
-                        if (
-                            new_backward is not None
-                            and new_backward[0] != succ_cat
-                            and "supersedes_category" not in succ_cols
-                        ):
-                            new_backward = None
-                        succ_sets: list[str] = []
-                        succ_vals: list[Any] = []
-                        if "supersedes_id" in succ_cols:
-                            succ_sets.append("supersedes_id = %s")
-                            succ_vals.append(str(new_backward[2]) if new_backward is not None else None)
-                        if "supersedes_category" in succ_cols:
-                            succ_sets.append("supersedes_category = %s")
-                            succ_vals.append(new_backward[0] if new_backward is not None else None)
-                        if succ_sets:
-                            succ_vals.append(succ_id)
-                            cur.execute(
-                                f"UPDATE {succ_table} SET {', '.join(succ_sets)} WHERE id = %s",
-                                succ_vals,
-                            )
-                            if succ_cat not in touched_categories:
-                                touched_categories.append(succ_cat)
+                        if pred is not None and points_back(pred, "superseded_by_category", "superseded_by_id"):
+                            pred_cat, pred_table, pred_id = pred
+                            pred_cols = neighbor_cols_map.get(pred_table, set())
+                            new_forward = succ if (succ is not None and (succ[0], succ[2]) != (pred_cat, pred_id)) else None
+                            if (
+                                new_forward is not None
+                                and new_forward[0] != pred_cat
+                                and "superseded_by_category" not in pred_cols
+                            ):
+                                new_forward = None
+                            pred_sets: list[str] = []
+                            pred_vals: list[Any] = []
+                            if "superseded_by_id" in pred_cols:
+                                pred_sets.append("superseded_by_id = %s")
+                                pred_vals.append(str(new_forward[2]) if new_forward is not None else None)
+                            if "superseded_by_category" in pred_cols:
+                                pred_sets.append("superseded_by_category = %s")
+                                pred_vals.append(new_forward[0] if new_forward is not None else None)
+                            if pred_sets:
+                                pred_vals.append(pred_id)
+                                cur.execute(
+                                    f"UPDATE {pred_table} SET {', '.join(pred_sets)} WHERE id = %s",
+                                    pred_vals,
+                                )
+                                if pred_cat not in touched_categories:
+                                    touched_categories.append(pred_cat)
 
-                cur.execute(f"DELETE FROM {table_name} WHERE id = %s", (memory_id,))
-                if cur.rowcount == 0:
-                    raise HTTPException(status_code=404, detail="Memory not found")
-            conn.commit()
+                        if succ is not None and points_back(succ, "supersedes_category", "supersedes_id"):
+                            succ_cat, succ_table, succ_id = succ
+                            succ_cols = neighbor_cols_map.get(succ_table, set())
+                            new_backward = pred if (pred is not None and (pred[0], pred[2]) != (succ_cat, succ_id)) else None
+                            if (
+                                new_backward is not None
+                                and new_backward[0] != succ_cat
+                                and "supersedes_category" not in succ_cols
+                            ):
+                                new_backward = None
+                            succ_sets: list[str] = []
+                            succ_vals: list[Any] = []
+                            if "supersedes_id" in succ_cols:
+                                succ_sets.append("supersedes_id = %s")
+                                succ_vals.append(str(new_backward[2]) if new_backward is not None else None)
+                            if "supersedes_category" in succ_cols:
+                                succ_sets.append("supersedes_category = %s")
+                                succ_vals.append(new_backward[0] if new_backward is not None else None)
+                            if succ_sets:
+                                succ_vals.append(succ_id)
+                                cur.execute(
+                                    f"UPDATE {succ_table} SET {', '.join(succ_sets)} WHERE id = %s",
+                                    succ_vals,
+                                )
+                                if succ_cat not in touched_categories:
+                                    touched_categories.append(succ_cat)
+
+                    try:
+                        cur.execute(f"DELETE FROM {table_name} WHERE id = %s", (memory_id,))
+                    except psycopg2.errors.UndefinedTable:
+                        conn.rollback()
+                        _invalidate_schema_cache(table_name)
+                        raise HTTPException(status_code=404, detail="Memory not found")
+                    if cur.rowcount == 0:
+                        raise HTTPException(status_code=404, detail="Memory not found")
+                conn.commit()
+                break
         invalidate_search_cache(touched_categories)
         return {"success": True}
     except HTTPException:
@@ -6698,8 +6749,7 @@ def _mail_message_key(value: Any) -> str:
 
 
 def _mail_columns(cur, table_name: str) -> set[str]:
-    cur.execute("SELECT to_regclass(%s) AS to_regclass", (table_name,))
-    if not cur.fetchone()["to_regclass"]:
+    if not _table_exists(cur, table_name):
         return set()
     return existing_columns(cur, table_name)
 
@@ -6723,15 +6773,20 @@ def mail_lookup(data: MailLookupRequest, token: str = Depends(verify_token)):
                     return {"ids": ids}
                 active_clause = active_lifecycle_clause(columns, False)
                 active_sql = f" AND {active_clause}" if active_clause else ""
-                cur.execute("SET LOCAL statement_timeout = 2000")
-                cur.execute(
-                    f"SELECT t.id, t.message_id, {_MAIL_MESSAGE_KEY_SQL} AS msg_key "
-                    f"FROM {table_name} t "
-                    f"WHERE t.account = %s AND {_MAIL_MESSAGE_KEY_SQL} = ANY(%s) "
-                    f"AND btrim(coalesce(t.message_id, ''), ' <>') <> ''{active_sql}",
-                    (data.account, unique_keys),
-                )
-                rows = cur.fetchall() or []
+                try:
+                    cur.execute("SET LOCAL statement_timeout = 2000")
+                    cur.execute(
+                        f"SELECT t.id, t.message_id, {_MAIL_MESSAGE_KEY_SQL} AS msg_key "
+                        f"FROM {table_name} t "
+                        f"WHERE t.account = %s AND {_MAIL_MESSAGE_KEY_SQL} = ANY(%s) "
+                        f"AND btrim(coalesce(t.message_id, ''), ' <>') <> ''{active_sql}",
+                        (data.account, unique_keys),
+                    )
+                    rows = cur.fetchall() or []
+                except psycopg2.errors.UndefinedTable:
+                    conn.rollback()
+                    _invalidate_schema_cache(table_name)
+                    return {"ids": ids}
 
         by_key: dict[str, set[str]] = {}
         for row in rows:
@@ -6767,35 +6822,40 @@ def mail_relocate(data: MailRelocateRequest, token: str = Depends(verify_token))
         if not {"account", "message_id", "folder", "uid", "uidvalidity"}.issubset(columns):
             raise HTTPException(404, "Memory not found")
         active = active_lifecycle_clause(columns, False) or "TRUE"
-        cur.execute(
-            f"SELECT t.account, t.message_id, t.folder, t.uid, t.uidvalidity FROM {table} t "
-            f"WHERE t.id = %s AND t.account = %s AND {active} FOR UPDATE",
-            (memory_id, data.account),
-        )
-        row = cur.fetchone()
-        if not row or not msg_key or _mail_message_key(row["message_id"]) != msg_key:
+        try:
+            cur.execute(
+                f"SELECT t.account, t.message_id, t.folder, t.uid, t.uidvalidity FROM {table} t "
+                f"WHERE t.id = %s AND t.account = %s AND {active} FOR UPDATE",
+                (memory_id, data.account),
+            )
+            row = cur.fetchone()
+            if not row or not msg_key or _mail_message_key(row["message_id"]) != msg_key:
+                raise HTTPException(404, "Memory not found")
+            if data.previous:
+                # A delayed retry may acknowledge its own update, never overwrite a later move.
+                previous = (data.previous.folder, str(data.previous.uid), data.previous.uidvalidity)
+                if (row["folder"], str(row["uid"]), row["uidvalidity"]) not in (previous, destination):
+                    raise HTTPException(409, "Mailbox location changed")
+            cur.execute(
+                f"SELECT 1 FROM {table} t WHERE t.account = %s AND t.id <> %s AND {active} "
+                f"AND {_MAIL_MESSAGE_KEY_SQL} = %s AND btrim(coalesce(t.message_id, ''), ' <>') <> '' LIMIT 1",
+                (data.account, memory_id, msg_key),
+            )
+            if cur.fetchall():
+                raise HTTPException(409, "Conflicting email identity")
+            cur.execute(
+                f"SELECT 1 FROM {table} t WHERE t.account = %s AND t.id <> %s AND {active} "
+                "AND t.folder = %s AND t.uid = %s AND t.uidvalidity = %s LIMIT 1",
+                (data.account, memory_id, *destination),
+            )
+            if cur.fetchall():
+                raise HTTPException(409, "Conflicting email identity")
+            cur.execute(f"UPDATE {table} SET folder = %s, uid = %s, uidvalidity = %s WHERE id = %s",
+                        [*destination, memory_id])
+        except psycopg2.errors.UndefinedTable:
+            conn.rollback()
+            _invalidate_schema_cache(table)
             raise HTTPException(404, "Memory not found")
-        if data.previous:
-            # A delayed retry may acknowledge its own update, never overwrite a later move.
-            previous = (data.previous.folder, str(data.previous.uid), data.previous.uidvalidity)
-            if (row["folder"], str(row["uid"]), row["uidvalidity"]) not in (previous, destination):
-                raise HTTPException(409, "Mailbox location changed")
-        cur.execute(
-            f"SELECT 1 FROM {table} t WHERE t.account = %s AND t.id <> %s AND {active} "
-            f"AND {_MAIL_MESSAGE_KEY_SQL} = %s AND btrim(coalesce(t.message_id, ''), ' <>') <> '' LIMIT 1",
-            (data.account, memory_id, msg_key),
-        )
-        if cur.fetchall():
-            raise HTTPException(409, "Conflicting email identity")
-        cur.execute(
-            f"SELECT 1 FROM {table} t WHERE t.account = %s AND t.id <> %s AND {active} "
-            "AND t.folder = %s AND t.uid = %s AND t.uidvalidity = %s LIMIT 1",
-            (data.account, memory_id, *destination),
-        )
-        if cur.fetchall():
-            raise HTTPException(409, "Conflicting email identity")
-        cur.execute(f"UPDATE {table} SET folder = %s, uid = %s, uidvalidity = %s WHERE id = %s",
-                    [*destination, memory_id])
     invalidate_search_cache("emails")
     return {"status": "relocated", "memory_id": str(memory_id)}
 

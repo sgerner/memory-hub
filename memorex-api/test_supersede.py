@@ -944,8 +944,8 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(len(db.connections), 2)
         write_conn = db.connections[1]
         sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
-        self.assertEqual(sql_ops, ["SELECT", "SELECT", "UPDATE", "INSERT", "UPDATE"])
-        self.assertIn("FOR UPDATE", write_conn.statements[1][0])
+        self.assertEqual(sql_ops, ["SELECT", "UPDATE", "INSERT", "UPDATE"])
+        self.assertIn("FOR UPDATE", write_conn.statements[0][0])
         self.assertEqual(write_conn.rollback_count, 0)
         invalidate.assert_called_once()
 
@@ -1026,7 +1026,7 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 404)
         write_conn = db.connections[1]
         sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
-        self.assertEqual(sql_ops, ["SELECT", "SELECT"])
+        self.assertEqual(sql_ops, ["SELECT"])
         self.assertEqual(write_conn.commit_count, 0)
         self.assertEqual(write_conn.rollback_count, 1)
         self.assertEqual(set(db.committed_tables["memory_agent"].keys()), {1})
@@ -1090,7 +1090,7 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 500)
         write_conn = db.connections[1]
         sql_ops = [stmt.split()[0] for stmt, _ in write_conn.statements]
-        self.assertEqual(sql_ops, ["SELECT", "SELECT", "UPDATE"])
+        self.assertEqual(sql_ops, ["SELECT", "UPDATE"])
         self.assertEqual(write_conn.commit_count, 0)
         self.assertEqual(write_conn.rollback_count, 1)
         self.assertEqual(db.committed_tables["memory_agent"][7]["lifecycle_status"], "active")
@@ -1519,7 +1519,7 @@ class SupersedeTests(unittest.TestCase):
         write_conn = db.connections[1]
         self.assertEqual(write_conn.commit_count, 0)
         self.assertEqual(write_conn.rollback_count, 1)
-        self.assertIn("FOR UPDATE", write_conn.statements[1][0])
+        self.assertIn("FOR UPDATE", write_conn.statements[0][0])
         self.assertEqual(set(db.committed_tables["memory_agent"].keys()), {7})
         self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_id"], "42")
         self.assertEqual(db.committed_tables["memory_agent"][7]["superseded_by_category"], "agent")

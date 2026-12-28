@@ -541,6 +541,596 @@ class SchemaCacheWriteTests(unittest.TestCase):
         self.assertGreater(backfill[0], triggers[-1])
 
 
+class TableExistsSchemaCacheTests(unittest.TestCase):
+    EMAIL_COLS = BASE_AND_CONTROL_COLS | {
+        "account",
+        "message_id",
+        "in_reply_to",
+        "references_ids",
+        "date",
+        "folder",
+        "uid",
+        "uidvalidity",
+        "lifecycle_status",
+        "thread_headers_version",
+    }
+    AGENT_COLS = BASE_AND_CONTROL_COLS | {
+        "source",
+        "lifecycle_status",
+        "supersedes_category",
+        "supersedes_id",
+        "superseded_by_category",
+        "superseded_by_id",
+        "project",
+        "related_to",
+    }
+
+    def setUp(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+            api.lexical_index_mode_cache.clear()
+
+    def tearDown(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+            api.lexical_index_mode_cache.clear()
+
+    def _warm_cache(self):
+        with api.schema_cache_lock:
+            api.schema_cache["memory_agent"] = (set(self.AGENT_COLS), True)
+            api.schema_cache["memory_documents"] = (set(self.AGENT_COLS), True)
+            api.schema_cache["memory_emails"] = (set(self.EMAIL_COLS), True)
+
+    @staticmethod
+    def _regclass_sqls(cursor):
+        return [
+            call.args[0]
+            for call in cursor.execute.call_args_list
+            if "to_regclass" in str(call.args[0])
+        ]
+
+    def test_empty_column_cache_entry_falls_through_to_to_regclass(self):
+        with api.schema_cache_lock:
+            api.schema_cache["memory_agent"] = (set(), False)
+
+        conn, cursor = _make_mock_conn()
+        cursor.fetchone.return_value = {"to_regclass": None}
+        self.assertFalse(api._table_exists(cursor, "memory_agent"))
+        self.assertEqual(len(self._regclass_sqls(cursor)), 1)
+
+        # update() also falls through on empty-column cache entries and returns 404.
+        conn2, cursor2 = _make_mock_conn()
+        cursor2.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn2
+            with self.assertRaises(HTTPException) as ctx:
+                api.update(api.MemoryUpdate(id="1", category="agent", content="updated"), token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(self._regclass_sqls(cursor2)), 1)
+
+    def test_regression_warm_cache_zero_to_regclass_all_eight_endpoints(self):
+        """Fail if any of the eight endpoints or /update runs to_regclass on a warm schema_cache."""
+        self._warm_cache()
+
+        # 1. GET /memories/{category}
+        conn, cur = _make_mock_conn()
+        cur.fetchall.return_value = [{"id": 1, "document": "doc", "metadata": {}}]
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.get_memories_endpoint("agent", token="test")
+        self.assertTrue(res["success"])
+        self.assertEqual(self._regclass_sqls(cur), [])
+
+        # 2. GET /memories/{category}/{memory_id}
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"id": 1, "document": "doc", "metadata": {}}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.get_memory_endpoint("agent", "1", token="test")
+        self.assertTrue(res["success"])
+        self.assertEqual(self._regclass_sqls(cur), [])
+
+        # 3. GET /memories/{category}/{memory_id}/history
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"id": 1, "document": "doc", "metadata": {}}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.get_memory_history_endpoint("agent", "1", token="test")
+        self.assertTrue(res["success"])
+        self.assertEqual(self._regclass_sqls(cur), [])
+
+        # 4. GET /memories/emails/{memory_id}/thread
+        conn, cur = _make_mock_conn()
+        cur.fetchall.return_value = [
+            {
+                "id": 1,
+                "document": "hello",
+                "depth": 0,
+                "thread_total": 1,
+                "metadata": {
+                    "account": "a@x",
+                    "message_id": "<m1@x>",
+                    "in_reply_to": "",
+                    "references_ids": "",
+                    "date": "2026-01-01T00:00:00Z",
+                    "thread_headers_version": "1",
+                },
+            }
+        ]
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.get_email_thread_endpoint("1", token="test")
+        self.assertEqual(res["total"], 1)
+        self.assertEqual(self._regclass_sqls(cur), [])
+
+        # 5. POST /supersede (both ddl_conn and write conn)
+        ddl_conn, ddl_cur = _make_mock_conn()
+        ddl_cur.fetchone.return_value = {"project": "proj", "related_to": None}
+        write_conn, write_cur = _make_mock_conn()
+        write_cur.rowcount = 1
+        write_cur.fetchone.side_effect = [
+            {"superseded_by_category": None, "superseded_by_id": None},
+            {"id": 2},
+        ]
+        conns = [ddl_conn, write_conn]
+
+        def next_conn():
+            cm = MagicMock()
+            cm.__enter__.return_value = conns.pop(0)
+            return cm
+
+        with patch.object(api, "get_db_connection", side_effect=next_conn), patch.object(
+            api, "invalidate_search_cache"
+        ):
+            res = api.supersede(
+                api.MemorySupersede(
+                    previous_category="agent",
+                    previous_id="1",
+                    content="replacement",
+                    category="agent",
+                    metadata={"lifecycle_status": "active"},
+                    previous_metadata={"lifecycle_status": "archived"},
+                ),
+                token="test",
+            )
+        self.assertTrue(res["success"])
+        self.assertEqual(self._regclass_sqls(ddl_cur), [])
+        self.assertEqual(self._regclass_sqls(write_cur), [])
+
+        # 6. POST /delete (target + cross-category neighbor)
+        conn, cur = _make_mock_conn()
+        cur.rowcount = 1
+        cur.fetchone.side_effect = [
+            {
+                "supersedes_category": "documents",
+                "supersedes_id": "5",
+                "superseded_by_category": None,
+                "superseded_by_id": None,
+            },
+            {
+                "id": 5,
+                "supersedes_category": None,
+                "supersedes_id": None,
+                "superseded_by_category": "agent",
+                "superseded_by_id": "1",
+            },
+        ]
+        with patch.object(api, "get_db_connection") as db, patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            res = api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+        self.assertTrue(res["success"])
+        self.assertEqual(self._regclass_sqls(cur), [])
+
+        # 7. POST /mail/lookup
+        conn, cur = _make_mock_conn()
+        cur.fetchall.return_value = [{"id": 10, "message_id": "<m1@x>", "msg_key": "m1@x"}]
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.mail_lookup(
+                api.MailLookupRequest(
+                    account="a@x",
+                    messages=[{"message_id": "<m1@x>", "folder": "INBOX", "uid": 1, "uidvalidity": "1"}],
+                ),
+                token="test",
+            )
+        self.assertEqual(res, {"ids": ["10"]})
+        self.assertEqual(self._regclass_sqls(cur), [])
+
+        # 8. POST /mail/relocate
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {
+            "account": "a@x",
+            "message_id": "<m1@x>",
+            "folder": "INBOX",
+            "uid": "1",
+            "uidvalidity": "1",
+        }
+        cur.fetchall.return_value = []
+        with patch.object(api, "get_db_connection") as db, patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            res = api.mail_relocate(
+                api.MailRelocateRequest(
+                    account="a@x",
+                    memory_id="10",
+                    message_id="m1@x",
+                    folder="Archive",
+                    uid=2,
+                    uidvalidity="2",
+                ),
+                token="test",
+            )
+        self.assertEqual(res["status"], "relocated")
+        self.assertEqual(self._regclass_sqls(cur), [])
+
+        # 9. POST /update
+        conn, cur = _make_mock_conn()
+        cur.rowcount = 1
+        cur.fetchone.return_value = {"superseded_by_category": None, "superseded_by_id": None}
+        with patch.object(api, "get_db_connection") as db, patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            res = api.update(
+                api.MemoryUpdate(id="1", category="agent", content="updated", metadata={"source": "chat"}),
+                token="test",
+            )
+        self.assertTrue(res["success"])
+        self.assertEqual(self._regclass_sqls(cur), [])
+
+    def test_cold_cache_missing_table_behavior_and_no_negative_caching(self):
+        # 1. GET /memories/{category} -> []
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.get_memories_endpoint("agent", token="test")
+        self.assertEqual(res, {"success": True, "memories": []})
+        self.assertEqual(len(self._regclass_sqls(cur)), 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 2. GET /memories/{category}/{memory_id} -> 404
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.get_memory_endpoint("agent", "1", token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(self._regclass_sqls(cur)), 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 3. GET /memories/{category}/{memory_id}/history -> 404
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.get_memory_history_endpoint("agent", "1", token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(self._regclass_sqls(cur)), 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 4. GET /memories/emails/{memory_id}/thread -> 404
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.get_email_thread_endpoint("1", token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(self._regclass_sqls(cur)), 1)
+        self.assertNotIn("memory_emails", api.schema_cache)
+
+        # 5. POST /supersede -> 404
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="1",
+                        content="replacement",
+                        category="agent",
+                    ),
+                    token="test",
+                )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(self._regclass_sqls(cur)), 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 6. POST /delete -> 404
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(self._regclass_sqls(cur)), 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 7. POST /mail/lookup -> {"ids": [None]}
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.mail_lookup(
+                api.MailLookupRequest(
+                    account="a@x",
+                    messages=[{"message_id": "<m1@x>", "folder": "INBOX", "uid": 1, "uidvalidity": "1"}],
+                ),
+                token="test",
+            )
+        self.assertEqual(res, {"ids": [None]})
+        self.assertEqual(len(self._regclass_sqls(cur)), 1)
+        self.assertNotIn("memory_emails", api.schema_cache)
+
+        # 8. POST /mail/relocate -> 404
+        conn, cur = _make_mock_conn()
+        cur.fetchone.return_value = {"to_regclass": None}
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.mail_relocate(
+                    api.MailRelocateRequest(
+                        account="a@x",
+                        memory_id="1",
+                        message_id="m1@x",
+                        folder="Archive",
+                        uid=2,
+                        uidvalidity="2",
+                    ),
+                    token="test",
+                )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(self._regclass_sqls(cur)), 1)
+        self.assertNotIn("memory_emails", api.schema_cache)
+
+    def test_stale_cache_undefined_table_recovery_all_handlers(self):
+        # 1. GET /memories/{category} -> rollback, evict, return []
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+        cur.execute.side_effect = psycopg2.errors.UndefinedTable('relation "memory_agent" does not exist')
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.get_memories_endpoint("agent", token="test")
+        self.assertEqual(res, {"success": True, "memories": []})
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 2. GET /memories/{category}/{memory_id} -> rollback, evict, 404
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+        cur.execute.side_effect = psycopg2.errors.UndefinedTable('relation "memory_agent" does not exist')
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.get_memory_endpoint("agent", "1", token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 3a. GET /memories/{category}/{memory_id}/history (start table dropped) -> rollback, evict, 404
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+
+        def history_start_exec(sql, params=None):
+            if "FROM memory_agent" in sql:
+                raise psycopg2.errors.UndefinedTable('relation "memory_agent" does not exist')
+
+        cur.execute.side_effect = history_start_exec
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.get_memory_history_endpoint("agent", "1", token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 3b. GET /memories/{category}/{memory_id}/history (linked neighbor dropped mid-chain)
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+        last_sql = {"text": ""}
+
+        def history_neighbor_exec(sql, params=None):
+            last_sql["text"] = sql
+            if "FROM memory_documents" in sql:
+                raise psycopg2.errors.UndefinedTable('relation "memory_documents" does not exist')
+
+        def history_neighbor_fetchone():
+            if "FROM memory_agent" in last_sql["text"]:
+                if last_sql.get("count", 0) == 0:
+                    last_sql["count"] = 1
+                    return {
+                        "id": 2,
+                        "document": "start",
+                        "metadata": {
+                            "superseded_by_category": "documents",
+                            "superseded_by_id": "3",
+                            "supersedes_category": "agent",
+                            "supersedes_id": "1",
+                        },
+                    }
+                return {"id": 1, "document": "prev", "metadata": {}}
+            return None
+
+        cur.execute.side_effect = history_neighbor_exec
+        cur.fetchone.side_effect = history_neighbor_fetchone
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.get_memory_history_endpoint("agent", "2", token="test")
+        self.assertTrue(res["success"])
+        self.assertTrue(res["broken_link"])
+        self.assertEqual([item["id"] for item in res["items"]], ["1", "2"])
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertNotIn("memory_documents", api.schema_cache)
+        self.assertIn("memory_agent", api.schema_cache)
+        timeout_calls = [c for c in cur.execute.call_args_list if c.args[0] == "SET LOCAL statement_timeout = '4s'"]
+        self.assertEqual(len(timeout_calls), 2)
+
+        # 4. GET /memories/emails/{memory_id}/thread -> rollback, evict, 404
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+
+        def thread_exec(sql, params=None):
+            if "memory_emails" in sql:
+                raise psycopg2.errors.UndefinedTable('relation "memory_emails" does not exist')
+
+        cur.execute.side_effect = thread_exec
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.get_email_thread_endpoint("1", token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertNotIn("memory_emails", api.schema_cache)
+
+        # 5a. POST /supersede (ddl_conn SELECT raises UndefinedTable) -> rollback, evict, 404
+        self._warm_cache()
+        ddl_conn, ddl_cur = _make_mock_conn()
+        ddl_cur.execute.side_effect = psycopg2.errors.UndefinedTable('relation "memory_agent" does not exist')
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = ddl_conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="1",
+                        content="replacement",
+                        category="agent",
+                    ),
+                    token="test",
+                )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(ddl_conn.rollback.call_count, 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 5b. POST /supersede (write conn FOR UPDATE raises UndefinedTable) -> rollback, evict, 404
+        self._warm_cache()
+        ddl_conn, ddl_cur = _make_mock_conn()
+        write_conn, write_cur = _make_mock_conn()
+        write_cur.execute.side_effect = psycopg2.errors.UndefinedTable('relation "memory_agent" does not exist')
+        conns = [ddl_conn, write_conn]
+
+        def next_conn():
+            cm = MagicMock()
+            cm.__enter__.return_value = conns.pop(0)
+            return cm
+
+        with patch.object(api, "get_db_connection", side_effect=next_conn):
+            with self.assertRaises(HTTPException) as ctx:
+                api.supersede(
+                    api.MemorySupersede(
+                        previous_category="agent",
+                        previous_id="1",
+                        content="replacement",
+                        category="agent",
+                        inherit_project_scope=False,
+                        related_to=[],
+                    ),
+                    token="test",
+                )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(write_conn.rollback.call_count, 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 6a. POST /delete (target table dropped) -> rollback, evict, 404
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+
+        def delete_target_exec(sql, params=None):
+            if "FROM memory_agent" in sql:
+                raise psycopg2.errors.UndefinedTable('relation "memory_agent" does not exist')
+
+        cur.execute.side_effect = delete_target_exec
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertNotIn("memory_agent", api.schema_cache)
+
+        # 6b. POST /delete (cross-category neighbor table dropped) -> rollback, evict neighbor, retry succeeds
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+        cur.rowcount = 1
+        last_sql = {"text": ""}
+
+        def delete_neighbor_exec(sql, params=None):
+            last_sql["text"] = sql
+            if "FROM memory_documents" in sql:
+                raise psycopg2.errors.UndefinedTable('relation "memory_documents" does not exist')
+
+        def delete_neighbor_fetchone():
+            sql = last_sql["text"]
+            if "to_regclass" in sql:
+                return {"to_regclass": None}
+            if "FROM memory_agent" in sql:
+                return {
+                    "supersedes_category": "documents",
+                    "supersedes_id": "5",
+                    "superseded_by_category": None,
+                    "superseded_by_id": None,
+                }
+            return None
+
+        cur.execute.side_effect = delete_neighbor_exec
+        cur.fetchone.side_effect = delete_neighbor_fetchone
+        with patch.object(api, "get_db_connection") as db, patch.object(api, "invalidate_search_cache"):
+            db.return_value.__enter__.return_value = conn
+            res = api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+        self.assertTrue(res["success"])
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertEqual(conn.commit.call_count, 1)
+        self.assertNotIn("memory_documents", api.schema_cache)
+        self.assertIn("memory_agent", api.schema_cache)
+
+        # 7. POST /mail/lookup -> rollback, evict, return [None]
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+
+        def lookup_exec(sql, params=None):
+            if "FROM memory_emails" in sql:
+                raise psycopg2.errors.UndefinedTable('relation "memory_emails" does not exist')
+
+        cur.execute.side_effect = lookup_exec
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            res = api.mail_lookup(
+                api.MailLookupRequest(
+                    account="a@x",
+                    messages=[{"message_id": "<m1@x>", "folder": "INBOX", "uid": 1, "uidvalidity": "1"}],
+                ),
+                token="test",
+            )
+        self.assertEqual(res, {"ids": [None]})
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertNotIn("memory_emails", api.schema_cache)
+
+        # 8. POST /mail/relocate -> rollback, evict, 404
+        self._warm_cache()
+        conn, cur = _make_mock_conn()
+        cur.execute.side_effect = psycopg2.errors.UndefinedTable('relation "memory_emails" does not exist')
+        with patch.object(api, "get_db_connection") as db:
+            db.return_value.__enter__.return_value = conn
+            with self.assertRaises(HTTPException) as ctx:
+                api.mail_relocate(
+                    api.MailRelocateRequest(
+                        account="a@x",
+                        memory_id="1",
+                        message_id="m1@x",
+                        folder="Archive",
+                        uid=2,
+                        uidvalidity="2",
+                    ),
+                    token="test",
+                )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(conn.rollback.call_count, 1)
+        self.assertNotIn("memory_emails", api.schema_cache)
+
+
 def _legacy_ensure_table(conn, category: str, metadata):
     """Pre-optimization _ensure_table behavior used as the benchmark baseline."""
     table_name = api.table_for(category)
