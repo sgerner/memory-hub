@@ -426,21 +426,10 @@ def _read_existing(root_fd: int, name: str) -> tuple[bytes, os.stat_result]:
     raise ValueError("file changed while it was being read; retry the operation")
 
 
-_default_read_existing = _read_existing
-
-
 def _validate_existing_utf8(
     root_fd: int, name: str
 ) -> tuple[bool, int, os.stat_result]:
     """Stream-validate *name* as UTF-8 text without buffering the whole file."""
-    if _read_existing is not _default_read_existing:
-        data, read_info = _read_existing(root_fd, name)
-        try:
-            _decode(data)
-        except ValueError:
-            return False, len(data), read_info
-        return True, len(data), read_info
-
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     flags |= getattr(os, "O_CLOEXEC", 0)
     for _ in range(3):
@@ -504,17 +493,34 @@ def _validate_existing_utf8(
 
 
 def _cache_written_file(
-    root_fd: int, name: str, size: int, digest: str
+    root_fd: int,
+    name: str,
+    fd: int,
+    written_info: os.stat_result,
+    size: int,
+    digest: str,
 ) -> None:
     try:
-        info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
-        _check_stat(info)
+        after_fd = os.fstat(fd)
+        _check_stat(after_fd)
+        current = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        _check_stat(current)
     except (ValueError, OSError):
         return
-    if info.st_size != size:
+    if _identity(after_fd) != _identity(written_info):
+        return
+    if _validation_cache_key(current) != _validation_cache_key(after_fd):
+        return
+    if (
+        after_fd.st_size != size
+        or after_fd.st_mtime_ns != written_info.st_mtime_ns
+        or after_fd.st_mode != written_info.st_mode
+        or after_fd.st_uid != written_info.st_uid
+        or after_fd.st_gid != written_info.st_gid
+    ):
         return
     _cache_set(
-        _validation_cache_key(info),
+        _validation_cache_key(current),
         _CacheEntry(valid=True, size=size, sha256=digest),
     )
 
@@ -541,7 +547,9 @@ def _fsync_root(root_fd: int) -> None:
         pass
 
 
-def _write_temp(root_fd: int, data: bytes, mode: int) -> str:
+def _write_temp(
+    root_fd: int, data: bytes, mode: int
+) -> tuple[str, int, os.stat_result]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     flags |= getattr(os, "O_CLOEXEC", 0)
     for _ in range(10):
@@ -561,12 +569,12 @@ def _write_temp(root_fd: int, data: bytes, mode: int) -> str:
                     raise OSError("short write to temporary workspace file")
                 view = view[written:]
             os.fsync(fd)
+            written_info = os.fstat(fd)
         except BaseException:
             os.close(fd)
             _unlink_quiet(root_fd, temp_name)
             raise
-        os.close(fd)
-        return temp_name
+        return temp_name, fd, written_info
     raise ValueError("could not create a temporary workspace file")
 
 
@@ -765,28 +773,33 @@ def _do_create(
         # Any existing entry (file, link, directory, ...) blocks create.
         raise ValueError(f"file already exists: {name}")
 
-    temp_name = _write_temp(root_fd, data, 0o644)
+    temp_name, fd, written_info = _write_temp(root_fd, data, 0o644)
     try:
         try:
-            # link(2) atomically installs the new name without ever
-            # overwriting an entry that appeared in the meantime.
-            os.link(
-                temp_name,
-                name,
-                src_dir_fd=root_fd,
-                dst_dir_fd=root_fd,
-                follow_symlinks=False,
-            )
-        except FileExistsError as exc:
-            raise ValueError(f"file already exists: {name}") from exc
-        except OSError as exc:
-            raise ValueError(f"could not create file: {name}") from exc
+            try:
+                # link(2) atomically installs the new name without ever
+                # overwriting an entry that appeared in the meantime.
+                os.link(
+                    temp_name,
+                    name,
+                    src_dir_fd=root_fd,
+                    dst_dir_fd=root_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError as exc:
+                raise ValueError(f"file already exists: {name}") from exc
+            except OSError as exc:
+                raise ValueError(f"could not create file: {name}") from exc
+        finally:
+            _unlink_quiet(root_fd, temp_name)
+        _fsync_root(root_fd)
+        result = _write_result("create", name, data)
+        _cache_written_file(
+            root_fd, name, fd, written_info, len(data), result["sha256"]
+        )
+        return result
     finally:
-        _unlink_quiet(root_fd, temp_name)
-    _fsync_root(root_fd)
-    result = _write_result("create", name, data)
-    _cache_written_file(root_fd, name, len(data), result["sha256"])
-    return result
+        os.close(fd)
 
 
 def _do_replace_or_append(
@@ -810,22 +823,27 @@ def _do_replace_or_append(
     mode = stat.S_IMODE(info.st_mode) & 0o777 or 0o600
     _revalidate_unchanged(root_fd, name, info)
 
-    temp_name = _write_temp(root_fd, new_data, mode)
+    temp_name, fd, written_info = _write_temp(root_fd, new_data, mode)
     try:
-        _revalidate_unchanged(root_fd, name, info)
         try:
-            os.replace(
-                temp_name, name, src_dir_fd=root_fd, dst_dir_fd=root_fd
-            )
-        except OSError as exc:
-            raise ValueError(f"could not write file: {name}") from exc
-    except BaseException:
-        _unlink_quiet(root_fd, temp_name)
-        raise
-    _fsync_root(root_fd)
-    result = _write_result(action, name, new_data)
-    _cache_written_file(root_fd, name, len(new_data), result["sha256"])
-    return result
+            _revalidate_unchanged(root_fd, name, info)
+            try:
+                os.replace(
+                    temp_name, name, src_dir_fd=root_fd, dst_dir_fd=root_fd
+                )
+            except OSError as exc:
+                raise ValueError(f"could not write file: {name}") from exc
+        except BaseException:
+            _unlink_quiet(root_fd, temp_name)
+            raise
+        _fsync_root(root_fd)
+        result = _write_result(action, name, new_data)
+        _cache_written_file(
+            root_fd, name, fd, written_info, len(new_data), result["sha256"]
+        )
+        return result
+    finally:
+        os.close(fd)
 
 
 # --------------------------------------------------------------------------

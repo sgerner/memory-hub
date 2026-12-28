@@ -553,8 +553,10 @@ def test_list_single_pass_and_warm_cache_reads(root, monkeypatch):
 
     read_calls = 0
     decode_calls = 0
+    validate_calls = 0
     orig_read = workspace_files._read_existing
     orig_decode = workspace_files._decode
+    orig_validate = workspace_files._validate_existing_utf8
 
     def counting_read(root_fd, name):
         nonlocal read_calls
@@ -566,23 +568,34 @@ def test_list_single_pass_and_warm_cache_reads(root, monkeypatch):
         decode_calls += 1
         return orig_decode(data)
 
+    def counting_validate(root_fd, name):
+        nonlocal validate_calls
+        validate_calls += 1
+        return orig_validate(root_fd, name)
+
     monkeypatch.setattr(workspace_files, "_read_existing", counting_read)
     monkeypatch.setattr(workspace_files, "_decode", counting_decode)
+    monkeypatch.setattr(
+        workspace_files, "_validate_existing_utf8", counting_validate
+    )
 
     cold = run(str(root), "list", {"offset": 0, "limit": 10})
     assert cold["total"] == 50
     assert len(cold["files"]) == 10
     assert cold["next_offset"] == 10
     assert [f["name"] for f in cold["files"]] == [f"file_{i:02d}.txt" for i in range(10)]
-    assert read_calls <= 50
-    assert decode_calls <= 50
+    assert read_calls == 10
+    assert decode_calls == 10
+    assert validate_calls == 40
 
     read_calls = 0
     decode_calls = 0
+    validate_calls = 0
     warm = run(str(root), "list", {"offset": 0, "limit": 10})
     assert warm == cold
     assert read_calls == 0
     assert decode_calls == 0
+    assert validate_calls == 0
 
 
 def test_list_excludes_off_page_invalid_utf8_from_total(root):
@@ -680,23 +693,28 @@ def test_list_does_not_cache_transient_read_errors(root, monkeypatch):
     with workspace_files._UTF8_CACHE_LOCK:
         workspace_files._UTF8_VALIDATION_CACHE.clear()
 
-    orig_read = workspace_files._read_existing
-    failed_once = False
+    orig_open = workspace_files.os.open
+    failed_names: set[str] = set()
 
-    def flaky_read(root_fd, name):
-        nonlocal failed_once
-        if name == "file_10.txt" and not failed_once:
-            failed_once = True
+    def flaky_open(path, flags, *args, **kwargs):
+        if (
+            kwargs.get("dir_fd") is not None
+            and path in {"file_02.txt", "file_10.txt"}
+            and path not in failed_names
+        ):
+            failed_names.add(path)
             raise OSError("transient I/O error")
-        return orig_read(root_fd, name)
+        return orig_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(workspace_files, "_read_existing", flaky_read)
+    monkeypatch.setattr(workspace_files.os, "open", flaky_open)
 
     first = run(str(root), "list", {"offset": 0, "limit": 5})
-    assert first["total"] == 11
+    assert first["total"] == 10
+    assert "file_02.txt" not in [f["name"] for f in first["files"]]
 
     second = run(str(root), "list", {"offset": 0, "limit": 5})
     assert second["total"] == 12
+    assert "file_02.txt" in [f["name"] for f in second["files"]]
 
 
 def test_utf8_validation_cache_lru_eviction(monkeypatch):
@@ -733,8 +751,10 @@ def test_list_pagination_reuses_cached_digests_and_refreshes_on_modification(
 
     read_calls = 0
     decode_calls = 0
+    validate_calls = 0
     orig_read = workspace_files._read_existing
     orig_decode = workspace_files._decode
+    orig_validate = workspace_files._validate_existing_utf8
 
     def counting_read(root_fd, name):
         nonlocal read_calls
@@ -746,20 +766,31 @@ def test_list_pagination_reuses_cached_digests_and_refreshes_on_modification(
         decode_calls += 1
         return orig_decode(data)
 
+    def counting_validate(root_fd, name):
+        nonlocal validate_calls
+        validate_calls += 1
+        return orig_validate(root_fd, name)
+
     monkeypatch.setattr(workspace_files, "_read_existing", counting_read)
     monkeypatch.setattr(workspace_files, "_decode", counting_decode)
+    monkeypatch.setattr(
+        workspace_files, "_validate_existing_utf8", counting_validate
+    )
 
-    # First page warms the cache for all files in the directory.
+    # First page warms the cache for all files in the directory:
+    # 10 on-page entries via _read_existing/_decode, 15 off-page via streaming validator.
     page1 = run(str(root), "list", {"offset": 0, "limit": 10})
     assert page1["total"] == 25
     assert [f["name"] for f in page1["files"]] == [f"file_{i:02d}.txt" for i in range(10)]
-    assert read_calls == 25
-    assert decode_calls == 25
+    assert read_calls == 10
+    assert decode_calls == 10
+    assert validate_calls == 15
 
     # Paginating to the second page lazily hashes only the 10 on-page entries
     # whose off-page cache entries had sha256=None.
     read_calls = 0
     decode_calls = 0
+    validate_calls = 0
     page2 = run(str(root), "list", {"offset": 10, "limit": 10})
     assert page2["total"] == 25
     assert page2["next_offset"] == 20
@@ -774,22 +805,27 @@ def test_list_pagination_reuses_cached_digests_and_refreshes_on_modification(
     ]
     assert read_calls == 10
     assert decode_calls == 10
+    assert validate_calls == 0
 
     # Re-fetching the second page hits the cache with zero reads/decodes.
     read_calls = 0
     decode_calls = 0
+    validate_calls = 0
     page2_cached = run(str(root), "list", {"offset": 10, "limit": 10})
     assert page2_cached == page2
     assert read_calls == 0
     assert decode_calls == 0
+    assert validate_calls == 0
 
     # Modifying an on-page file (via external overwrite) must refresh only that file.
     (root / "file_12.txt").write_text("modified-body-12-updated", encoding="utf-8")
     read_calls = 0
     decode_calls = 0
+    validate_calls = 0
     page2_refreshed = run(str(root), "list", {"offset": 10, "limit": 10})
     assert read_calls == 1
     assert decode_calls == 1
+    assert validate_calls == 0
     by_name = {entry["name"]: entry for entry in page2_refreshed["files"]}
     assert by_name["file_12.txt"]["sha256"] == sha("modified-body-12-updated")
     assert by_name["file_12.txt"]["size"] == len("modified-body-12-updated")
@@ -798,10 +834,12 @@ def test_list_pagination_reuses_cached_digests_and_refreshes_on_modification(
     # Subsequent call on the refreshed second page hits cache again.
     read_calls = 0
     decode_calls = 0
+    validate_calls = 0
     page2_warm = run(str(root), "list", {"offset": 10, "limit": 10})
     assert page2_warm == page2_refreshed
     assert read_calls == 0
     assert decode_calls == 0
+    assert validate_calls == 0
 
 
 def test_list_releases_lock_before_reading_files_allowing_concurrent_create(
@@ -1001,3 +1039,70 @@ def test_write_actions_prepopulate_utf8_validation_cache(root, monkeypatch):
     assert by_name["c_appended.txt"]["sha256"] == a["sha256"]
     assert by_name["c_appended.txt"]["size"] == len("part1-part2")
 
+
+def test_write_cache_skips_concurrent_same_size_replacement(root, monkeypatch):
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    orig_fsync_root = workspace_files._fsync_root
+    pending_replacement: dict[str, bytes] = {}
+
+    def intercepting_fsync_root(root_fd):
+        orig_fsync_root(root_fd)
+        for target_name, replacement_bytes in list(pending_replacement.items()):
+            pending_replacement.pop(target_name)
+            tmp = root / f".external-{target_name}.tmp"
+            tmp.write_bytes(replacement_bytes)
+            os.replace(tmp, root / target_name)
+
+    monkeypatch.setattr(workspace_files, "_fsync_root", intercepting_fsync_root)
+
+    # 1. Concurrent same-size replacement with different valid UTF-8 after create.
+    pending_replacement["a_same_size.txt"] = b"other-2"
+    create(root, "a_same_size.txt", "hello-1")
+
+    # 2. Concurrent same-size replacement with invalid UTF-8 after replace.
+    init = create(root, "b_invalid_swap.txt", "before!")
+    pending_replacement["b_invalid_swap.txt"] = b"\xff\xfe12345"
+    run(
+        str(root),
+        "replace",
+        {
+            "name": "b_invalid_swap.txt",
+            "content": "valid-2",
+            "expectedSha256": init["sha256"],
+        },
+    )
+
+    # 3. Concurrent same-size in-place modification of the same inode after append.
+    init_append = create(root, "c_inplace.txt", "abc")
+
+    def intercepting_inplace_fsync(root_fd):
+        orig_fsync_root(root_fd)
+        target = root / "c_inplace.txt"
+        st = os.stat(target)
+        with open(target, "r+b") as handle:
+            handle.write(b"XYZ123")
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+    monkeypatch.setattr(
+        workspace_files, "_fsync_root", intercepting_inplace_fsync
+    )
+    run(
+        str(root),
+        "append",
+        {
+            "name": "c_inplace.txt",
+            "content": "def",
+            "expectedSha256": init_append["sha256"],
+        },
+    )
+
+    listed = run(str(root), "list", {"offset": 0, "limit": 10})
+    assert listed["total"] == 2
+    by_name = {f["name"]: f for f in listed["files"]}
+    assert set(by_name) == {"a_same_size.txt", "c_inplace.txt"}
+    assert by_name["a_same_size.txt"]["sha256"] == sha("other-2")
+    assert by_name["a_same_size.txt"]["size"] == len("other-2")
+    assert by_name["c_inplace.txt"]["sha256"] == sha("XYZ123")
+    assert by_name["c_inplace.txt"]["size"] == len("XYZ123")
