@@ -29,6 +29,7 @@ Safety properties:
 
 from __future__ import annotations
 
+import codecs
 import collections
 import contextlib
 import dataclasses
@@ -61,7 +62,7 @@ DEFAULT_LIST_LIMIT = MAX_LIST_LIMIT
 MAX_READ_LIMIT = 16_000
 DEFAULT_READ_LIMIT = MAX_READ_LIMIT
 _LOCK_TIMEOUT_SECONDS = 5.0
-_UTF8_CACHE_MAX_ENTRIES = 8_192
+_UTF8_CACHE_MAX_ENTRIES = 32_768
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _CacheEntry:
@@ -77,6 +78,10 @@ _UTF8_VALIDATION_CACHE: collections.OrderedDict[tuple[object, ...], _CacheEntry]
 
 _ACTIONS = {"list", "read", "create", "replace", "append"}
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_FAST_ASCII_NAME_RE = re.compile(
+    r"^(?![.\s])[^\x00-\x1f\x7f/\\]*\.(?:md|txt|json)$", re.IGNORECASE
+)
 _TEMP_PREFIX = ".workspace-files-"
 
 # Canonical argument name -> accepted spellings.  ``expectedSha256`` is
@@ -125,21 +130,20 @@ def _validate_name(name: object) -> str:
         raise ValueError("name must be a flat file name")
     if "/" in name or "\\" in name or "\x00" in name:
         raise ValueError("name must be a flat file name without path separators")
-    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+    if _CONTROL_CHAR_RE.search(name):
         raise ValueError("name must not contain control characters")
     if name != name.strip():
         raise ValueError("name must not have surrounding whitespace")
     if name.startswith("."):
         raise ValueError("hidden file names are not allowed in the workspace")
-    if os.path.basename(name) != name:
-        raise ValueError("name must be a flat file name")
     try:
         encoded = name.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError("name must be valid UTF-8") from exc
     if len(encoded) > MAX_NAME_BYTES:
         raise ValueError("name is too long")
-    suffix = os.path.splitext(name)[1].lower()
+    dot = name.rfind(".")
+    suffix = name[dot:].lower() if dot > 0 else ""
     if suffix not in ALLOWED_EXTENSIONS:
         raise ValueError("only .md, .txt, and .json files are allowed")
     return name
@@ -325,7 +329,17 @@ def _snapshot(info: os.stat_result) -> tuple[object, ...]:
 
 
 def _validation_cache_key(info: os.stat_result) -> tuple[object, ...]:
-    return (*_snapshot(info), info.st_uid, info.st_gid)
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_nlink,
+        info.st_uid,
+        info.st_gid,
+    )
 
 
 def _cache_get(key: tuple[object, ...]) -> _CacheEntry | None:
@@ -336,8 +350,24 @@ def _cache_get(key: tuple[object, ...]) -> _CacheEntry | None:
         return result
 
 
-def _cache_set(key: tuple[object, ...], entry: _CacheEntry) -> None:
+def _cache_set(
+    key: tuple[object, ...],
+    entry: _CacheEntry,
+    *,
+    protect: set[tuple[object, ...]] | None = None,
+) -> None:
     with _UTF8_CACHE_LOCK:
+        if key in _UTF8_VALIDATION_CACHE:
+            _UTF8_VALIDATION_CACHE[key] = entry
+            _UTF8_VALIDATION_CACHE.move_to_end(key)
+            return
+        if (
+            protect is not None
+            and len(_UTF8_VALIDATION_CACHE) >= _UTF8_CACHE_MAX_ENTRIES
+        ):
+            oldest_key = next(iter(_UTF8_VALIDATION_CACHE), None)
+            if oldest_key is None or oldest_key in protect:
+                return
         _UTF8_VALIDATION_CACHE[key] = entry
         _UTF8_VALIDATION_CACHE.move_to_end(key)
         while len(_UTF8_VALIDATION_CACHE) > _UTF8_CACHE_MAX_ENTRIES:
@@ -394,6 +424,99 @@ def _read_existing(root_fd: int, name: str) -> tuple[bytes, os.stat_result]:
         finally:
             os.close(fd)
     raise ValueError("file changed while it was being read; retry the operation")
+
+
+_default_read_existing = _read_existing
+
+
+def _validate_existing_utf8(
+    root_fd: int, name: str
+) -> tuple[bool, int, os.stat_result]:
+    """Stream-validate *name* as UTF-8 text without buffering the whole file."""
+    if _read_existing is not _default_read_existing:
+        data, read_info = _read_existing(root_fd, name)
+        try:
+            _decode(data)
+        except ValueError:
+            return False, len(data), read_info
+        return True, len(data), read_info
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    for _ in range(3):
+        try:
+            fd = os.open(name, flags, dir_fd=root_fd)
+        except FileNotFoundError as exc:
+            raise ValueError(f"file does not exist: {name}") from exc
+        except PermissionError as exc:
+            raise ValueError(f"file is not accessible: {name}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError("symlinks are not allowed in the workspace") from exc
+            raise ValueError(f"file is not accessible: {name}") from exc
+        try:
+            before = os.fstat(fd)
+            _check_stat(before)
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            total = 0
+            valid = True
+            while total <= MAX_FILE_BYTES:
+                chunk = os.read(fd, min(65536, MAX_FILE_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_FILE_BYTES:
+                    raise ValueError("file exceeds the maximum file size")
+                if b"\x00" in chunk:
+                    valid = False
+                    break
+                try:
+                    decoder.decode(chunk, final=False)
+                except UnicodeDecodeError:
+                    valid = False
+                    break
+            if valid:
+                try:
+                    decoder.decode(b"", final=True)
+                except UnicodeDecodeError:
+                    valid = False
+            after = os.fstat(fd)
+            if _snapshot(before)[:2] != _snapshot(after)[:2] or (
+                before.st_size,
+                before.st_mtime_ns,
+                before.st_ctime_ns,
+            ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise _ChangedRace
+            try:
+                current = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise _ChangedRace from exc
+            if _identity(current) != _identity(before):
+                raise _ChangedRace
+            return valid, total, before
+        except _ChangedRace:
+            continue
+        except OSError as exc:
+            raise ValueError(f"file is not accessible: {name}") from exc
+        finally:
+            os.close(fd)
+    raise ValueError("file changed while it was being read; retry the operation")
+
+
+def _cache_written_file(
+    root_fd: int, name: str, size: int, digest: str
+) -> None:
+    try:
+        info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        _check_stat(info)
+    except (ValueError, OSError):
+        return
+    if info.st_size != size:
+        return
+    _cache_set(
+        _validation_cache_key(info),
+        _CacheEntry(valid=True, size=size, sha256=digest),
+    )
 
 
 def _revalidate_unchanged(
@@ -465,20 +588,39 @@ def _write_result(action: str, name: str, data: bytes) -> dict:
 
 def _scan_candidates(root_fd: int) -> list[tuple[str, os.stat_result]]:
     dup_fd = os.dup(root_fd)
+    candidates: list[tuple[str, os.stat_result]] = []
+    fast_match = _FAST_ASCII_NAME_RE.match
+    s_isreg = stat.S_ISREG
+    max_file_bytes = MAX_FILE_BYTES
+    max_name_bytes = MAX_NAME_BYTES
     try:
         # scandir does not take ownership of a caller-supplied fd.
         with os.scandir(dup_fd) as entries:
-            names = [entry.name for entry in entries]
+            for entry in entries:
+                name = entry.name
+                if not (
+                    len(name) <= max_name_bytes
+                    and name.isascii()
+                    and fast_match(name) is not None
+                ):
+                    try:
+                        _validate_name(name)
+                    except ValueError:
+                        continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (
+                    not s_isreg(info.st_mode)
+                    or info.st_nlink != 1
+                    or info.st_size > max_file_bytes
+                ):
+                    continue
+                candidates.append((name, info))
     finally:
         os.close(dup_fd)
-    candidates: list[tuple[str, os.stat_result]] = []
-    for name in sorted(names):
-        try:
-            _validate_name(name)
-            info = _stat_entry(root_fd, name)
-        except (ValueError, OSError):
-            continue
-        candidates.append((name, info))
+    candidates.sort(key=lambda item: item[0])
     return candidates
 
 
@@ -490,47 +632,83 @@ def _do_list(root_fd: int, args: dict[str, object]) -> dict:
     files: list[dict] = []
     valid_count = 0
     with _locked(root_fd, exclusive=False):
-        for name, info in _scan_candidates(root_fd):
-            cached = _cache_get(_validation_cache_key(info))
-            if cached is not None:
-                if not cached.valid:
-                    continue
-                if offset <= valid_count < page_end:
-                    files.append(
-                        {
-                            "name": name,
-                            "size": cached.size,
-                            "size_bytes": cached.size,
-                            "sha256": cached.sha256,
-                        }
-                    )
+        candidates = _scan_candidates(root_fd)
+    cache_keys = [_validation_cache_key(info) for _name, info in candidates]
+    with _UTF8_CACHE_LOCK:
+        cached_entries = [_UTF8_VALIDATION_CACHE.get(key) for key in cache_keys]
+    scan_seen: set[tuple[object, ...]] | None = None
+    for idx, (name, _info) in enumerate(candidates):
+        on_page = offset <= valid_count < page_end
+        cached = cached_entries[idx]
+        if cached is not None:
+            if scan_seen is not None:
+                scan_seen.add(cache_keys[idx])
+            if not cached.valid:
+                continue
+            if not on_page:
+                valid_count += 1
+                continue
+            if cached.sha256 is not None:
+                files.append(
+                    {
+                        "name": name,
+                        "size": cached.size,
+                        "size_bytes": cached.size,
+                        "sha256": cached.sha256,
+                    }
+                )
                 valid_count += 1
                 continue
 
+        if scan_seen is None:
+            scan_seen = set(cache_keys[:idx])
+
+        if on_page:
             try:
                 data, read_info = _read_existing(root_fd, name)
             except (ValueError, OSError):
                 continue
+            read_key = _validation_cache_key(read_info)
             try:
                 _decode(data)
             except ValueError:
-                _cache_set(_validation_cache_key(read_info), _CacheEntry(valid=False))
+                _cache_set(read_key, _CacheEntry(valid=False))
+                scan_seen.add(read_key)
                 continue
             size = len(data)
             digest = hashlib.sha256(data).hexdigest()
             _cache_set(
-                _validation_cache_key(read_info),
+                read_key,
                 _CacheEntry(valid=True, size=size, sha256=digest),
             )
-            if offset <= valid_count < page_end:
-                files.append(
-                    {
-                        "name": name,
-                        "size": size,
-                        "size_bytes": size,
-                        "sha256": digest,
-                    }
+            scan_seen.add(read_key)
+            files.append(
+                {
+                    "name": name,
+                    "size": size,
+                    "size_bytes": size,
+                    "sha256": digest,
+                }
+            )
+            valid_count += 1
+        else:
+            try:
+                is_valid, size, read_info = _validate_existing_utf8(root_fd, name)
+            except (ValueError, OSError):
+                continue
+            read_key = _validation_cache_key(read_info)
+            if not is_valid:
+                _cache_set(
+                    read_key, _CacheEntry(valid=False), protect=scan_seen
                 )
+                scan_seen.add(read_key)
+                continue
+            _cache_set(
+                read_key,
+                _CacheEntry(valid=True, size=size, sha256=None),
+                protect=scan_seen,
+            )
+            scan_seen.add(read_key)
             valid_count += 1
     total = valid_count
     end = offset + len(files)
@@ -606,7 +784,9 @@ def _do_create(
     finally:
         _unlink_quiet(root_fd, temp_name)
     _fsync_root(root_fd)
-    return _write_result("create", name, data)
+    result = _write_result("create", name, data)
+    _cache_written_file(root_fd, name, len(data), result["sha256"])
+    return result
 
 
 def _do_replace_or_append(
@@ -643,7 +823,9 @@ def _do_replace_or_append(
         _unlink_quiet(root_fd, temp_name)
         raise
     _fsync_root(root_fd)
-    return _write_result(action, name, new_data)
+    result = _write_result(action, name, new_data)
+    _cache_written_file(root_fd, name, len(new_data), result["sha256"])
+    return result
 
 
 # --------------------------------------------------------------------------

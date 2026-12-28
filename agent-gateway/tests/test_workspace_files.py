@@ -1,6 +1,7 @@
 import hashlib
 import os
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -755,7 +756,8 @@ def test_list_pagination_reuses_cached_digests_and_refreshes_on_modification(
     assert read_calls == 25
     assert decode_calls == 25
 
-    # Paginating to the second page must hit the cache with zero reads/decodes.
+    # Paginating to the second page lazily hashes only the 10 on-page entries
+    # whose off-page cache entries had sha256=None.
     read_calls = 0
     decode_calls = 0
     page2 = run(str(root), "list", {"offset": 10, "limit": 10})
@@ -770,6 +772,14 @@ def test_list_pagination_reuses_cached_digests_and_refreshes_on_modification(
     assert [f["size"] for f in page2["files"]] == [
         len(f"body-{i}") for i in range(10, 20)
     ]
+    assert read_calls == 10
+    assert decode_calls == 10
+
+    # Re-fetching the second page hits the cache with zero reads/decodes.
+    read_calls = 0
+    decode_calls = 0
+    page2_cached = run(str(root), "list", {"offset": 10, "limit": 10})
+    assert page2_cached == page2
     assert read_calls == 0
     assert decode_calls == 0
 
@@ -792,4 +802,202 @@ def test_list_pagination_reuses_cached_digests_and_refreshes_on_modification(
     assert page2_warm == page2_refreshed
     assert read_calls == 0
     assert decode_calls == 0
+
+
+def test_list_releases_lock_before_reading_files_allowing_concurrent_create(
+    root, monkeypatch
+):
+    for index in range(10):
+        create(root, f"file_{index:02d}.txt", f"payload-{index}")
+
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    entered_read = threading.Event()
+    allow_read_finish = threading.Event()
+    orig_read = workspace_files._read_existing
+
+    def blocking_read(root_fd, name):
+        if name == "file_00.txt":
+            entered_read.set()
+            assert allow_read_finish.wait(timeout=5.0)
+        return orig_read(root_fd, name)
+
+    monkeypatch.setattr(workspace_files, "_read_existing", blocking_read)
+    # Shorten lock timeout so holding LOCK_SH across reads fails quickly.
+    monkeypatch.setattr(workspace_files, "_LOCK_TIMEOUT_SECONDS", 0.5)
+
+    list_result: dict = {}
+    list_error: list[BaseException] = []
+
+    def run_list():
+        try:
+            list_result["value"] = run(str(root), "list", {"offset": 0, "limit": 5})
+        except BaseException as exc:
+            list_error.append(exc)
+
+    worker = threading.Thread(target=run_list)
+    worker.start()
+    try:
+        assert entered_read.wait(timeout=5.0)
+        # If LOCK_SH were still held during _read_existing, this create
+        # (which needs LOCK_EX) would block and fail with "workspace is busy".
+        created = create(root, "concurrent_new.txt", "created-while-listing")
+        assert created["success"] is True
+        assert created["sha256"] == sha("created-while-listing")
+    finally:
+        allow_read_finish.set()
+        worker.join(timeout=5.0)
+
+    assert not list_error
+    assert list_result["value"]["total"] == 10
+    assert (root / "concurrent_new.txt").read_text(encoding="utf-8") == "created-while-listing"
+
+
+def test_list_cold_computes_sha256_only_for_on_page_entries(root, monkeypatch):
+    for index in range(50):
+        create(root, f"file_{index:02d}.txt", f"content-{index}")
+
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    sha_calls = 0
+    orig_sha256 = workspace_files.hashlib.sha256
+
+    def counting_sha256(*args, **kwargs):
+        nonlocal sha_calls
+        sha_calls += 1
+        return orig_sha256(*args, **kwargs)
+
+    monkeypatch.setattr(workspace_files.hashlib, "sha256", counting_sha256)
+
+    page1 = run(str(root), "list", {"offset": 0, "limit": 10})
+    assert page1["total"] == 50
+    assert len(page1["files"]) == 10
+    assert sha_calls <= 10
+
+    # Verify off-page cached entries have sha256=None until requested on-page.
+    off_page_info = os.stat(root / "file_25.txt", follow_symlinks=False)
+    cached_off_page = workspace_files._cache_get(
+        workspace_files._validation_cache_key(off_page_info)
+    )
+    assert cached_off_page is not None
+    assert cached_off_page.valid is True
+    assert cached_off_page.sha256 is None
+
+    # Paginating to page 2 computes sha256 only for the 10 new on-page entries.
+    sha_calls = 0
+    page2 = run(str(root), "list", {"offset": 10, "limit": 10})
+    assert sha_calls <= 10
+    assert page2["total"] == 50
+    assert [f["sha256"] for f in page2["files"]] == [
+        orig_sha256(f"content-{i}".encode("utf-8")).hexdigest()
+        for i in range(10, 20)
+    ]
+
+
+def test_list_off_page_streaming_validation_fails_fast(root, monkeypatch):
+    create(root, "a_on_page.txt", "hello")
+    # Multi-byte UTF-8 character ("é" = b"\xc3\xa9") split across 65536-byte chunk boundary.
+    boundary_bytes = b"a" * 65535 + "é".encode("utf-8") + b"b" * 100
+    (root / "b_boundary.txt").write_bytes(boundary_bytes)
+    # Large off-page files with invalid UTF-8 / NUL at the beginning.
+    (root / "c_bad_utf8.txt").write_bytes(b"\xff" + b"x" * (512 * 1024))
+    (root / "d_nul_byte.txt").write_bytes(b"ok\x00" + b"x" * (512 * 1024))
+
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    total_bytes_read = 0
+    orig_os_read = workspace_files.os.read
+
+    def counting_os_read(fd, n):
+        nonlocal total_bytes_read
+        chunk = orig_os_read(fd, n)
+        total_bytes_read += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(workspace_files.os, "read", counting_os_read)
+
+    listed = run(str(root), "list", {"offset": 0, "limit": 1})
+    assert listed["total"] == 2
+    assert [f["name"] for f in listed["files"]] == ["a_on_page.txt"]
+    # Reading all four files completely would exceed 1 MiB; streaming fail-fast
+    # stops after the first 64 KiB chunk on each invalid 512 KiB file.
+    assert total_bytes_read < 300 * 1024
+
+
+def test_list_large_directory_above_cache_limit_does_not_thrash(root, monkeypatch):
+    for index in range(50):
+        create(root, f"file_{index:02d}.txt", f"data-{index}")
+
+    monkeypatch.setattr(workspace_files, "_UTF8_CACHE_MAX_ENTRIES", 30)
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    file_opens = 0
+    orig_open = workspace_files.os.open
+
+    def counting_open(path, flags, *args, **kwargs):
+        nonlocal file_opens
+        if kwargs.get("dir_fd") is not None:
+            file_opens += 1
+        return orig_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(workspace_files.os, "open", counting_open)
+
+    first = run(str(root), "list", {"offset": 0, "limit": 20})
+    assert first["total"] == 50
+    assert len(first["files"]) == 20
+    assert file_opens == 50
+
+    # Second consecutive call must retain the first 30 cached entries rather than
+    # thrashing and re-reading all 50 files.
+    file_opens = 0
+    second = run(str(root), "list", {"offset": 0, "limit": 20})
+    assert second == first
+    assert file_opens == 20
+
+
+def test_write_actions_prepopulate_utf8_validation_cache(root, monkeypatch):
+    with workspace_files._UTF8_CACHE_LOCK:
+        workspace_files._UTF8_VALIDATION_CACHE.clear()
+
+    c = create(root, "a_created.txt", "initial")
+    r_init = create(root, "b_replaced.txt", "before")
+    r = run(
+        str(root),
+        "replace",
+        {
+            "name": "b_replaced.txt",
+            "content": "after-replace",
+            "expectedSha256": r_init["sha256"],
+        },
+    )
+    a_init = create(root, "c_appended.txt", "part1-")
+    a = run(
+        str(root),
+        "append",
+        {
+            "name": "c_appended.txt",
+            "content": "part2",
+            "expectedSha256": a_init["sha256"],
+        },
+    )
+
+    def fail_on_read(*_args, **_kwargs):
+        raise AssertionError("expected cache hit without reading file")
+
+    monkeypatch.setattr(workspace_files, "_read_existing", fail_on_read)
+    monkeypatch.setattr(workspace_files, "_validate_existing_utf8", fail_on_read)
+
+    listed = run(str(root), "list", {"offset": 0, "limit": 10})
+    assert listed["total"] == 3
+    by_name = {f["name"]: f for f in listed["files"]}
+    assert by_name["a_created.txt"]["sha256"] == c["sha256"]
+    assert by_name["a_created.txt"]["size"] == len("initial")
+    assert by_name["b_replaced.txt"]["sha256"] == r["sha256"]
+    assert by_name["b_replaced.txt"]["size"] == len("after-replace")
+    assert by_name["c_appended.txt"]["sha256"] == a["sha256"]
+    assert by_name["c_appended.txt"]["size"] == len("part1-part2")
 
