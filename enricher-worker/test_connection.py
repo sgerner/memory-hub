@@ -351,53 +351,6 @@ def test_fetch_pending_paginates_past_given_up_records():
     assert session.calls[1][1]["before_id"] == 198
 
 
-def test_fetch_pending_respects_max_scan_pages_cap():
-    class _FakeResp:
-        def __init__(self, memories):
-            self.status = 200
-            self._memories = memories
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-
-        async def json(self):
-            return {"success": True, "memories": self._memories}
-
-    class _FakeSession:
-        def __init__(self):
-            self.calls = 0
-
-        def get(self, url, params=None, headers=None, timeout=None):
-            self.calls += 1
-            start = 1000 - (self.calls - 1) * 2
-            return _FakeResp([
-                {"id": start, "document": "poison", "metadata": {}},
-                {"id": start - 1, "document": "poison", "metadata": {}},
-            ])
-
-    session = _FakeSession()
-    settings = {"enrich_categories": ["documents"], "batch_size": 2, "text_limit": 8000}
-
-    pending = asyncio.run(
-        enricher._fetch_pending_memories_for_category(
-            session,
-            "documents",
-            settings,
-            batch_target=2,
-            page_size=2,
-            headers={},
-            should_skip=lambda _key: True,
-            max_pages=3,
-        )
-    )
-
-    assert pending == []
-    assert session.calls == 3
-
-
 def test_enrich_batch_paginates_past_100_poison_rows_and_retries_on_model_switch():
     class _FakeResp:
         def __init__(self, memories):

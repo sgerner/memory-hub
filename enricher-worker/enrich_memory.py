@@ -32,7 +32,6 @@ ENRICH_EMAIL_MAX_CHARS = int(os.getenv("ENRICH_EMAIL_MAX_CHARS", "1500"))
 ENRICH_EMAIL_REQUIRE_NO_ATTACHMENTS = os.getenv("ENRICH_EMAIL_REQUIRE_NO_ATTACHMENTS", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 BATCH_SIZE = 100
-MAX_PENDING_SCAN_PAGES = max(1, int(os.getenv("ENRICH_MAX_PENDING_SCAN_PAGES", "20")))
 SLEEP_INTERVAL = 10
 # Gives the backend time to come up after a deployment.
 REFLECTION_START_DELAY_SECONDS = 60
@@ -870,23 +869,17 @@ async def _fetch_pending_memories_for_category(
     page_size,
     headers,
     should_skip=None,
-    max_pages=None,
 ):
     category_pending = []
     before_id = None
-    pages_fetched = 0
-    page_limit = MAX_PENDING_SCAN_PAGES if max_pages is None else max(1, int(max_pages))
     timeout = aiohttp.ClientTimeout(total=15)
-    # Keep paging with keyset cursor until we fill the batch with matching rows, exhaust the category,
-    # or hit the per-cycle page scan cap.
-    while len(category_pending) < batch_target and pages_fetched < page_limit:
+    while len(category_pending) < batch_target:
         params = _build_pending_memories_params(category, settings, page_size, before_id)
         url = f"{AGENTMEMORY_URL}/memories/{category}"
         async with session.get(url, params=params, headers=headers, timeout=timeout) as response:
             if response.status != 200:
                 break
             payload = await response.json()
-        pages_fetched += 1
         memories = payload.get("memories", [])
         if not memories:
             break
