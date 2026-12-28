@@ -861,8 +861,9 @@ server.registerTool(
       confidence: confidence ?? 0.8,
       retention,
     };
-    if (category !== undefined) {
-      body.category = category;
+    const trimmedCategory = typeof category === "string" ? category.trim() : "";
+    if (trimmedCategory) {
+      body.category = trimmedCategory;
     }
     if (inheritProjectScope !== undefined) {
       body.inherit_project_scope = inheritProjectScope;

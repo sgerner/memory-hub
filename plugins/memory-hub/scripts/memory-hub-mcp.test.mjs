@@ -182,4 +182,45 @@ for (const target of MCP_SERVERS) {
       assert.equal(gateway.requests.at(-1).body.source_agent, target.defaultAgent);
     }
   });
+
+  test(`${target.name} memory_supersede omits blank category values and forwards trimmed or invalid non-blank overrides`, async (t) => {
+    const gateway = await startMockGateway(t);
+    const client = await connectMcpClient(t, target.script, gateway.url);
+    const baseArgs = {
+      previousCategory: 'work',
+      previousId: '42',
+      content: 'Superseding note.',
+    };
+
+    // Omitted, empty, and whitespace-only categories are omitted from the gateway payload.
+    for (const extra of [{}, { category: '' }, { category: '   \t ' }]) {
+      const res = await client.callTool({
+        name: 'memory_supersede',
+        arguments: { ...baseArgs, ...extra },
+      });
+      assert.ok(!res.isError, `memory_supersede failed for ${JSON.stringify(extra)}: ${res.content?.[0]?.text}`);
+      const req = gateway.requests.at(-1);
+      assert.equal(req.method, 'POST');
+      assert.equal(req.path, '/v1/memories/supersede');
+      assert.equal('category' in req.body, false, `category should be omitted for ${JSON.stringify(extra)}`);
+    }
+
+    // Valid overrides (including with surrounding whitespace) are trimmed and forwarded.
+    for (const raw of ['notes', '  notes  ']) {
+      const res = await client.callTool({
+        name: 'memory_supersede',
+        arguments: { ...baseArgs, category: raw },
+      });
+      assert.ok(!res.isError, `memory_supersede failed for ${JSON.stringify(raw)}: ${res.content?.[0]?.text}`);
+      assert.equal(gateway.requests.at(-1).body.category, 'notes');
+    }
+
+    // Invalid non-blank category values are still forwarded so the gateway can reject them with 422.
+    const invalidRes = await client.callTool({
+      name: 'memory_supersede',
+      arguments: { ...baseArgs, category: 'INVALID!' },
+    });
+    assert.ok(!invalidRes.isError, `memory_supersede failed for invalid category: ${invalidRes.content?.[0]?.text}`);
+    assert.equal(gateway.requests.at(-1).body.category, 'INVALID!');
+  });
 }

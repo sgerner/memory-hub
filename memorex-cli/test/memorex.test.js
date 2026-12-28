@@ -1184,4 +1184,70 @@ test("memorex supersede omits category by default and forwards --new-category ov
   }
 });
 
+test("memorex supersede omits blank --new-category values and forwards trimmed or invalid non-blank overrides", async () => {
+  const gateway = await startMockGateway();
+  try {
+    // Omitted, empty, and whitespace-only --new-category omit payload.category.
+    const omittedCases = [
+      [],
+      ["--new-category", ""],
+      ["--new-category", "   \t "],
+    ];
+    for (const extraArgs of omittedCases) {
+      await execFileAsync(process.execPath, [
+        cliPath,
+        "supersede",
+        "work",
+        "12",
+        "updated work memory",
+        ...extraArgs,
+        "--url",
+        gateway.url,
+        "--token",
+        "test-token",
+      ]);
+      const req = gateway.requests.at(-1);
+      assert.equal(req.url, "/v1/memories/supersede");
+      assert.equal(req.body.previous_category, "work");
+      assert.equal("category" in req.body, false, `category should be omitted for ${JSON.stringify(extraArgs)}`);
+    }
+
+    // Valid overrides (including surrounded by whitespace) are trimmed and forwarded.
+    for (const raw of ["notes", "  notes  "]) {
+      await execFileAsync(process.execPath, [
+        cliPath,
+        "supersede",
+        "work",
+        "12",
+        "reclassified memory",
+        "--new-category",
+        raw,
+        "--url",
+        gateway.url,
+        "--token",
+        "test-token",
+      ]);
+      assert.equal(gateway.requests.at(-1).body.category, "notes");
+    }
+
+    // Invalid non-blank --new-category is forwarded to the gateway (not silently dropped).
+    await execFileAsync(process.execPath, [
+      cliPath,
+      "supersede",
+      "work",
+      "12",
+      "invalid category memory",
+      "--new-category",
+      "INVALID!",
+      "--url",
+      gateway.url,
+      "--token",
+      "test-token",
+    ]);
+    assert.equal(gateway.requests.at(-1).body.category, "INVALID!");
+  } finally {
+    await gateway.close();
+  }
+});
+
 
