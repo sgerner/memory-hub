@@ -38,6 +38,7 @@ Responses containing only a valid `results` list remain supported.
 | `HUB_AGENT_TOKEN` | *(unset)* | Sent as `Authorization: Bearer …` when set. Environment only — there is intentionally no `--token` flag, so it cannot leak via process lists or shell history files. |
 | `--limit` | `3` | Results requested per search, 1–50. Reported metrics are `@limit`. |
 | `--timeout` | `30` | Per-request timeout in seconds (max 300). |
+| `--concurrency` | `1` | Concurrent in-flight requests, 1–32. Requests reuse persistent HTTP/1.1 keep-alive connections pooled up to this limit while preserving input case order in the report. |
 
 URL safety rules, enforced before any request:
 

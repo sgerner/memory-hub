@@ -18,11 +18,18 @@ Standard library only. See docs/replay.md.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import http.client
 import json
 import math
 import os
+import queue
 import re
+import select
+import socket
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -33,6 +40,8 @@ from typing import Any, Callable, Iterable, TextIO
 DEFAULT_BASE_URL = "http://127.0.0.1:3122"
 DEFAULT_LIMIT = 3
 DEFAULT_TIMEOUT = 30.0
+DEFAULT_CONCURRENCY = 1
+MAX_CONCURRENCY = 32
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_QUERY_CHARS = 10_000
 CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -354,10 +363,226 @@ def build_opener() -> urllib.request.OpenerDirector:
         urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+def _set_tcp_nodelay(sock: socket.socket | None) -> None:
+    """Disable Nagle's algorithm to avoid 40 ms delayed-ACK stalls on keep-alive POSTs."""
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+class _NoDelayHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _set_tcp_nodelay(self.sock)
+
+
+class _NoDelayHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _set_tcp_nodelay(self.sock)
+
+
+def _is_connection_stale(conn: http.client.HTTPConnection) -> bool:
+    """Return True if an idle pooled socket is closed, errored, or has unread data."""
+    sock = conn.sock
+    if sock is None:
+        return True
+    try:
+        if hasattr(sock, "pending") and sock.pending() > 0:
+            return True
+        fd = sock.fileno()
+        if fd < 0:
+            return True
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+            return bool(poller.poll(0))
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        return bool(readable or errored)
+    except Exception:
+        return True
+
+
+def _close_quietly(conn: http.client.HTTPConnection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+class _HTTPConnectionPool:
+    """Thread-safe pool of stdlib http.client keep-alive connections.
+
+    Security invariants:
+    - Connects directly to (host, port), ignoring HTTP(S)_PROXY env vars.
+    - Never follows HTTP redirects (3xx raises ReplayError(kind="redirect_refused")).
+    - Uses default verified TLS context (ssl.create_default_context()) for HTTPS.
+    - Never reads HTTP 4xx/5xx error bodies or stores cookies.
+    - Enforces MAX_RESPONSE_BYTES and closes any oversized, errored, or dirty socket.
+    - Proactively discards stale idle sockets and retries once on a fresh socket
+      when a reused connection raises a stale-disconnect error (never retries
+      timeouts or fresh connections).
+    """
+
+    def __init__(self, max_size: int = DEFAULT_CONCURRENCY) -> None:
+        self._max_size = max(1, int(max_size))
+        self._pool: queue.LifoQueue[tuple[tuple[str, str, int], http.client.HTTPConnection]] = (
+            queue.LifoQueue(maxsize=self._max_size)
+        )
+        self._ssl_context: ssl.SSLContext | None = None
+        self._ssl_lock = threading.Lock()
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        ctx = self._ssl_context
+        if ctx is None:
+            with self._ssl_lock:
+                ctx = self._ssl_context
+                if ctx is None:
+                    ctx = ssl.create_default_context()
+                    self._ssl_context = ctx
+        return ctx
+
+    def _new_connection(
+        self, scheme: str, host: str, port: int, timeout: float
+    ) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return _NoDelayHTTPSConnection(
+                host, port, timeout=timeout, context=self._get_ssl_context()
+            )
+        return _NoDelayHTTPConnection(host, port, timeout=timeout)
+
+    def _acquire(
+        self, origin: tuple[str, str, int], timeout: float
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        scheme, host, port = origin
+        while True:
+            try:
+                pooled_origin, conn = self._pool.get_nowait()
+            except queue.Empty:
+                return self._new_connection(scheme, host, port, timeout), False
+            if pooled_origin != origin or _is_connection_stale(conn):
+                _close_quietly(conn)
+                continue
+            conn.timeout = timeout
+            try:
+                assert conn.sock is not None
+                conn.sock.settimeout(timeout)
+            except Exception:
+                _close_quietly(conn)
+                continue
+            return conn, True
+
+    def _release(
+        self, origin: tuple[str, str, int], conn: http.client.HTTPConnection
+    ) -> None:
+        try:
+            self._pool.put_nowait((origin, conn))
+        except queue.Full:
+            _close_quietly(conn)
+
+    def close(self) -> None:
+        while True:
+            try:
+                _origin, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            _close_quietly(conn)
+
+    def post(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        timeout: float,
+    ) -> bytes:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            raise ReplayError("hub agent request failed", kind="transport")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        origin = (scheme, host, port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        conn, reused = self._acquire(origin, timeout)
+        while True:
+            try:
+                conn.request("POST", target, body=body, headers=headers)
+                response = conn.getresponse()
+            except TimeoutError:
+                _close_quietly(conn)
+                raise ReplayError("hub agent request timed out", kind="timeout") from None
+            except _STALE_CONN_ERRORS:
+                _close_quietly(conn)
+                if reused:
+                    conn = self._new_connection(scheme, host, port, timeout)
+                    reused = False
+                    continue
+                raise ReplayError("hub agent request failed", kind="transport") from None
+            except (http.client.HTTPException, OSError):
+                _close_quietly(conn)
+                raise ReplayError("hub agent request failed", kind="transport") from None
+
+            status = response.status
+            if 300 <= status < 400:
+                _close_quietly(conn)
+                raise ReplayError("hub agent refused to follow a redirect",
+                                  kind="redirect_refused")
+            if status == 206:
+                _close_quietly(conn)
+                raise ReplayError("search coverage is incomplete", kind="partial_search")
+            if status >= 400:
+                # Deliberately do not read the error body: it may echo query/result text.
+                _close_quietly(conn)
+                raise ReplayError(f"hub agent returned HTTP {status}", kind=f"http_{status}")
+
+            try:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                reusable = (
+                    len(raw) <= MAX_RESPONSE_BYTES
+                    and not response.will_close
+                    and response.isclosed()
+                    and conn.sock is not None
+                )
+            except TimeoutError:
+                _close_quietly(conn)
+                raise ReplayError("hub agent request timed out", kind="timeout") from None
+            except (http.client.HTTPException, OSError):
+                _close_quietly(conn)
+                raise ReplayError("hub agent request failed", kind="transport") from None
+
+            if len(raw) > MAX_RESPONSE_BYTES:
+                _close_quietly(conn)
+                raise ReplayError("hub agent response is too large", kind="invalid_response")
+
+            if reusable:
+                self._release(origin, conn)
+            else:
+                _close_quietly(conn)
+            return raw
+
+
 def search_knowledge(endpoint_url: str, token: str | None, query: str, *,
                      limit: int = DEFAULT_LIMIT, min_score: float | None = None,
                      timeout: float = DEFAULT_TIMEOUT,
-                     opener: Any | None = None) -> FetchResult:
+                     opener: Any | None = None,
+                     pool: _HTTPConnectionPool | None = None) -> FetchResult:
     """POST one search request and return parsed refs, latency, context bytes.
 
     Raises ReplayError with a report-safe ``kind``; response bodies are
@@ -378,36 +603,48 @@ def search_knowledge(endpoint_url: str, token: str | None, query: str, *,
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(endpoint_url, data=body, headers=headers, method="POST")
-    active_opener = opener if opener is not None else build_opener()
 
     def elapsed_ms() -> float:
         return round((time.perf_counter() - started) * 1000, 3)
 
     started = time.perf_counter()
-    try:
-        with active_opener.open(request, timeout=timeout) as response:
-            if getattr(response, "status", None) == 206:
-                raise ReplayError("search coverage is incomplete", kind="partial_search")
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-    except ReplayError as exc:
-        if exc.latency_ms is None:
-            exc.latency_ms = elapsed_ms()
-        raise
-    except urllib.error.HTTPError as exc:
-        # Deliberately do not read exc.body: it may echo query/result text.
-        raise ReplayError(f"hub agent returned HTTP {exc.code}",
-                          kind=f"http_{exc.code}", latency_ms=elapsed_ms()) from None
-    except TimeoutError:
-        raise ReplayError("hub agent request timed out", kind="timeout",
-                          latency_ms=elapsed_ms()) from None
-    except urllib.error.URLError as exc:
-        kind = "timeout" if isinstance(exc.reason, TimeoutError) else "transport"
-        raise ReplayError("hub agent request failed", kind=kind,
-                          latency_ms=elapsed_ms()) from None
-    except OSError:
-        raise ReplayError("hub agent request failed", kind="transport",
-                          latency_ms=elapsed_ms()) from None
+    if opener is not None:
+        request = urllib.request.Request(endpoint_url, data=body, headers=headers, method="POST")
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                if getattr(response, "status", None) == 206:
+                    raise ReplayError("search coverage is incomplete", kind="partial_search")
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except ReplayError as exc:
+            if exc.latency_ms is None:
+                exc.latency_ms = elapsed_ms()
+            raise
+        except urllib.error.HTTPError as exc:
+            # Deliberately do not read exc.body: it may echo query/result text.
+            raise ReplayError(f"hub agent returned HTTP {exc.code}",
+                              kind=f"http_{exc.code}", latency_ms=elapsed_ms()) from None
+        except TimeoutError:
+            raise ReplayError("hub agent request timed out", kind="timeout",
+                              latency_ms=elapsed_ms()) from None
+        except urllib.error.URLError as exc:
+            kind = "timeout" if isinstance(exc.reason, TimeoutError) else "transport"
+            raise ReplayError("hub agent request failed", kind=kind,
+                              latency_ms=elapsed_ms()) from None
+        except OSError:
+            raise ReplayError("hub agent request failed", kind="transport",
+                              latency_ms=elapsed_ms()) from None
+    else:
+        owned_pool = pool is None
+        active_pool = _HTTPConnectionPool(max_size=1) if owned_pool else pool
+        try:
+            raw = active_pool.post(endpoint_url, headers, body, timeout)
+        except ReplayError as exc:
+            if exc.latency_ms is None:
+                exc.latency_ms = elapsed_ms()
+            raise
+        finally:
+            if owned_pool:
+                active_pool.close()
 
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ReplayError("hub agent response is too large", kind="invalid_response",
@@ -505,23 +742,30 @@ def _error_case(case: Case, kind: str, latency_ms: float | None) -> dict[str, An
     }
 
 
+def _evaluate_one(case: Case, fetch: Callable[[str], FetchResult]) -> dict[str, Any]:
+    try:
+        fetched = fetch(case.query)
+    except ReplayError as exc:
+        return _error_case(case, exc.kind, exc.latency_ms)
+    except TimeoutError:
+        return _error_case(case, "timeout", None)
+    except OSError:
+        return _error_case(case, "transport", None)
+    return _score_case(case, fetched)
+
+
 def evaluate_cases(cases: list[Case], fetch: Callable[[str], FetchResult],
-                   *, limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
+                   *, limit: int = DEFAULT_LIMIT,
+                   concurrency: int = DEFAULT_CONCURRENCY) -> dict[str, Any]:
     """Run *fetch(query)* per case and build the aggregate+per-case report."""
-    per_case: list[dict[str, Any]] = []
-    for case in cases:
-        try:
-            fetched = fetch(case.query)
-        except ReplayError as exc:
-            per_case.append(_error_case(case, exc.kind, exc.latency_ms))
-            continue
-        except TimeoutError:
-            per_case.append(_error_case(case, "timeout", None))
-            continue
-        except OSError:
-            per_case.append(_error_case(case, "transport", None))
-            continue
-        per_case.append(_score_case(case, fetched))
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        raise ReplayError("concurrency must be a positive integer", kind="invalid_argument")
+    if concurrency == 1 or len(cases) <= 1:
+        per_case = [_evaluate_one(case, fetch) for case in cases]
+    else:
+        workers = min(concurrency, len(cases))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            per_case = list(executor.map(lambda case: _evaluate_one(case, fetch), cases))
     return build_report(per_case, limit=limit)
 
 
@@ -651,6 +895,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="optional minimum score cutoff between 0.0 and 1.0")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"per-request timeout in seconds (default: {DEFAULT_TIMEOUT:g})")
+    parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
+                        help=f"concurrent requests (1-{MAX_CONCURRENCY}, "
+                             f"default: {DEFAULT_CONCURRENCY})")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--output", "-o", default=None,
                         help="write the report to this file instead of stdout")
@@ -666,6 +913,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--min-score must be between 0.0 and 1.0")
     if not 0 < args.timeout <= 300:
         parser.error("--timeout must be greater than 0 and at most 300 seconds")
+    if not 1 <= args.concurrency <= MAX_CONCURRENCY:
+        parser.error(f"--concurrency must be between 1 and {MAX_CONCURRENCY}")
 
     token = os.environ.get("HUB_AGENT_TOKEN", "")
     if token and any(char.isspace() for char in token):
@@ -687,14 +936,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"hub-replay: cannot read cases: {exc.strerror or 'read error'}", file=sys.stderr)
         return 2
 
-    opener = build_opener()
+    pool = _HTTPConnectionPool(max_size=args.concurrency)
 
     def fetch(query: str) -> FetchResult:
         return search_knowledge(endpoint_url, token or None, query,
                                 limit=args.limit, min_score=args.min_score,
-                                timeout=args.timeout, opener=opener)
+                                timeout=args.timeout, pool=pool)
 
-    report = evaluate_cases(cases, fetch, limit=args.limit)
+    try:
+        report = evaluate_cases(cases, fetch, limit=args.limit,
+                                concurrency=args.concurrency)
+    finally:
+        pool.close()
 
     text = (json.dumps(report, indent=2, sort_keys=True) if args.format == "json"
             else render_markdown(report))

@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -533,3 +534,396 @@ def test_incomplete_cli_responses_do_not_score_or_disclose_results(stub_server, 
     assert "4 unknown" in markdown and "unknown:failed_search" in markdown
     assert "unknown:partial_search" in markdown
     assert SECRET_TEXT not in markdown and SECRET_QUERY not in markdown
+
+
+# --------------------------------------------------------------------------
+# Keep-alive connection pooling and bounded concurrency
+# --------------------------------------------------------------------------
+
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def log_message(self, *args):  # keep test output clean
+        pass
+
+    def _send_json(self, code, obj, *, extra_headers=None):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.target_hits += 1
+        self._send_json(200, {"results": [{"category": "agent", "id": 123}]})
+
+    def do_POST(self):
+        with self.server.lock:
+            self.server.in_flight += 1
+            if self.server.in_flight > self.server.max_in_flight:
+                self.server.max_in_flight = self.server.in_flight
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            body = json.loads(raw) if raw else None
+            with self.server.lock:
+                self.server.requests.append({
+                    "path": self.path,
+                    "authorization": self.headers.get("Authorization"),
+                    "body": body,
+                })
+                mode = self.server.next_modes.pop(0) if self.server.next_modes else self.server.mode
+                delay_s = self.server.delay_s
+
+            if delay_s > 0:
+                time.sleep(delay_s)
+
+            if mode == "drop_before":
+                self.close_connection = True
+                return
+            if mode == "timeout":
+                time.sleep(self.server.timeout_delay_s)
+                self._send_json(200, {"results": [{"category": "agent", "id": 123}]})
+                return
+            if mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self.wfile.flush()
+                return
+            if mode == "http500":
+                self._send_json(500, {"detail": SECRET_TEXT})
+                return
+            if mode == "http206":
+                self._send_json(206, {"results": [{"category": "agent", "id": 123}]})
+                return
+            if mode == "oversized":
+                self._send_json(200, {"results": [{"category": "agent", "id": 123, "pad": "x" * 512}]})
+                return
+            if mode == "close_header":
+                self.close_connection = True
+                self._send_json(
+                    200,
+                    {"results": [{"category": "agent", "id": 123}]},
+                    extra_headers={"Connection": "close"},
+                )
+                return
+            if mode == "drop_after":
+                self._send_json(200, {"results": [{"category": "agent", "id": 123}]})
+                self.close_connection = True
+                return
+
+            query = ((body or {}).get("args") or {}).get("query", "")
+            # Allow per-case deterministic id matching when query is "q:<id>"
+            if query.startswith("q:"):
+                item_id = query.split(":", 1)[1]
+                # Vary latency slightly in reverse order to scramble completion order under concurrency.
+                if self.server.reverse_delay_s > 0 and item_id.isdigit():
+                    time.sleep(max(0, 20 - int(item_id)) * self.server.reverse_delay_s)
+                self._send_json(200, {"results": [{"category": "agent", "id": item_id}]})
+            else:
+                self._send_json(200, {"results": [{"category": "agent", "id": 123}]})
+        finally:
+            with self.server.lock:
+                self.server.in_flight -= 1
+
+    def finish(self):
+        super().finish()
+        with self.server.lock:
+            self.server.closed_count += 1
+            self.server.closed_cond.notify_all()
+
+
+class KeepAliveServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, server_address, handler_class):
+        self.lock = threading.Lock()
+        self.closed_cond = threading.Condition(self.lock)
+        self.connection_count = 0
+        self.closed_count = 0
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.target_hits = 0
+        self.requests = []
+        self.mode = "ok"
+        self.next_modes = []
+        self.delay_s = 0.0
+        self.reverse_delay_s = 0.0
+        self.timeout_delay_s = 0.3
+        super().__init__(server_address, handler_class)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        with self.lock:
+            self.connection_count += 1
+        return sock, addr
+
+    def wait_closed(self, expected_count, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        with self.closed_cond:
+            while self.closed_count < expected_count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.closed_cond.wait(remaining)
+            return True
+
+
+@pytest.fixture()
+def keep_alive_server():
+    server = KeepAliveServer(("127.0.0.1", 0), KeepAliveHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def test_keep_alive_reuses_single_connection_for_20_sequential_cases(
+    keep_alive_server, tmp_path, capsys
+):
+    rows = [
+        {"case_id": f"c{i:02d}", "query": f"q:{i}", "expected_ids": [f"agent:{i}"]}
+        for i in range(1, 21)
+    ]
+    cases = write_cases(tmp_path, rows)
+    rc = hub.main([str(cases), "--url", stub_url(keep_alive_server), "--format", "json"])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["cases"] == 20
+    assert report["hits"] == 20
+    assert [row["case_id"] for row in report["per_case"]] == [r["case_id"] for r in rows]
+    assert keep_alive_server.connection_count == 1
+    assert len(keep_alive_server.requests) == 20
+
+
+def test_keep_alive_connection_close_header_opens_fresh_connections(
+    keep_alive_server, tmp_path, capsys
+):
+    keep_alive_server.mode = "close_header"
+    rows = [
+        {"case_id": f"c{i:02d}", "query": f"q:{i}", "expected_ids": ["agent:123"]}
+        for i in range(5)
+    ]
+    cases = write_cases(tmp_path, rows)
+    rc = hub.main([str(cases), "--url", stub_url(keep_alive_server), "--format", "json"])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["hits"] == 5
+    assert keep_alive_server.connection_count == 5
+
+
+def test_keep_alive_recovers_from_stale_idle_socket(keep_alive_server):
+    endpoint = hub.resolve_endpoint_url(stub_url(keep_alive_server))
+    pool = hub._HTTPConnectionPool(max_size=1)
+    try:
+        keep_alive_server.next_modes = ["drop_after", "ok"]
+        first = hub.search_knowledge(endpoint, SECRET_TOKEN, "first", pool=pool)
+        assert [r.label() for r in first.results] == ["agent:123"]
+        assert keep_alive_server.connection_count == 1
+        assert keep_alive_server.wait_closed(1)
+
+        second = hub.search_knowledge(endpoint, SECRET_TOKEN, "second", pool=pool)
+        assert [r.label() for r in second.results] == ["agent:123"]
+        assert keep_alive_server.connection_count == 2
+    finally:
+        pool.close()
+
+
+def test_keep_alive_retries_once_on_reused_stale_disconnect_only(keep_alive_server):
+    endpoint = hub.resolve_endpoint_url(stub_url(keep_alive_server))
+    pool = hub._HTTPConnectionPool(max_size=1)
+    try:
+        # Warm up a persistent connection.
+        keep_alive_server.next_modes = ["ok", "drop_before", "ok"]
+        assert hub.search_knowledge(endpoint, None, "warmup", pool=pool).results
+        assert keep_alive_server.connection_count == 1
+
+        # Reused socket drops mid-request -> retried once on a fresh socket and succeeds.
+        res = hub.search_knowledge(endpoint, None, "after-drop", pool=pool)
+        assert [r.label() for r in res.results] == ["agent:123"]
+        assert keep_alive_server.connection_count == 2
+        assert len(keep_alive_server.requests) == 3
+
+        # Timeout on reused socket -> must NOT retry.
+        keep_alive_server.next_modes = ["timeout"]
+        keep_alive_server.timeout_delay_s = 0.25
+        with pytest.raises(hub.ReplayError) as exc_timeout:
+            hub.search_knowledge(endpoint, None, "slow", timeout=0.05, pool=pool)
+        assert exc_timeout.value.kind == "timeout"
+        assert exc_timeout.value.latency_ms is not None
+        assert keep_alive_server.connection_count == 2
+        assert len(keep_alive_server.requests) == 4
+    finally:
+        pool.close()
+
+    # Fresh connection drop -> must NOT retry.
+    fresh_pool = hub._HTTPConnectionPool(max_size=1)
+    try:
+        before_conns = keep_alive_server.connection_count
+        before_reqs = len(keep_alive_server.requests)
+        keep_alive_server.next_modes = ["drop_before", "ok"]
+        with pytest.raises(hub.ReplayError) as exc_fresh:
+            hub.search_knowledge(endpoint, None, "fresh-drop", pool=fresh_pool)
+        assert exc_fresh.value.kind == "transport"
+        assert keep_alive_server.connection_count == before_conns + 1
+        assert len(keep_alive_server.requests) == before_reqs + 1
+    finally:
+        fresh_pool.close()
+
+
+def test_keep_alive_redirect_http500_http206_and_oversized_close_socket(
+    keep_alive_server, monkeypatch
+):
+    endpoint = hub.resolve_endpoint_url(stub_url(keep_alive_server))
+    pool = hub._HTTPConnectionPool(max_size=1)
+    try:
+        # Warm up 1 connection.
+        assert hub.search_knowledge(endpoint, SECRET_TOKEN, "warm", pool=pool).results
+        assert keep_alive_server.connection_count == 1
+
+        # 302 redirect refused and socket closed.
+        keep_alive_server.next_modes = ["redirect"]
+        with pytest.raises(hub.ReplayError) as exc_redir:
+            hub.search_knowledge(endpoint, SECRET_TOKEN, SECRET_QUERY, pool=pool)
+        assert exc_redir.value.kind == "redirect_refused"
+        assert keep_alive_server.target_hits == 0
+
+        # Next request opens a fresh connection (proving redirect socket was not pooled).
+        assert hub.search_knowledge(endpoint, SECRET_TOKEN, "ok1", pool=pool).results
+        assert keep_alive_server.connection_count == 2
+
+        # HTTP 500 does not read/leak body and closes socket.
+        keep_alive_server.next_modes = ["http500"]
+        with pytest.raises(hub.ReplayError) as exc_500:
+            hub.search_knowledge(endpoint, SECRET_TOKEN, SECRET_QUERY, pool=pool)
+        assert exc_500.value.kind == "http_500"
+        assert SECRET_TEXT not in str(exc_500.value)
+        assert SECRET_TOKEN not in str(exc_500.value)
+
+        assert hub.search_knowledge(endpoint, SECRET_TOKEN, "ok2", pool=pool).results
+        assert keep_alive_server.connection_count == 3
+
+        # HTTP 206 maps to partial_search and closes socket.
+        keep_alive_server.next_modes = ["http206"]
+        with pytest.raises(hub.ReplayError) as exc_206:
+            hub.search_knowledge(endpoint, SECRET_TOKEN, SECRET_QUERY, pool=pool)
+        assert exc_206.value.kind == "partial_search"
+
+        assert hub.search_knowledge(endpoint, SECRET_TOKEN, "ok3", pool=pool).results
+        assert keep_alive_server.connection_count == 4
+
+        # Oversized response is rejected and socket is closed so next request succeeds cleanly.
+        monkeypatch.setattr(hub, "MAX_RESPONSE_BYTES", 128)
+        keep_alive_server.next_modes = ["oversized"]
+        with pytest.raises(hub.ReplayError) as exc_big:
+            hub.search_knowledge(endpoint, SECRET_TOKEN, SECRET_QUERY, pool=pool)
+        assert exc_big.value.kind == "invalid_response"
+
+        assert hub.search_knowledge(endpoint, SECRET_TOKEN, "ok4", pool=pool).results
+        assert keep_alive_server.connection_count == 5
+    finally:
+        pool.close()
+
+
+def test_keep_alive_ignores_proxy_env_and_supports_custom_opener(
+    keep_alive_server, monkeypatch
+):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    endpoint = hub.resolve_endpoint_url(stub_url(keep_alive_server))
+
+    pool = hub._HTTPConnectionPool(max_size=1)
+    try:
+        res = hub.search_knowledge(endpoint, SECRET_TOKEN, "direct", pool=pool)
+        assert [r.label() for r in res.results] == ["agent:123"]
+        assert keep_alive_server.connection_count == 1
+    finally:
+        pool.close()
+
+    # Custom opener path remains supported.
+    opener = hub.build_opener()
+    res_opener = hub.search_knowledge(endpoint, SECRET_TOKEN, "via-opener", opener=opener)
+    assert [r.label() for r in res_opener.results] == ["agent:123"]
+
+
+def test_concurrent_evaluation_bounds_inflight_and_preserves_order(
+    keep_alive_server, tmp_path, capsys
+):
+    keep_alive_server.delay_s = 0.02
+    keep_alive_server.reverse_delay_s = 0.002
+    rows = [
+        {"case_id": f"case-{i:02d}", "query": f"q:{i}", "expected_ids": [f"agent:{i}"]}
+        for i in range(1, 17)
+    ]
+    cases = write_cases(tmp_path, rows)
+    rc = hub.main([
+        str(cases),
+        "--url", stub_url(keep_alive_server),
+        "--concurrency", "4",
+        "--format", "json",
+    ])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["cases"] == 16
+    assert report["hits"] == 16
+    assert [row["case_id"] for row in report["per_case"]] == [r["case_id"] for r in rows]
+    assert [row["retrieved_ids"] for row in report["per_case"]] == [[f"agent:{i}"] for i in range(1, 17)]
+    assert 2 <= keep_alive_server.max_in_flight <= 4
+    assert 1 <= keep_alive_server.connection_count <= 4
+
+
+def test_evaluate_cases_handles_errors_identically_under_concurrency():
+    cases = load(
+        {"case_id": "ok", "query": "ok", "expected_ids": [1]},
+        {"case_id": "replay_err", "query": "replay_err", "expected_ids": [2]},
+        {"case_id": "timeout_err", "query": "timeout_err", "expected_ids": [3]},
+        {"case_id": "os_err", "query": "os_err", "expected_ids": [4]},
+    )
+
+    def fetch(query):
+        if query == "replay_err":
+            raise hub.ReplayError("boom", kind="http_502", latency_ms=12.5)
+        if query == "timeout_err":
+            raise TimeoutError("timed out")
+        if query == "os_err":
+            raise OSError("reset")
+        return hub.FetchResult(
+            results=(hub.MemoryRef("agent", "1"),),
+            latency_ms=5.0,
+            context_bytes=20,
+        )
+
+    seq = hub.evaluate_cases(cases, fetch, concurrency=1)
+    par = hub.evaluate_cases(cases, fetch, concurrency=4)
+    assert par == seq
+    assert [r["case_id"] for r in par["per_case"]] == ["ok", "replay_err", "timeout_err", "os_err"]
+    assert [r["error_kind"] for r in par["per_case"]] == [None, "http_502", "timeout", "transport"]
+
+    for bad_concurrency in (0, -1, True):
+        with pytest.raises(hub.ReplayError, match="concurrency"):
+            hub.evaluate_cases(cases, fetch, concurrency=bad_concurrency)
+
+
+def test_cli_concurrency_validation(tmp_path, monkeypatch, capsys):
+    cases = write_cases(tmp_path, [
+        {"case_id": "c1", "query": "q", "expected_ids": [1]},
+    ])
+    monkeypatch.setenv("HUB_AGENT_URL", "http://127.0.0.1:3122")
+    for bad in ("0", "-1", "33", "abc"):
+        with pytest.raises(SystemExit) as excinfo:
+            hub.main([str(cases), "--concurrency", bad])
+        assert excinfo.value.code == 2
+        capsys.readouterr()
+
