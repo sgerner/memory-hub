@@ -293,6 +293,17 @@ def _fts_match_query(terms) -> str:
     return " OR ".join(f'"{term}"' for term in sorted(terms))
 
 
+def _fts_prefix_query(query: str) -> str | None:
+    if "%" in query:
+        return None
+    tokens = _norm(query).split()
+    if not tokens:
+        return None
+    parts = [f'"{token}"' for token in tokens[:-1]]
+    parts.append(f'"{tokens[-1]}"*')
+    return " AND ".join(parts)
+
+
 _PLAN_FTS_QUERY = _fts_match_query(_OPPORTUNITY_PLAN_TERMS)
 
 
@@ -895,6 +906,12 @@ def run(path, actor, action, args):
                 query = args["query"]
                 if not isinstance(query, str):
                     raise ValueError("query must be a string")
+                fts_query = _fts_prefix_query(query)
+                if fts_query:
+                    clauses.append(
+                        "rowid IN (SELECT rowid FROM sources_fts WHERE sources_fts MATCH ?)"
+                    )
+                    params.append(fts_query)
                 clauses.append("(lower(title) LIKE ? OR lower(text) LIKE ?)")
                 params.extend([f"%{query.casefold()}%", f"%{query.casefold()}%"])
             if args.get("since"):

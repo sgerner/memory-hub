@@ -1345,4 +1345,175 @@ def test_run_ingest_batch_items_is_atomic_and_idempotent(tmp_path):
         )
 
 
+def test_sources_query_fts_prefilter_edge_cases_and_filters(tmp_path):
+    path = tmp_path / "atlas_sources_fts.sqlite"
+    items = [
+        {
+            "category": "documents",
+            "id": "s1",
+            "title": "Alpha_v1 migration plan",
+            "text": "Quarterly budget review and reporting automation.",
+            "occurred_at": "2026-03-01T10:00:00Z",
+            "people": ["Riley"],
+            "projects": ["Atlas"],
+        },
+        {
+            "category": "emails",
+            "id": "s2",
+            "title": "Boolean operators note",
+            "text": "Not or and near tokens work safely --- every time.",
+            "occurred_at": "2026-03-02T10:00:00Z",
+            "people": ["Morgan"],
+            "projects": ["Atlas"],
+        },
+        {
+            "category": "emails",
+            "id": "s3",
+            "title": "Migration follow-up",
+            "text": "Discount 50% off for alpha_v1 rollout.",
+            "occurred_at": "2026-03-03T10:00:00Z",
+            "people": ["Riley"],
+            "projects": ["Beta"],
+        },
+    ]
+    atlas.run(path, "one", "ingest", {"items": items})
+
+    def ids(args):
+        return [item["id"] for item in atlas.run(path, "one", "sources", args)["items"]]
+
+    # Single-word match (case-insensitive)
+    assert ids({"query": "Automation"}) == ["s1"]
+    # Multi-word match (order/exactness enforced by LIKE after FTS prefilter)
+    assert ids({"query": "migration plan"}) == ["s1"]
+    assert ids({"query": "plan migration"}) == []
+    # Prefix match on single and final token
+    assert ids({"query": "migrat"}) == ["s3", "s1"]
+    assert ids({"query": "reporting autom"}) == ["s1"]
+    # FTS5 reserved keywords are quoted and never parsed as operators
+    assert ids({"query": "and"}) == ["s2", "s1"]
+    assert ids({"query": "or"}) == ["s2"]
+    assert ids({"query": "not"}) == ["s2"]
+    assert ids({"query": "near"}) == ["s2"]
+    assert ids({"query": "not or and near"}) == ["s2"]
+    # Underscore tokens (unicode61 tokenchars '_')
+    assert ids({"query": "alpha_v1"}) == ["s3", "s1"]
+    assert ids({"query": "alpha_v"}) == ["s3", "s1"]
+    # Punctuation-only query falls back to LIKE without FTS5 syntax error
+    assert ids({"query": "---"}) == ["s2"]
+    assert ids({"query": "   "}) == []
+    # %-wildcard query skips FTS5 and falls back to LIKE
+    assert ids({"query": "50% off"}) == ["s3"]
+    assert ids({"query": "quarterly%automation"}) == ["s1"]
+    # Combined category and person filters with query
+    assert ids({"query": "alpha_v1", "category": "documents"}) == ["s1"]
+    assert ids({"query": "alpha_v1", "category": "emails"}) == ["s3"]
+    assert ids({"query": "migrat", "person": "Riley"}) == ["s3", "s1"]
+    assert ids({"query": "migrat", "person": "Morgan"}) == []
+    assert ids({"query": "alpha_v1", "category": "emails", "person": "Riley"}) == ["s3"]
+
+
+def test_sources_query_uses_fts_without_table_scans(tmp_path, monkeypatch):
+    import sqlite3
+
+    path = tmp_path / "atlas_sources_plan.sqlite"
+    atlas.run(
+        path,
+        "one",
+        "ingest",
+        {
+            "items": [
+                {
+                    "category": "documents",
+                    "id": "s1",
+                    "title": "Atlas migration plan",
+                    "text": "Need automation for reporting.",
+                    "url": "https://example.test/s1",
+                    "occurred_at": "2026-03-01T10:00:00Z",
+                    "people": ["Riley"],
+                    "projects": ["Atlas"],
+                },
+                {
+                    "category": "emails",
+                    "id": "s2",
+                    "title": "Weekly sync",
+                    "text": "General status --- no special keywords.",
+                    "occurred_at": "2026-03-02T10:00:00Z",
+                    "people": ["Morgan"],
+                    "projects": ["Beta"],
+                },
+            ]
+        },
+    )
+
+    with sqlite3.connect(path) as db:
+        sql_cases = [
+            (
+                "SELECT category,id,title,text,url,occurred_at,ingested_by FROM sources "
+                "WHERE rowid IN (SELECT rowid FROM sources_fts WHERE sources_fts MATCH ?) "
+                "AND (lower(title) LIKE ? OR lower(text) LIKE ?) "
+                "ORDER BY occurred_at DESC,category,id LIMIT ?",
+                ('"atlas" AND "migrat"*', "%atlas migrat%", "%atlas migrat%", 50),
+            ),
+            (
+                "SELECT category,id,title,text,url,occurred_at,ingested_by FROM sources "
+                "WHERE category=? "
+                "AND rowid IN (SELECT rowid FROM sources_fts WHERE sources_fts MATCH ?) "
+                "AND (lower(title) LIKE ? OR lower(text) LIKE ?) "
+                "ORDER BY occurred_at DESC,category,id LIMIT ?",
+                ("documents", '"atlas"*', "%atlas%", "%atlas%", 50),
+            ),
+        ]
+        for phase in ("pre-analyze", "post-analyze"):
+            if phase == "post-analyze":
+                db.executemany(
+                    "INSERT INTO sources(category,id,title,text,url,occurred_at,ingested_by,ingested_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    [
+                        (
+                            "documents" if i % 2 == 0 else "emails",
+                            f"filler-{i}",
+                            f"Routine update {i}",
+                            "Standard weekly status note.",
+                            None,
+                            f"2026-01-{(i % 28) + 1:02d}T00:00:00+00:00",
+                            "one",
+                            "2026-01-01T00:00:00+00:00",
+                        )
+                        for i in range(100)
+                    ],
+                )
+                db.execute("ANALYZE")
+            for sql, params in sql_cases:
+                plan = [
+                    row[3]
+                    for row in db.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+                ]
+                joined = " | ".join(plan)
+                assert "SCAN sources " not in joined and not joined.startswith(
+                    "SCAN sources"
+                ), f"{phase}: {joined}"
+                assert "sources_fts VIRTUAL TABLE INDEX" in joined, f"{phase}: {joined}"
+
+    # Traced live execution confirms sources_fts prefilter is used for text queries
+    res, selects, ddl = _trace_run(
+        monkeypatch, path, "one", "sources", {"query": "Atlas migrat"}
+    )
+    assert ddl == []
+    assert [item["id"] for item in res["items"]] == ["s1"]
+    assert any("sources_fts MATCH" in sql for sql in selects), selects
+    assert res["items"][0]["url"] == "https://example.test/s1"
+    assert res["items"][0]["people"] == ["Riley"]
+    assert res["items"][0]["projects"] == ["Atlas"]
+
+    # Punctuation-only and %-wildcard queries fall back safely without sources_fts MATCH
+    for fallback_query, expected_ids in (("---", ["s2"]), ("atlas%plan", ["s1"])):
+        res, selects, ddl = _trace_run(
+            monkeypatch, path, "one", "sources", {"query": fallback_query}
+        )
+        assert ddl == []
+        assert [item["id"] for item in res["items"]] == expected_ids
+        assert not any("sources_fts MATCH" in sql for sql in selects), selects
+
+
+
 
