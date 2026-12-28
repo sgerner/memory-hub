@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -114,7 +116,11 @@ def test_prune_archives_matches_and_continues_after_a_failed_update():
     failed = MagicMock()
     failed.raise_for_status.side_effect = requests.HTTPError()
     session = MagicMock()
-    session.post.side_effect = [failed, MagicMock()]
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        return failed if json["id"] == "3" else MagicMock()
+
+    session.post.side_effect = fake_post
     with (
         patch.object(
             worker,
@@ -124,8 +130,12 @@ def test_prune_archives_matches_and_continues_after_a_failed_update():
         patch.object(worker, "http_session", session),
     ):
         assert worker.prune_status_notes() == 1
-    assert [call.kwargs["json"]["id"] for call in session.post.call_args_list] == ["3", "2"]
-    assert session.post.call_args.kwargs["json"]["metadata"]["lifecycle_status"] == "archived"
+    assert {call.kwargs["json"]["id"] for call in session.post.call_args_list} == {"3", "2"}
+    assert len(session.post.call_args_list) == 2
+    assert all(
+        call.kwargs["json"]["metadata"]["lifecycle_status"] == "archived"
+        for call in session.post.call_args_list
+    )
 
 
 def test_worker_prunes_once_a_day_and_retries_after_an_outage():
@@ -205,17 +215,29 @@ def test_prune_pages_past_the_notes_it_archives_without_skipping_any(monkeypatch
     session = MagicMock()
     session.get.side_effect = _fake_memorex_get(store, get_calls)
     archived_ids = []
+    lock = threading.Lock()
 
     def fake_post(url, json=None, headers=None, timeout=30):
-        archived_ids.append(int(json["id"]))
-        store[int(json["id"]) - 1]["metadata"].update(json["metadata"])
+        with lock:
+            archived_ids.append(int(json["id"]))
+            store[int(json["id"]) - 1]["metadata"].update(json["metadata"])
         return _mock_response(200, {"success": True})
 
     session.post.side_effect = fake_post
     with patch.object(worker, "http_session", session):
         assert worker.prune_status_notes() == 5
 
-    assert archived_ids == [5, 4, 3, 2, 1]
+    assert len(archived_ids) == 5
+    assert set(archived_ids) == {1, 2, 3, 4, 5}
+    assert set(archived_ids[:2]) == {4, 5}
+    assert set(archived_ids[2:4]) == {2, 3}
+    assert archived_ids[4:] == [1]
+    codex_scan_cursors = [
+        params.get("before_id")
+        for params in get_calls
+        if params.get("source") == "codex-hook" and "ids" not in params
+    ]
+    assert codex_scan_cursors == [None, 4, 2]
 
 
 def test_prune_stops_before_archiving_when_documents_cannot_be_loaded():
@@ -291,3 +313,120 @@ def test_two_phase_prune_matches_is_status_report_including_long_late_lesson_not
     assert archived_ids == expected_archived
     # Long late-lesson note (101) was fetched untruncated and NOT archived.
     assert 101 not in archived_ids
+
+
+def test_prune_status_notes_enforces_concurrency_cap():
+    cap = 4
+    old = str(time.time() - 30 * 86400)
+    store = [note(id=i, created_at=old) for i in range(1, 21)]
+    get_calls = []
+    in_flight = 0
+    max_in_flight = 0
+    completed = []
+    lock = threading.Lock()
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        assert url.endswith("/update")
+        with lock:
+            in_flight += 1
+            if in_flight > max_in_flight:
+                max_in_flight = in_flight
+        time.sleep(0.03)
+        with lock:
+            in_flight -= 1
+            completed.append(int(json["id"]))
+        return _mock_response(200, {"success": True})
+
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, get_calls)
+    session.post.side_effect = fake_post
+
+    with patch.object(worker, "http_session", session):
+        archived = worker.prune_status_notes(concurrency=cap)
+
+    assert archived == 20
+    assert set(completed) == set(range(1, 21))
+    assert 1 < max_in_flight <= cap
+
+
+def test_prune_status_notes_respects_configured_concurrency_cap(monkeypatch):
+    cap = 3
+    monkeypatch.setattr(worker, "REFLECTION_UPDATE_CONCURRENCY", cap)
+    old = str(time.time() - 30 * 86400)
+    store = [note(id=i, created_at=old) for i in range(1, 13)]
+    get_calls = []
+    in_flight = 0
+    max_in_flight = 0
+    completed = []
+    lock = threading.Lock()
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        nonlocal in_flight, max_in_flight
+        assert url.endswith("/update")
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        time.sleep(0.025)
+        with lock:
+            in_flight -= 1
+            completed.append(int(json["id"]))
+        return _mock_response(200, {"success": True})
+
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, get_calls)
+    session.post.side_effect = fake_post
+
+    with patch.object(worker, "http_session", session):
+        archived = worker.prune_status_notes()
+
+    assert archived == 12
+    assert set(completed) == set(range(1, 13))
+    assert 1 < max_in_flight <= cap
+
+
+def test_prune_status_notes_isolates_concurrent_failures_and_logs_warnings(caplog):
+    old = str(time.time() - 30 * 86400)
+    store = [note(id=i, created_at=old) for i in range(1, 11)]
+    get_calls = []
+    attempted = []
+    payloads = {}
+    lock = threading.Lock()
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        row_id = int(json["id"])
+        with lock:
+            attempted.append(row_id)
+            payloads[row_id] = json
+        if row_id == 2:
+            return _mock_response(503, {"detail": "service unavailable"})
+        if row_id == 5:
+            raise requests.ConnectionError("transient reset")
+        if row_id == 8:
+            raise requests.Timeout("timed out")
+        return _mock_response(200, {"success": True})
+
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, get_calls)
+    session.post.side_effect = fake_post
+
+    with (
+        patch.object(worker, "http_session", session),
+        caplog.at_level(logging.WARNING, logger=worker.logger.name),
+    ):
+        archived = worker.prune_status_notes(concurrency=4)
+
+    assert set(attempted) == set(range(1, 11))
+    assert archived == 7
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("Could not archive memory 2: HTTPError" in msg for msg in warning_messages)
+    assert any("Could not archive memory 5: ConnectionError" in msg for msg in warning_messages)
+    assert any("Could not archive memory 8: Timeout" in msg for msg in warning_messages)
+    for row_id in range(1, 11):
+        meta = payloads[row_id]["metadata"]
+        assert payloads[row_id]["category"] == "agent"
+        assert meta["lifecycle_status"] == "archived"
+        assert meta["archived_at"]
+        assert meta["archive_reason"] == "Automatic note that only reports finished work"
+        assert meta["archived_by"] == "memory-pruner"
+        assert meta["modified_by"] == "memory-pruner"

@@ -402,8 +402,35 @@ async def reflection_pass(complete=None):
     candidate_before_id = next_before_id
 
 
-def prune_status_notes():
+def archive_status_note(memory_id, session=None):
+    active_session = session or get_http_session()
+    try:
+        active_session.post(
+            f"{AGENTMEMORY_URL}/update",
+            json={
+                "id": str(memory_id),
+                "category": "agent",
+                "metadata": {
+                    "lifecycle_status": "archived",
+                    "archived_at": datetime.now(timezone.utc).isoformat(),
+                    "archive_reason": "Automatic note that only reports finished work",
+                    "archived_by": "memory-pruner",
+                    "modified_by": "memory-pruner",
+                },
+            },
+            headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
+            timeout=30,
+        ).raise_for_status()
+        return True
+    except requests.RequestException as exc:
+        logger.warning("Could not archive memory %s: %s", memory_id, type(exc).__name__)
+        return False
+
+
+def prune_status_notes(concurrency=None, session=None):
     now = time.time()
+    active_session = session or get_http_session()
+    limit = _resolve_update_concurrency(concurrency)
     archived = 0
     for source in HOOK_SOURCES:
         cursor = None
@@ -416,36 +443,28 @@ def prune_status_notes():
                 source=source,
                 exclude_retention="durable",
                 include_document=False,
+                session=active_session,
             )
             candidate_ids = [memory["id"] for memory in page if is_status_report_candidate(memory, now)]
             if candidate_ids:
                 # At most one page of IDs, so a single request returns all of them.
                 full_memories, _ = get_memories(
-                    "agent", ids=candidate_ids, max_pages=1, document_max_chars=None
+                    "agent",
+                    ids=candidate_ids,
+                    max_pages=1,
+                    document_max_chars=None,
+                    session=active_session,
                 )
-                for memory in full_memories:
-                    if not is_status_report(memory, now):
-                        continue
-                    try:
-                        get_http_session().post(
-                            f"{AGENTMEMORY_URL}/update",
-                            json={
-                                "id": str(memory["id"]),
-                                "category": "agent",
-                                "metadata": {
-                                    "lifecycle_status": "archived",
-                                    "archived_at": datetime.now(timezone.utc).isoformat(),
-                                    "archive_reason": "Automatic note that only reports finished work",
-                                    "archived_by": "memory-pruner",
-                                    "modified_by": "memory-pruner",
-                                },
-                            },
-                            headers={"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"},
-                            timeout=30,
-                        ).raise_for_status()
-                        archived += 1
-                    except requests.RequestException as exc:
-                        logger.warning("Could not archive memory %s: %s", memory["id"], type(exc).__name__)
+                to_archive = [memory["id"] for memory in full_memories if is_status_report(memory, now)]
+                if to_archive:
+                    with ThreadPoolExecutor(max_workers=min(limit, len(to_archive))) as executor:
+                        results = list(
+                            executor.map(
+                                lambda memory_id: archive_status_note(memory_id, session=active_session),
+                                to_archive,
+                            )
+                        )
+                    archived += sum(1 for ok in results if ok)
             if cursor is None:
                 break
     logger.info("Archived %d automatic status notes", archived)
