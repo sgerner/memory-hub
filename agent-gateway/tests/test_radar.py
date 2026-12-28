@@ -2274,3 +2274,432 @@ def test_unscoped_review_resolves_before_write_lock_and_rechecks_concurrent_writ
         )
     assert accepted_cb == []
 
+
+def _baseline_ranked_pending(
+    conn, reference_now, limit, *, include_expired=False, consolidate=True, exclude=None
+):
+    """Reference full-hydration baseline for parity testing."""
+    stale_cutoff = (
+        reference_now - radar.STALE_PENDING_SECONDS if reference_now is not None else None
+    )
+    all_rows = conn.execute(
+        """SELECT id,kind,title,status,created_at,scope,intent
+           FROM radar_items
+           WHERE status IN ('needs_review','expired')"""
+    ).fetchall()
+    expired_total = sum(
+        1 for r in all_rows if radar._expired(r[4], r[3], reference_now)
+    )
+    active_total = len(all_rows) - expired_total
+    if limit <= 0:
+        return [], active_total, expired_total
+
+    visible = [
+        r
+        for r in all_rows
+        if include_expired or not radar._expired(r[4], r[3], reference_now)
+    ]
+    if not visible:
+        return [], active_total, expired_total
+
+    all_ids = [r[0] for r in visible]
+    all_evidence = radar._evidence_by_items(conn, all_ids)
+    evidence_stats = {
+        iid: radar._evidence_stats(ev) for iid, ev in all_evidence.items()
+    }
+    # Reference clustering using direct pairwise _near_duplicate matching.
+    scores = {
+        r[0]: radar._score(r[1], r[2], *evidence_stats[r[0]], r[4], reference_now)
+        for r in visible
+    }
+    ranked = sorted(
+        visible,
+        key=lambda r: (
+            radar._expired(r[4], r[3], reference_now),
+            -scores[r[0]],
+            -r[4],
+            r[0],
+        ),
+    )
+    if consolidate:
+        groups = []
+        leader_tokens = []
+        for r in ranked:
+            if r[5]:
+                groups.append([r])
+                leader_tokens.append(None)
+                continue
+            toks = frozenset(radar._tokens(r[2]))
+            matched_idx = None
+            for idx, (grp, ltoks) in enumerate(zip(groups, leader_tokens)):
+                if ltoks is not None and grp[0][1] == r[1] and radar._near_duplicate(ltoks, toks):
+                    matched_idx = idx
+                    break
+            if matched_idx is not None:
+                groups[matched_idx].append(r)
+            else:
+                groups.append([r])
+                leader_tokens.append(toks)
+    else:
+        groups = [[r] for r in ranked]
+
+    entries = []
+    for grp in groups:
+        canonical = grp[0]
+        merged_ev = radar._merge_evidence(grp, all_evidence)
+        sources, categories, count = radar._evidence_stats(merged_ev)
+        group_score = radar._score(
+            canonical[1], canonical[2], sources, categories, count, canonical[4], reference_now
+        )
+        entries.append(
+            (
+                radar._expired(canonical[4], canonical[3], reference_now),
+                -group_score,
+                -canonical[4],
+                canonical[0],
+                canonical,
+                merged_ev,
+                group_score,
+                grp,
+            )
+        )
+    entries.sort(key=lambda e: e[:4])
+
+    page = []
+    for _, _, _, canonical_id, canonical, ev, group_score, grp in entries:
+        item = radar._public_item(
+            canonical,
+            ev,
+            reference_now,
+            score=group_score,
+            duplicate_ids=[m[0] for m in grp[1:]],
+        )
+        if exclude and exclude.get(canonical_id) == item["revision"]:
+            continue
+        page.append(item)
+        if len(page) >= limit:
+            break
+    return page, active_total, expired_total
+
+
+def _baseline_resolve_unscoped_review_group(conn, row, reference_now):
+    """Reference full-kind clustering baseline for review group parity testing."""
+    item_id = row[0]
+    kind_rows = conn.execute(
+        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+           WHERE status IN ('needs_review','expired') AND scope='' AND kind=?""",
+        (row[1],),
+    ).fetchall()
+    evidence_stats = radar._evidence_stats_by_items(conn, [r[0] for r in kind_rows])
+    groups = radar._consolidate_rows(
+        kind_rows, evidence_stats, reference_now, consolidate=True
+    )
+    matched = next(
+        (group for group in groups if any(m[0] == item_id for m in group)),
+        [row],
+    )
+    group = [row, *(m for m in matched if m[0] != item_id)]
+    group_evidence = radar._evidence_by_items(conn, [member[0] for member in group])
+    return group, radar._merge_evidence(group, group_evidence)
+
+
+def test_randomized_parity_lazy_ranked_pending_and_targeted_review(db):
+    import random
+
+    rng = random.Random(20261228)
+    now = radar._now({"now": "2026-12-28T12:00:00Z"})
+    radar.run(db, "alice", "inbox", {"now": now})
+
+    categories = ("emails", "notes", "docs")
+    shared_sources = [f"shared-{i}" for i in range(6)]
+
+    # Build a diverse backlog: overlapping evidence sources, tied scores/timestamps,
+    # expired and active items, short (<4 token) titles, digit signatures, scoped + unscoped.
+    item_rows = []
+    ev_rows = []
+    idx = 0
+
+    def add_item(kind, title, created_at, status="needs_review", scope="", ev_specs=()):
+        nonlocal idx
+        iid = f"item-{idx:03d}"
+        idx += 1
+        item_rows.append(
+            (iid, kind, title, f"dk-{iid}", status, "alice", created_at, scope, "{}")
+        )
+        for cat, sid, excerpt in ev_specs:
+            ev_rows.append(
+                (iid, cat, sid, f"Title {sid}", f"https://example.test/{sid}", excerpt)
+            )
+        return iid
+
+    # 12 multi-member clusters with overlapping sources across members (creating ub > exact_score)
+    # and deliberate score/timestamp ties.
+    for c in range(12):
+        kind = "commitment" if c % 2 == 0 else "follow_up"
+        digit_tag = f" {c // 3}" if c % 3 != 0 else ""
+        urgent = " urgent" if c % 4 == 0 else ""
+        base = f"I will send the quarterly budget packet{digit_tag} to finance"
+        variants = [
+            f"{base}{urgent} today.",
+            f"{base} today.",
+            f"{base}.",
+        ]
+        # Share timestamps across pairs of clusters to force ties.
+        base_ts = now - (c // 2) * 3600 if c < 10 else now - (radar.STALE_PENDING_SECONDS + 7200)
+        status = "expired" if c == 11 else "needs_review"
+        for m, title in enumerate(variants):
+            specs = []
+            # Mix shared and unique evidence sources so sum(stats) > merged(stats).
+            for _ in range(rng.randint(1, 3)):
+                cat = rng.choice(categories)
+                sid = rng.choice(shared_sources) if rng.random() < 0.6 else f"u-{c}-{m}-{rng.randint(0, 4)}"
+                specs.append((cat, sid, f"Excerpt {sid}"))
+            # Deduplicate exact (cat, sid, excerpt) for UNIQUE constraint.
+            specs = list(dict.fromkeys(specs))
+            add_item(kind, title, base_ts - m * 10, status=status, scope="", ev_specs=specs)
+
+    # Short (<4 tokens) identical and distinct titles
+    add_item("commitment", "Send memo", now - 100, ev_specs=[("emails", "short-1", "Send memo")])
+    add_item("commitment", "Send memo", now - 200, ev_specs=[("notes", "short-2", "Send memo")])
+    add_item("commitment", "Check logs", now - 150, ev_specs=[("emails", "short-3", "Check logs")])
+
+    # Scoped items + unscoped singletons with overlapping timestamps
+    for s in range(10):
+        kind = "commitment" if s % 2 == 0 else "follow_up"
+        scope = f'["emails","alice","thread-{s}",null]' if s < 5 else ""
+        ts = now - (s % 4) * 3600
+        specs = [(rng.choice(categories), f"single-{s}-{e}", f"Ex {s}-{e}") for e in range(rng.randint(1, 3))]
+        add_item(
+            kind,
+            f"Please review onboarding checklist item {100 + s} with ops.",
+            ts,
+            status="expired" if s == 9 else "needs_review",
+            scope=scope,
+            ev_specs=specs,
+        )
+
+    with sqlite3.connect(db) as conn:
+        conn.executemany(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) VALUES (?,?,?,?,?,?,?,?,?)",
+            item_rows,
+        )
+        conn.executemany(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) VALUES (?,?,?,?,?,?)",
+            ev_rows,
+        )
+        conn.commit()
+
+        # Verify _ranked_pending parity across limits, include_expired, consolidate, and exclude.
+        full_active, _, _ = _baseline_ranked_pending(conn, now, 100, include_expired=False, consolidate=True)
+        exclude_map = {
+            full_active[0]["id"]: full_active[0]["revision"],
+            full_active[2]["id"]: full_active[2]["revision"],
+            full_active[4]["id"]: "wrong-revision",
+        }
+        for include_expired in (False, True):
+            for consolidate in (True, False):
+                for limit in (1, 3, 7, 20, 100):
+                    for exclude in (None, exclude_map):
+                        got = radar._ranked_pending(
+                            conn,
+                            now,
+                            limit,
+                            include_expired=include_expired,
+                            consolidate=consolidate,
+                            exclude=exclude,
+                        )
+                        expected = _baseline_ranked_pending(
+                            conn,
+                            now,
+                            limit,
+                            include_expired=include_expired,
+                            consolidate=consolidate,
+                            exclude=exclude,
+                        )
+                        assert got == expected, (
+                            f"Mismatch for include_expired={include_expired}, "
+                            f"consolidate={consolidate}, limit={limit}, exclude={bool(exclude)}"
+                        )
+
+        # Verify _resolve_unscoped_review_group parity for EVERY unscoped row.
+        unscoped_rows = conn.execute(
+            """SELECT id,kind,title,status,created_at,scope,intent
+               FROM radar_items WHERE status IN ('needs_review','expired') AND scope=''"""
+        ).fetchall()
+        for row in unscoped_rows:
+            got_group, got_ev = radar._resolve_unscoped_review_group(conn, row, now)
+            exp_group, exp_ev = _baseline_resolve_unscoped_review_group(conn, row, now)
+            assert got_group == exp_group, f"Group mismatch for {row[0]}"
+            assert got_ev == exp_ev, f"Evidence mismatch for {row[0]}"
+
+
+def test_unscoped_review_multi_hop_connected_component(db):
+    now = radar._now({"now": "2026-12-28T12:00:00Z"})
+    radar.run(db, "alice", "inbox", {"now": now})
+
+    # 3-item chain A -- B -- C where A matches B and B matches C, but A does NOT match C:
+    # A (10 tokens): i will send the quarterly budget report to finance today
+    # B (8 tokens):  i will send the quarterly budget report to   (8/10 = 0.8 >= 0.8)
+    # C (7 tokens):  i will send the quarterly budget report      (7/8 = 0.875 >= 0.8, 7/10 = 0.7 < 0.8)
+    title_a = "I will send the quarterly budget report to finance today."
+    title_b = "I will send the quarterly budget report to."
+    title_c = "I will send the quarterly budget report."
+    tok_a = frozenset(radar._tokens(title_a))
+    tok_b = frozenset(radar._tokens(title_b))
+    tok_c = frozenset(radar._tokens(title_c))
+    assert radar._near_duplicate(tok_a, tok_b)
+    assert radar._near_duplicate(tok_b, tok_c)
+    assert not radar._near_duplicate(tok_a, tok_c)
+
+    # Also a V-shaped chain X -- Y -- Z where Y is a subset of both X and Z,
+    # but X and Z differ in non-subset tokens so X does not match Z.
+    title_x = "I will review the vendor security contract with legal today."
+    title_y = "I will review the vendor security contract with legal."
+    title_z = "I will review the vendor security contract with legal tomorrow."
+    tok_x = frozenset(radar._tokens(title_x))
+    tok_y = frozenset(radar._tokens(title_y))
+    tok_z = frozenset(radar._tokens(title_z))
+    assert radar._near_duplicate(tok_x, tok_y)
+    assert radar._near_duplicate(tok_y, tok_z)
+    assert not radar._near_duplicate(tok_x, tok_z)
+
+    with sqlite3.connect(db) as conn:
+        # Case 1: B has highest evidence so B is canonical leader for {A, B, C}.
+        # Case 2: X has highest evidence so X leads {X, Y} while Z is separate.
+        rows = [
+            ("chain-a", "commitment", title_a, "dk-a", "needs_review", "a", now - 10, "", "{}"),
+            ("chain-b", "commitment", title_b, "dk-b", "needs_review", "a", now, "", "{}"),
+            ("chain-c", "commitment", title_c, "dk-c", "needs_review", "a", now - 20, "", "{}"),
+            ("vee-x", "commitment", title_x, "dk-x", "needs_review", "a", now, "", "{}"),
+            ("vee-y", "commitment", title_y, "dk-y", "needs_review", "a", now - 10, "", "{}"),
+            ("vee-z", "commitment", title_z, "dk-z", "needs_review", "a", now - 20, "", "{}"),
+        ]
+        conn.executemany(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) VALUES (?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        # Give chain-b extra sources so B outranks A (which has 'today' time bonus).
+        ev = [
+            ("chain-a", "emails", "sa-1", "S", "https://example.test/a1", title_a),
+            ("chain-b", "emails", "sb-1", "S", "https://example.test/b1", title_b),
+            ("chain-b", "notes", "sb-2", "S", "https://example.test/b2", title_b),
+            ("chain-b", "docs", "sb-3", "S", "https://example.test/b3", title_b),
+            ("chain-c", "emails", "sc-1", "S", "https://example.test/c1", title_c),
+            ("vee-x", "emails", "sx-1", "S", "https://example.test/x1", title_x),
+            ("vee-x", "notes", "sx-2", "S", "https://example.test/x2", title_x),
+            ("vee-y", "emails", "sy-1", "S", "https://example.test/y1", title_y),
+            ("vee-z", "emails", "sz-1", "S", "https://example.test/z1", title_z),
+        ]
+        conn.executemany(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) VALUES (?,?,?,?,?,?)",
+            ev,
+        )
+        conn.commit()
+
+        for row in conn.execute(
+            "SELECT id,kind,title,status,created_at,scope,intent FROM radar_items"
+        ).fetchall():
+            got_group, got_ev = radar._resolve_unscoped_review_group(conn, row, now)
+            exp_group, exp_ev = _baseline_resolve_unscoped_review_group(conn, row, now)
+            assert got_group == exp_group, f"Multi-hop mismatch for {row[0]}"
+            assert got_ev == exp_ev
+
+        # Confirm reviewing chain-a resolves the entire 3-item group {chain-a, chain-b, chain-c}.
+        row_a = conn.execute(
+            "SELECT id,kind,title,status,created_at,scope,intent FROM radar_items WHERE id='chain-a'"
+        ).fetchone()
+        group_a, _ = radar._resolve_unscoped_review_group(conn, row_a, now)
+        assert {m[0] for m in group_a} == {"chain-a", "chain-b", "chain-c"}
+
+        # Confirm reviewing vee-z resolves ONLY {vee-z} (because vee-x absorbed vee-y).
+        row_z = conn.execute(
+            "SELECT id,kind,title,status,created_at,scope,intent FROM radar_items WHERE id='vee-z'"
+        ).fetchone()
+        group_z, _ = radar._resolve_unscoped_review_group(conn, row_z, now)
+        assert {m[0] for m in group_z} == {"vee-z"}
+
+
+def test_digest_lazy_hydration_and_review_targeted_stats_regression_guard(db, monkeypatch):
+    now = radar._now({"now": "2026-12-28T12:00:00Z"})
+    radar.run(db, "alice", "inbox", {"now": now})
+
+    # Seed 60 multi-member unscoped clusters (180 items) + 40 singletons.
+    # Top 3 clusters have clearly higher evidence counts than the remaining 57 clusters.
+    item_rows = []
+    ev_rows = []
+    for c in range(60):
+        urgent = " urgent today" if c < 3 else ""
+        titles = [
+            f"I will deliver quarterly milestone report {c} to engineering{urgent}.",
+            f"I will deliver quarterly milestone report {c} to engineering.",
+            f"I will deliver quarterly milestone report {c} to engineering{urgent} please.",
+        ]
+        ev_count = 4 if c < 3 else 1
+        for m, title in enumerate(titles):
+            iid = f"cl-{c}-{m}"
+            item_rows.append(
+                (iid, "commitment", title, f"dk-{iid}", "needs_review", "alice", now - c * 60 - m, "", "{}")
+            )
+            for e in range(ev_count):
+                ev_rows.append(
+                    (iid, f"cat{e % 2}", f"src-{c}-{m}-{e}", "T", f"https://example.test/{iid}/{e}", title)
+                )
+
+    for u in range(40):
+        iid = f"sg-{u}"
+        title = f"I will check infrastructure alert {1000 + u} with oncall."
+        item_rows.append(
+            (iid, "commitment", title, f"dk-{iid}", "needs_review", "alice", now - 5000 - u, "", "{}")
+        )
+        ev_rows.append((iid, "emails", f"sg-src-{u}", "T", f"https://example.test/{iid}", title))
+
+    with sqlite3.connect(db) as conn:
+        conn.executemany(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) VALUES (?,?,?,?,?,?,?,?,?)",
+            item_rows,
+        )
+        conn.executemany(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) VALUES (?,?,?,?,?,?)",
+            ev_rows,
+        )
+        conn.commit()
+
+    ev_hydrated_ids = []
+    orig_evidence_by_items = radar._evidence_by_items
+
+    def spy_evidence_by_items(conn, item_ids):
+        ev_hydrated_ids.extend(item_ids)
+        return orig_evidence_by_items(conn, item_ids)
+
+    stats_requested_ids = []
+    orig_stats_by_items = radar._evidence_stats_by_items
+
+    def spy_stats_by_items(conn, item_ids):
+        stats_requested_ids.extend(item_ids)
+        return orig_stats_by_items(conn, item_ids)
+
+    monkeypatch.setattr(radar, "_evidence_by_items", spy_evidence_by_items)
+    monkeypatch.setattr(radar, "_evidence_stats_by_items", spy_stats_by_items)
+
+    # 1. digest(limit=3) must hydrate O(limit) item IDs, never all 180 multi-member items.
+    digest_res = radar.run(db, "alice", "digest", {"limit": 3, "now": now})
+    assert len(digest_res["items"]) == 3
+    assert digest_res["counts"]["review"] == 220
+    assert len(ev_hydrated_ids) <= 12, f"Expected O(limit) hydrated IDs, got {len(ev_hydrated_ids)}"
+
+    # 2. Unscoped review must aggregate evidence stats ONLY for the target component (3 items),
+    # never all 220 items of the kind.
+    stats_requested_ids.clear()
+    ev_hydrated_ids.clear()
+    review_res = radar.run(
+        db,
+        "alice",
+        "review",
+        {"id": "cl-10-0", "decision": "dismiss", "resolve_duplicates": True, "now": now + 10},
+    )
+    assert review_res["item"]["status"] == "dismissed"
+    assert set(review_res["duplicate_ids"]) == {"cl-10-1", "cl-10-2"}
+    assert set(stats_requested_ids) == {"cl-10-0", "cl-10-1", "cl-10-2"}
+    assert set(ev_hydrated_ids) == {"cl-10-0", "cl-10-1", "cl-10-2"}
+
+

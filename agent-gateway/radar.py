@@ -5,6 +5,7 @@ always require review; scanning never silently creates trusted commitments.
 """
 
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
@@ -229,30 +231,35 @@ class _NearDuplicateIndex:
         )
         return ordered[:prefix_len]
 
-    def add(self, kind, tokens, payload):
+    def add(self, kind, tokens, payload, *, digit_sig=None, prefix=None):
         if not tokens:
             self._empty.setdefault(kind, []).append(payload)
             return
         entry_id = len(self._entries)
         self._entries.append((payload, tokens, len(tokens)))
-        digit_sig = frozenset(tok for tok in tokens if tok.isdigit())
+        if digit_sig is None:
+            digit_sig = frozenset(tok for tok in tokens if tok.isdigit())
+        if prefix is None:
+            prefix = self._prefix(tokens)
         bucket = self._postings.setdefault((kind, digit_sig), {})
-        for tok in self._prefix(tokens):
+        for tok in prefix:
             bucket.setdefault(tok, []).append(entry_id)
 
-    def matches(self, kind, tokens):
+    def _matches_with_prefix(self, kind, tokens, *, digit_sig=None):
         if not tokens:
-            return list(self._empty.get(kind, ()))
-        digit_sig = frozenset(tok for tok in tokens if tok.isdigit())
+            return list(self._empty.get(kind, ())), None
+        if digit_sig is None:
+            digit_sig = frozenset(tok for tok in tokens if tok.isdigit())
         bucket = self._postings.get((kind, digit_sig))
         if not bucket:
-            return []
+            return [], None
+        prefix = self._prefix(tokens)
         q_len = len(tokens)
         min_len = q_len * NEAR_DUPLICATE_SIMILARITY
         max_len = q_len / NEAR_DUPLICATE_SIMILARITY
         seen = set()
         matched = []
-        for tok in self._prefix(tokens):
+        for tok in prefix:
             postings = bucket.get(tok)
             if not postings:
                 continue
@@ -265,6 +272,10 @@ class _NearDuplicateIndex:
                     continue
                 if _near_duplicate(cand_tokens, tokens):
                     matched.append(payload)
+        return matched, prefix
+
+    def matches(self, kind, tokens, *, digit_sig=None):
+        matched, _ = self._matches_with_prefix(kind, tokens, digit_sig=digit_sig)
         return matched
 
 
@@ -886,21 +897,47 @@ def _consolidate_rows(rows, evidence_stats, reference_now, *, consolidate=True, 
     # member stays in the database and is named in duplicate_ids, so human
     # review by id still reaches each original suggestion.
     if consolidate:
-        matcher = _NearDuplicateIndex(token_sets.values())
+        bucket_counts = {}
+        digit_sigs = {}
+        for row in ranked:
+            if row[5]:
+                continue
+            item_id = row[0]
+            tokens = token_sets[item_id]
+            digit_sig = frozenset(tok for tok in tokens if tok.isdigit())
+            bucket_key = (row[1], digit_sig)
+            digit_sigs[item_id] = (digit_sig, bucket_key)
+            bucket_counts[bucket_key] = bucket_counts.get(bucket_key, 0) + 1
+
+        multi_token_sets = [
+            token_sets[row[0]]
+            for row in ranked
+            if not row[5] and bucket_counts[digit_sigs[row[0]][1]] > 1
+        ]
+        matcher = _NearDuplicateIndex(multi_token_sets) if multi_token_sets else None
         groups = []
         for row in ranked:
             if row[5]:
                 # Scoped events are reconciled at ingestion only.
                 groups.append([row])
                 continue
-            tokens = token_sets[row[0]]
-            matched_groups = matcher.matches(row[1], tokens)
+            item_id = row[0]
+            digit_sig, bucket_key = digit_sigs[item_id]
+            if bucket_counts[bucket_key] == 1:
+                groups.append([row])
+                continue
+            tokens = token_sets[item_id]
+            matched_groups, prefix = matcher._matches_with_prefix(
+                row[1], tokens, digit_sig=digit_sig
+            )
             if matched_groups:
                 groups[min(matched_groups)].append(row)
             else:
                 group_idx = len(groups)
                 groups.append([row])
-                matcher.add(row[1], tokens, group_idx)
+                matcher.add(
+                    row[1], tokens, group_idx, digit_sig=digit_sig, prefix=prefix
+                )
     else:
         groups = [[row] for row in ranked]
     return groups
@@ -1000,7 +1037,8 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
         visible.append(row)
         evidence_stats[row[0]] = (entry[9], entry[10], entry[11])
 
-    merged = []
+    heap = []
+    token_counts = {}
     if consolidate:
         unscoped_rows = []
         for row in visible:
@@ -1015,7 +1053,7 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
                     row[4],
                     reference_now,
                 )
-                merged.append(
+                heap.append(
                     (
                         _expired(row[4], row[3], reference_now),
                         -score,
@@ -1025,12 +1063,12 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
                         None,
                         score,
                         [row],
+                        True,
                     )
                 )
             else:
                 unscoped_rows.append(row)
         if unscoped_rows:
-            token_counts = {}
             individual_scores = {}
             unscoped_groups = _consolidate_rows(
                 unscoped_rows,
@@ -1040,45 +1078,58 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
                 token_counts=token_counts,
                 scores=individual_scores,
             )
-            multi_member_ids = [
-                member[0]
-                for group in unscoped_groups
-                if len(group) > 1
-                for member in group
-            ]
-            multi_evidence = (
-                _evidence_by_items(db, multi_member_ids) if multi_member_ids else {}
-            )
             for group in unscoped_groups:
                 canonical = group[0]
+                canonical_id = canonical[0]
                 if len(group) > 1:
-                    evidence = _merge_evidence(group, multi_evidence)
-                    sources, categories, count = _evidence_stats(evidence)
-                    group_score = _score(
+                    sum_sources = 0
+                    sum_categories = 0
+                    sum_count = 0
+                    for member in group:
+                        m_sources, m_categories, m_count = evidence_stats.get(
+                            member[0], (0, 0, 0)
+                        )
+                        sum_sources += m_sources
+                        sum_categories += m_categories
+                        sum_count += m_count
+                    upper_bound = _score(
                         canonical[1],
                         canonical[2],
-                        sources,
-                        categories,
-                        count,
+                        sum_sources,
+                        sum_categories,
+                        sum_count,
                         canonical[4],
                         reference_now,
-                        token_count=token_counts[canonical[0]],
+                        token_count=token_counts[canonical_id],
+                    )
+                    heap.append(
+                        (
+                            _expired(canonical[4], canonical[3], reference_now),
+                            -upper_bound,
+                            -canonical[4],
+                            canonical_id,
+                            canonical,
+                            None,
+                            upper_bound,
+                            group,
+                            False,
+                        )
                     )
                 else:
-                    evidence = None
-                    group_score = individual_scores[canonical[0]]
-                merged.append(
-                    (
-                        _expired(canonical[4], canonical[3], reference_now),
-                        -group_score,
-                        -canonical[4],
-                        canonical[0],
-                        canonical,
-                        evidence,
-                        group_score,
-                        group,
+                    group_score = individual_scores[canonical_id]
+                    heap.append(
+                        (
+                            _expired(canonical[4], canonical[3], reference_now),
+                            -group_score,
+                            -canonical[4],
+                            canonical_id,
+                            canonical,
+                            None,
+                            group_score,
+                            group,
+                            True,
+                        )
                     )
-                )
     else:
         for row in visible:
             sources, categories, count = evidence_stats.get(row[0], (0, 0, 0))
@@ -1091,7 +1142,7 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
                 row[4],
                 reference_now,
             )
-            merged.append(
+            heap.append(
                 (
                     _expired(row[4], row[3], reference_now),
                     -score,
@@ -1101,20 +1152,62 @@ def _ranked_pending(db, reference_now, limit, *, include_expired=False, consolid
                     None,
                     score,
                     [row],
+                    True,
                 )
             )
 
-    merged.sort(key=lambda entry: entry[:4])
+    heapq.heapify(heap)
     page = []
-    idx = 0
-    total_merged = len(merged)
-    while len(page) < limit and idx < total_merged:
-        batch_end = min(total_merged, idx + (limit - len(page)))
-        batch = merged[idx:batch_end]
-        idx = batch_end
+    while len(page) < limit and heap:
+        needed = limit - len(page)
+        batch = []
+        while len(batch) < needed and heap:
+            entry = heapq.heappop(heap)
+            (
+                expired,
+                _neg_score,
+                neg_created,
+                canonical_id,
+                canonical,
+                evidence,
+                group_score,
+                group,
+                is_exact,
+            ) = entry
+            if not is_exact:
+                member_ids = [member[0] for member in group]
+                group_evidence = _evidence_by_items(db, member_ids)
+                merged_evidence = _merge_evidence(group, group_evidence)
+                sources, categories, count = _evidence_stats(merged_evidence)
+                exact_score = _score(
+                    canonical[1],
+                    canonical[2],
+                    sources,
+                    categories,
+                    count,
+                    canonical[4],
+                    reference_now,
+                    token_count=token_counts[canonical_id],
+                )
+                heapq.heappush(
+                    heap,
+                    (
+                        expired,
+                        -exact_score,
+                        neg_created,
+                        canonical_id,
+                        canonical,
+                        merged_evidence,
+                        exact_score,
+                        group,
+                        True,
+                    ),
+                )
+                continue
+            batch.append(entry)
         missing_ids = [entry[3] for entry in batch if entry[5] is None]
         hydrated = _evidence_by_items(db, missing_ids) if missing_ids else {}
-        for _, _, _, canonical_id, canonical, evidence, group_score, group in batch:
+        for _, _, _, canonical_id, canonical, evidence, group_score, group, _ in batch:
             item_evidence = (
                 evidence if evidence is not None else hydrated.get(canonical_id, [])
             )
@@ -1303,19 +1396,77 @@ def run(path, actor, action, args, on_accept=None):
 def _resolve_unscoped_review_group(db, row, reference_now):
     item_id = row[0]
     kind_rows = db.execute(
-        """SELECT id,kind,title,status,created_at,scope,intent FROM radar_items
+        """SELECT id,title FROM radar_items
            WHERE status IN ('needs_review','expired') AND scope='' AND kind=?""",
         (row[1],),
     ).fetchall()
-    evidence_stats = _evidence_stats_by_items(db, [r[0] for r in kind_rows])
-    groups = _consolidate_rows(
-        kind_rows, evidence_stats, reference_now, consolidate=True
-    )
-    matched = next(
-        (group for group in groups if any(m[0] == item_id for m in group)),
-        [row],
-    )
-    group = [row, *(m for m in matched if m[0] != item_id)]
+    target_tokens = frozenset(_tokens(row[2]))
+    target_len = len(target_tokens)
+    component_ids = [item_id]
+    if target_len < 4:
+        for cand_id, cand_title in kind_rows:
+            if cand_id != item_id and frozenset(_tokens(cand_title)) == target_tokens:
+                component_ids.append(cand_id)
+    else:
+        target_digit_sig = frozenset(tok for tok in target_tokens if tok.isdigit())
+        ascii_digits = tuple(tok for tok in target_digit_sig if tok.isascii())
+        remaining = []
+        for cand_id, cand_title in kind_rows:
+            if cand_id == item_id:
+                continue
+            if ascii_digits and any(d not in cand_title for d in ascii_digits):
+                continue
+            cand_tokens = frozenset(_tokens(cand_title))
+            cand_len = len(cand_tokens)
+            if cand_len < 4:
+                continue
+            if frozenset(tok for tok in cand_tokens if tok.isdigit()) != target_digit_sig:
+                continue
+            remaining.append((cand_id, cand_tokens, cand_len))
+
+        queue = deque([(target_tokens, target_len)])
+        while queue and remaining:
+            curr_tokens, curr_len = queue.popleft()
+            min_len = curr_len * NEAR_DUPLICATE_SIMILARITY
+            max_len = curr_len / NEAR_DUPLICATE_SIMILARITY
+            next_remaining = []
+            for cand in remaining:
+                cand_id, cand_tokens, cand_len = cand
+                if (
+                    min_len <= cand_len <= max_len
+                    and (cand_tokens <= curr_tokens or curr_tokens <= cand_tokens)
+                    and _near_duplicate(curr_tokens, cand_tokens)
+                ):
+                    component_ids.append(cand_id)
+                    queue.append((cand_tokens, cand_len))
+                else:
+                    next_remaining.append(cand)
+            remaining = next_remaining
+
+    if len(component_ids) == 1:
+        group = [row]
+    else:
+        component = []
+        for start in range(0, len(component_ids), _EVIDENCE_CHUNK_SIZE):
+            chunk = component_ids[start : start + _EVIDENCE_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            component.extend(
+                db.execute(
+                    f"""SELECT id,kind,title,status,created_at,scope,intent
+                        FROM radar_items
+                        WHERE id IN ({placeholders})""",
+                    chunk,
+                ).fetchall()
+            )
+        evidence_stats = _evidence_stats_by_items(db, [r[0] for r in component])
+        groups = _consolidate_rows(
+            component, evidence_stats, reference_now, consolidate=True
+        )
+        matched = next(
+            (group for group in groups if any(m[0] == item_id for m in group)),
+            [row],
+        )
+        group = [row, *(m for m in matched if m[0] != item_id)]
     group_evidence = _evidence_by_items(db, [member[0] for member in group])
     return group, _merge_evidence(group, group_evidence)
 
