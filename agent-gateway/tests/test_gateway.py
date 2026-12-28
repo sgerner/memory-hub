@@ -117,6 +117,114 @@ def app(monkeypatch):
     return module
 
 
+def test_recall_explicit_lifecycle_status_filter_skips_inactive_post_filter(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    old_ts = str(int(module.time.time()) - (30 * 86400))
+
+    superseded_row = {
+        "id": "sup-1",
+        "document": "Old architecture decision",
+        "score": 0.91,
+        "metadata": {
+            "lifecycle_status": "archived",
+            "superseded_by_id": "new-1",
+            "project": "memory-hub",
+        },
+    }
+    archived_row = {
+        "id": "arch-1",
+        "document": "Manually archived note",
+        "score": 0.85,
+        "metadata": {
+            "lifecycle_status": "archived",
+            "project": "memory-hub",
+        },
+    }
+    expired_row = {
+        "id": "exp-1",
+        "document": "Expired ephemeral scratchpad",
+        "score": 0.80,
+        "metadata": {
+            "lifecycle_status": "active",
+            "retention": "ephemeral",
+            "created_at": old_ts,
+            "project": "memory-hub",
+        },
+    }
+
+    async def fake_post(path, payload):
+        module.service.backend.calls.append((path, payload))
+        if path == "/search":
+            return {"results": [superseded_row, archived_row, expired_row]}
+        raise AssertionError(f"Unexpected path: {path}")
+
+    monkeypatch.setattr(module.service.backend, "post", fake_post)
+
+    with TestClient(module.app) as client:
+        # Without an explicit lifecycle_status filter and include_inactive=False, inactive rows are dropped
+        default_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={"query": "architecture", "categories": ["agent"], "explain": True},
+        )
+        assert default_resp.status_code == 200
+        default_body = default_resp.json()
+        assert default_body["results"] == []
+        assert default_body["explanation"]["dropped"]["inactive"] == 3
+
+        # With metadata={"lifecycle_status": "superseded"}, inactive rows are NOT dropped in post-filtering
+        meta_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "architecture",
+                "categories": ["agent"],
+                "metadata": {"lifecycle_status": "superseded"},
+                "explain": True,
+            },
+        )
+        assert meta_resp.status_code == 200
+        meta_body = meta_resp.json()
+        assert [row["id"] for row in meta_body["results"]] == ["sup-1", "arch-1", "exp-1"]
+        assert meta_body["results"][0]["lifecycle_status"] == "superseded"
+        assert meta_body["results"][1]["lifecycle_status"] == "archived"
+        assert meta_body["results"][2]["lifecycle_status"] == "expired"
+        assert meta_body["explanation"]["dropped"]["inactive"] == 0
+
+        # With structured filters on lifecycle_status (op="in"), inactive rows are NOT dropped
+        in_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "architecture",
+                "categories": ["agent"],
+                "filters": [{"key": "lifecycle_status", "op": "in", "value": ["archived", "superseded"]}],
+                "explain": True,
+            },
+        )
+        assert in_resp.status_code == 200
+        in_body = in_resp.json()
+        assert [row["id"] for row in in_body["results"]] == ["sup-1", "arch-1", "exp-1"]
+        assert in_body["explanation"]["dropped"]["inactive"] == 0
+
+        # With structured filters on lifecycle_status (op="!="), inactive rows are NOT dropped
+        neq_resp = client.post(
+            "/v1/recall",
+            headers=headers,
+            json={
+                "query": "architecture",
+                "categories": ["agent"],
+                "filters": [{"key": "lifecycle_status", "op": "!=", "value": "forgotten"}],
+                "explain": True,
+            },
+        )
+        assert neq_resp.status_code == 200
+        neq_body = neq_resp.json()
+        assert [row["id"] for row in neq_body["results"]] == ["sup-1", "arch-1", "exp-1"]
+        assert neq_body["explanation"]["dropped"]["inactive"] == 0
+
+
 def test_rest_lifecycle_and_auth(monkeypatch):
     module = app(monkeypatch)
     headers = {"Authorization": "Bearer gateway-test"}
@@ -10167,114 +10275,5 @@ def test_supersede_preserves_writable_previous_category_and_falls_back_for_synce
         asyncio.run(
             module.memory_supersede(previous_category="emails", previous_id="32", content="no writable")
         )
-
-
-def test_recall_explicit_lifecycle_status_filter_skips_inactive_post_filter(monkeypatch):
-    module = app(monkeypatch)
-    headers = {"Authorization": "Bearer gateway-test"}
-    old_ts = str(int(module.time.time()) - (30 * 86400))
-
-    superseded_row = {
-        "id": "sup-1",
-        "document": "Old architecture decision",
-        "score": 0.91,
-        "metadata": {
-            "lifecycle_status": "archived",
-            "superseded_by_id": "new-1",
-            "project": "memory-hub",
-        },
-    }
-    archived_row = {
-        "id": "arch-1",
-        "document": "Manually archived note",
-        "score": 0.85,
-        "metadata": {
-            "lifecycle_status": "archived",
-            "project": "memory-hub",
-        },
-    }
-    expired_row = {
-        "id": "exp-1",
-        "document": "Expired ephemeral scratchpad",
-        "score": 0.80,
-        "metadata": {
-            "lifecycle_status": "active",
-            "retention": "ephemeral",
-            "created_at": old_ts,
-            "project": "memory-hub",
-        },
-    }
-
-    async def fake_post(path, payload):
-        module.service.backend.calls.append((path, payload))
-        if path == "/search":
-            return {"results": [superseded_row, archived_row, expired_row]}
-        raise AssertionError(f"Unexpected path: {path}")
-
-    monkeypatch.setattr(module.service.backend, "post", fake_post)
-
-    with TestClient(module.app) as client:
-        # Without an explicit lifecycle_status filter and include_inactive=False, inactive rows are dropped
-        default_resp = client.post(
-            "/v1/recall",
-            headers=headers,
-            json={"query": "architecture", "categories": ["agent"], "explain": True},
-        )
-        assert default_resp.status_code == 200
-        default_body = default_resp.json()
-        assert default_body["results"] == []
-        assert default_body["explanation"]["dropped"]["inactive"] == 3
-
-        # With metadata={"lifecycle_status": "superseded"}, inactive rows are NOT dropped in post-filtering
-        meta_resp = client.post(
-            "/v1/recall",
-            headers=headers,
-            json={
-                "query": "architecture",
-                "categories": ["agent"],
-                "metadata": {"lifecycle_status": "superseded"},
-                "explain": True,
-            },
-        )
-        assert meta_resp.status_code == 200
-        meta_body = meta_resp.json()
-        assert [row["id"] for row in meta_body["results"]] == ["sup-1", "arch-1", "exp-1"]
-        assert meta_body["results"][0]["lifecycle_status"] == "superseded"
-        assert meta_body["results"][1]["lifecycle_status"] == "archived"
-        assert meta_body["results"][2]["lifecycle_status"] == "expired"
-        assert meta_body["explanation"]["dropped"]["inactive"] == 0
-
-        # With structured filters on lifecycle_status (op="in"), inactive rows are NOT dropped
-        in_resp = client.post(
-            "/v1/recall",
-            headers=headers,
-            json={
-                "query": "architecture",
-                "categories": ["agent"],
-                "filters": [{"key": "lifecycle_status", "op": "in", "value": ["archived", "superseded"]}],
-                "explain": True,
-            },
-        )
-        assert in_resp.status_code == 200
-        in_body = in_resp.json()
-        assert [row["id"] for row in in_body["results"]] == ["sup-1", "arch-1", "exp-1"]
-        assert in_body["explanation"]["dropped"]["inactive"] == 0
-
-        # With structured filters on lifecycle_status (op="!="), inactive rows are NOT dropped
-        neq_resp = client.post(
-            "/v1/recall",
-            headers=headers,
-            json={
-                "query": "architecture",
-                "categories": ["agent"],
-                "filters": [{"key": "lifecycle_status", "op": "!=", "value": "forgotten"}],
-                "explain": True,
-            },
-        )
-        assert neq_resp.status_code == 200
-        neq_body = neq_resp.json()
-        assert [row["id"] for row in neq_body["results"]] == ["sup-1", "arch-1", "exp-1"]
-        assert neq_body["explanation"]["dropped"]["inactive"] == 0
-
 
 
