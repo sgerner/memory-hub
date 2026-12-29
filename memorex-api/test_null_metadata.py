@@ -493,6 +493,262 @@ class NullMetadataTests(unittest.TestCase):
             ("WHERE FALSE", []),
         )
 
+    def test_normalize_lifecycle_status_write_value_and_sanitize_metadata_columns(self):
+        cases = [
+            (None, None),
+            ("", None),
+            ("   ", None),
+            ("\x00", None),
+            (" \x00 ", None),
+            ("ACTIVE", "active"),
+            (" active ", "active"),
+            ("Archived", "archived"),
+            ("Forgotten", "forgotten"),
+            ("SUPERSEDED", "superseded"),
+            (" \x00Archived\n ", "archived"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(api.normalize_lifecycle_status_write_value(raw), expected)
+                for category in (None, "agent", "emails", "code", "obsidian"):
+                    sanitized = api.sanitize_metadata_columns(
+                        {"lifecycle_status": raw, "repo": "owner/my-app"},
+                        category=category,
+                    )
+                    self.assertEqual(sanitized["lifecycle_status"], expected)
+                    self.assertEqual(sanitized["repo"], "owner/my-app")
+
+        # Alias key spelling normalizes to canonical column and value
+        self.assertEqual(
+            api.sanitize_metadata_columns({"Lifecycle_Status": " Archived "}, category="agent"),
+            {"lifecycle_status": "archived"},
+        )
+
+    def test_remember_update_and_cascade_update_normalize_lifecycle_status_writes_and_responses(self):
+        from fastapi.testclient import TestClient
+
+        db = FakeNullMetadataDB()
+        cases = [
+            ("", None),
+            ("   ", None),
+            ("ACTIVE", "active"),
+            (" active ", "active"),
+            ("Archived", "archived"),
+            ("Forgotten", "forgotten"),
+            ("SUPERSEDED", "superseded"),
+        ]
+
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            # 1. /remember persists canonical lowercase or None and syncs response metadata
+            remembered_ids = []
+            for raw, expected in cases:
+                with self.subTest(endpoint="/remember", raw=raw):
+                    result = api.remember(
+                        api.MemoryCreate(
+                            content=f"Remember {raw!r}",
+                            category="agent",
+                            metadata={"lifecycle_status": raw, "repo": "owner/my-app"},
+                        ),
+                        token="test",
+                    )
+                    self.assertTrue(result["success"])
+                    mem_id = result["memory"]["id"]
+                    remembered_ids.append(mem_id)
+                    self.assertEqual(db.tables["memory_agent"][mem_id]["lifecycle_status"], expected)
+                    if expected is None:
+                        self.assertNotIn("lifecycle_status", result["memory"]["metadata"])
+                    else:
+                        self.assertEqual(result["memory"]["metadata"]["lifecycle_status"], expected)
+                    self.assertEqual(result["memory"]["metadata"]["repo"], "owner/my-app")
+
+            # Alias key spelling in /remember is also synced in response metadata
+            alias_res = api.remember(
+                api.MemoryCreate(
+                    content="Alias key note",
+                    category="agent",
+                    metadata={"Lifecycle_Status": " Archived ", "repo": "owner/my-app"},
+                ),
+                token="test",
+            )
+            self.assertEqual(db.tables["memory_agent"][alias_res["memory"]["id"]]["lifecycle_status"], "archived")
+            self.assertEqual(
+                alias_res["memory"]["metadata"],
+                {"repo": "owner/my-app", "lifecycle_status": "archived"},
+            )
+
+            # 2. /update normalizes all lifecycle_status inputs on a non-superseded row
+            target_id = remembered_ids[0]
+            for raw, expected in cases:
+                if expected == "superseded":
+                    continue
+                with self.subTest(endpoint="/update", raw=raw):
+                    res = api.update(
+                        api.MemoryUpdate(
+                            id=str(target_id),
+                            category="agent",
+                            metadata={"lifecycle_status": raw},
+                        ),
+                        token="test",
+                    )
+                    self.assertEqual(res, {"success": True, "embedding_queued": False})
+                    self.assertEqual(db.tables["memory_agent"][target_id]["lifecycle_status"], expected)
+
+            # /update also normalizes "SUPERSEDED" -> "superseded"
+            sup_res = api.update(
+                api.MemoryUpdate(
+                    id=str(target_id),
+                    category="agent",
+                    metadata={"lifecycle_status": "SUPERSEDED"},
+                ),
+                token="test",
+            )
+            self.assertEqual(sup_res, {"success": True, "embedding_queued": False})
+            self.assertEqual(db.tables["memory_agent"][target_id]["lifecycle_status"], "superseded")
+
+            # 3. /cascade-update route normalizes lifecycle_status inputs
+            cascade_id = remembered_ids[1]
+            client = TestClient(api.app)
+            headers = {"Authorization": f"Bearer {api.AUTH_TOKEN}"}
+            for raw, expected in [("", None), ("   ", None), ("ACTIVE", "active"), (" active ", "active"), ("Archived", "archived"), ("Forgotten", "forgotten"), ("SUPERSEDED", "superseded")]:
+                with self.subTest(endpoint="/cascade-update", raw=raw):
+                    resp = client.post(
+                        "/cascade-update",
+                        json={
+                            "id": str(cascade_id),
+                            "category": "agent",
+                            "metadata": {"lifecycle_status": raw},
+                        },
+                        headers=headers,
+                    )
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    self.assertEqual(db.tables["memory_agent"][cascade_id]["lifecycle_status"], expected)
+
+    def test_five_state_recall_classification_after_unnormalized_writes(self):
+        db = FakeNullMetadataDB()
+        old_ts = str(1.0)
+        recent_ts = str(9999999999.0)
+
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            r_blank = api.remember(
+                api.MemoryCreate(content="blank active", category="agent", metadata={"lifecycle_status": ""}),
+                token="test",
+            )["memory"]["id"]
+            r_spaces = api.remember(
+                api.MemoryCreate(content="spaces active", category="agent", metadata={"lifecycle_status": "   "}),
+                token="test",
+            )["memory"]["id"]
+            r_active_upper = api.remember(
+                api.MemoryCreate(content="upper active", category="agent", metadata={"lifecycle_status": "ACTIVE"}),
+                token="test",
+            )["memory"]["id"]
+            r_active_padded = api.remember(
+                api.MemoryCreate(content="padded active", category="agent", metadata={"lifecycle_status": " active "}),
+                token="test",
+            )["memory"]["id"]
+            r_archived = api.remember(
+                api.MemoryCreate(content="archived row", category="agent", metadata={"lifecycle_status": "Archived"}),
+                token="test",
+            )["memory"]["id"]
+            r_forgotten = api.remember(
+                api.MemoryCreate(content="forgotten row", category="agent", metadata={"lifecycle_status": "Forgotten"}),
+                token="test",
+            )["memory"]["id"]
+            r_superseded = api.remember(
+                api.MemoryCreate(content="superseded row", category="agent", metadata={"lifecycle_status": "SUPERSEDED"}),
+                token="test",
+            )["memory"]["id"]
+            r_expired = api.remember(
+                api.MemoryCreate(
+                    content="expired row",
+                    category="agent",
+                    metadata={"lifecycle_status": "ACTIVE", "retention": "ephemeral"},
+                ),
+                token="test",
+            )["memory"]["id"]
+
+            # Override created_at in fake DB so expired row is deterministically older than EPHEMERAL_RECALL_DAYS
+            for row_id, row in db.tables["memory_agent"].items():
+                row["created_at"] = old_ts if row_id == r_expired else recent_ts
+
+        # Verify generated PostgreSQL predicates for all 5 states
+        cols = {"lifecycle_status", "superseded_by_id", "retention", "created_at"}
+        for state in ("active", "archived", "forgotten", "superseded", "expired"):
+            clauses, vals, unsatisfiable = api.lifecycle_status_predicate(cols, state, alias="t")
+            self.assertFalse(unsatisfiable, state)
+            self.assertTrue(clauses, state)
+
+        # Load persisted bound values into SQLite and run the exact 5-state classification semantics
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, lifecycle_status TEXT, superseded_by_id TEXT, retention TEXT, created_at REAL)"
+        )
+        for row_id, row in db.tables["memory_agent"].items():
+            conn.execute(
+                "INSERT INTO t (id, lifecycle_status, superseded_by_id, retention, created_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    row_id,
+                    row.get("lifecycle_status"),
+                    row.get("superseded_by_id"),
+                    row.get("retention"),
+                    float(row.get("created_at")),
+                ),
+            )
+
+        cutoff = 1000.0
+        active_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM t WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active') "
+                "AND (superseded_by_id IS NULL OR trim(superseded_by_id) = '') "
+                "AND (retention IS NOT 'ephemeral' OR created_at >= ?)",
+                (cutoff,),
+            ).fetchall()
+        ]
+        archived_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM t WHERE lifecycle_status = 'archived' "
+                "AND (superseded_by_id IS NULL OR trim(superseded_by_id) = '')"
+            ).fetchall()
+        ]
+        forgotten_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM t WHERE lifecycle_status = 'forgotten'"
+            ).fetchall()
+        ]
+        superseded_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM t WHERE lifecycle_status IS NOT 'forgotten' "
+                "AND ((superseded_by_id IS NOT NULL AND trim(superseded_by_id) <> '') OR lifecycle_status = 'superseded')"
+            ).fetchall()
+        ]
+        expired_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM t WHERE (lifecycle_status IS NULL OR lifecycle_status = 'active') "
+                "AND (superseded_by_id IS NULL OR trim(superseded_by_id) = '') "
+                "AND retention = 'ephemeral' AND created_at < ?",
+                (cutoff,),
+            ).fetchall()
+        ]
+        conn.close()
+
+        self.assertEqual(sorted(active_ids), sorted([r_blank, r_spaces, r_active_upper, r_active_padded]))
+        self.assertEqual(archived_ids, [r_archived])
+        self.assertEqual(forgotten_ids, [r_forgotten])
+        self.assertEqual(superseded_ids, [r_superseded])
+        self.assertEqual(expired_ids, [r_expired])
+
 
 if __name__ == "__main__":
     unittest.main()

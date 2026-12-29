@@ -309,6 +309,87 @@ def test_pause_backs_off_and_starts_over_for_a_new_provider():
     assert not pause.active() and pause.error == ""
 
 
+def test_pause_ignores_stale_success_and_recovers():
+    pause = provider.Pause()
+    pause.use(API)
+    before_failure = pause.generation
+
+    pause.failed(provider.ProviderError("HTTP 429: Rate limited", retry_after=1800), ("agent", 1))
+    after_failure = pause.generation
+    expected_until = pause.until
+    assert after_failure > before_failure
+    assert pause.active() and pause.failures == 1
+
+    # A stale in-flight request from before the failure cannot clear the pause.
+    pause.succeeded(before_failure)
+    assert pause.active()
+    assert pause.until == expected_until
+    assert pause.failures == 1
+    assert pause.error == "HTTP 429: Rate limited"
+
+    # Another failure while already paused still increments generation.
+    pause.failed(provider.ProviderError("HTTP 429: Still limited", retry_after=1800), ("agent", 2))
+    assert pause.generation > after_failure
+    assert pause.failures == 1
+    pause.succeeded(after_failure)
+    assert pause.active()
+    assert pause.error == "HTTP 429: Still limited"
+
+    # Once the pause expires, a fresh request with the current generation clears it.
+    pause.until = 0.0
+    assert not pause.active()
+    pause.succeeded(pause.generation)
+    assert not pause.active()
+    assert pause.until == 0.0
+    assert pause.failures == 0
+    assert pause.error == ""
+
+    # Switching providers advances generation monotonically so old requests cannot match a new pause.
+    old_provider_gen = pause.generation
+    pause.use({**API, "model": "other"})
+    assert pause.generation > old_provider_gen
+    pause.failed(provider.ProviderError("HTTP 429: New provider limited", retry_after=120), ("agent", 4))
+    pause.succeeded(old_provider_gen)
+    assert pause.active() and pause.failures == 1
+
+
+def test_manual_test_connection_clears_active_pause_unless_concurrent_failure_occurs():
+    async def run():
+        runtime = enricher.WorkerRuntime()
+        runtime.pause.use(API)
+        runtime.pause.failed(provider.ProviderError("HTTP 429: Rate limited", retry_after=1800), ("agent", 1))
+        assert runtime.pause.active()
+
+        # When no concurrent failure occurs, manual test_connection() clears the active pause.
+        with (
+            patch.object(provider, "load_connection", return_value=API),
+            patch.object(provider, "complete", AsyncMock(return_value='{"title": "T", "summary": "S"}')),
+        ):
+            await runtime.test_connection()
+        assert not runtime.pause.active()
+        assert runtime.pause.failures == 0
+        assert runtime.pause.error == ""
+
+        # If a concurrent failure occurs while test_connection() is in flight, the pause stays intact.
+        runtime.pause.failed(provider.ProviderError("HTTP 429: Rate limited", retry_after=1800), ("agent", 2))
+        assert runtime.pause.active()
+
+        async def complete_with_concurrent_failure(*_args, **_kwargs):
+            runtime.pause.failed(provider.ProviderError("HTTP 429: Concurrent failure", retry_after=1800), ("agent", 3))
+            return '{"title": "T", "summary": "S"}'
+
+        with (
+            patch.object(provider, "load_connection", return_value=API),
+            patch.object(provider, "complete", side_effect=complete_with_concurrent_failure),
+        ):
+            await runtime.test_connection()
+        assert runtime.pause.active()
+        assert runtime.pause.failures == 1
+        assert runtime.pause.error == "HTTP 429: Concurrent failure"
+
+    asyncio.run(run())
+
+
 def test_pause_gives_up_on_a_note_the_provider_keeps_rejecting():
     pause = provider.Pause()
     pause.use(API)
@@ -404,6 +485,79 @@ def test_batch_cancels_siblings_and_defers_on_provider_error():
     assert pause.failures == 1
     assert status["status"] == "deferred"
     assert status["last_error"] == "HTTP 429: Rate limited"
+
+
+def test_batch_preserves_pause_when_in_flight_sibling_succeeds_after_429():
+    async def run():
+        runtime = enricher.WorkerRuntime()
+        both_in_flight = asyncio.Event()
+        started = 0
+        failed_first = asyncio.Event()
+        pending = [
+            {"id": 1, "category": "documents", "content": "fails with 429", "metadata": {}},
+            {"id": 2, "category": "documents", "content": "completes with 200", "metadata": {}},
+        ]
+
+        async def fake_complete(_session, _codex, _connection, _system, user):
+            nonlocal started
+            started += 1
+            if started == 2:
+                both_in_flight.set()
+            await both_in_flight.wait()
+            if "fails with 429" in user:
+                failed_first.set()
+                raise provider.ProviderError("HTTP 429: Rate limited", retry_after=1800, record=False)
+            await failed_first.wait()
+            # Return HTTP 200 in the same event-loop turn as the 429 before cancellation lands.
+            return '{"title": "T", "summary": "S"}'
+
+        statuses = []
+        events = []
+        orig_failed = runtime.pause.failed
+        orig_succeeded = runtime.pause.succeeded
+
+        def spy_failed(*args, **kwargs):
+            events.append("failed")
+            return orig_failed(*args, **kwargs)
+
+        def spy_succeeded(*args, **kwargs):
+            events.append(("succeeded", args))
+            return orig_succeeded(*args, **kwargs)
+
+        complete_mock = AsyncMock(side_effect=fake_complete)
+        with (
+            patch.object(runtime.pause, "failed", side_effect=spy_failed),
+            patch.object(runtime.pause, "succeeded", side_effect=spy_succeeded),
+            patch.object(provider, "load_connection", return_value=API),
+            patch.object(provider, "complete", complete_mock),
+            patch.object(enricher, "fetch_pending_memories", AsyncMock(return_value=pending)) as fetch,
+            patch.object(enricher, "update_memory", AsyncMock(return_value=True)),
+            patch.object(enricher, "save_status", side_effect=statuses.append),
+        ):
+            processed_first = await enricher.enrich_batch(runtime)
+            first_status = statuses[-1]
+            # Next cycle must see the active pause and skip calling the provider.
+            processed_second = await enricher.enrich_batch(runtime)
+            second_status = statuses[-1]
+            await runtime.close()
+            return processed_first, processed_second, runtime.pause, fetch.await_count, complete_mock.await_count, first_status, second_status, events
+
+    processed_first, processed_second, pause, fetch_count, complete_count, first_status, second_status, events = asyncio.run(run())
+    assert events[0] == "failed"
+    assert len(events) == 2 and events[1][0] == "succeeded" and events[1][1][0] < pause.generation
+    assert processed_first is False
+    assert processed_second is False
+    assert fetch_count == 1
+    assert complete_count == 2
+    assert pause.active()
+    assert pause.until - time.time() > 1700
+    assert pause.failures == 1
+    assert pause.error == "HTTP 429: Rate limited"
+    assert first_status["status"] == "deferred"
+    assert first_status["last_error"] == "HTTP 429: Rate limited"
+    assert second_status["status"] == "deferred"
+    assert second_status["last_error"] == "HTTP 429: Rate limited"
+    assert second_status["paused_until"]
 
 
 def test_fetch_pending_paginates_past_given_up_records():

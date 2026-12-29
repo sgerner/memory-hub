@@ -391,5 +391,119 @@ class FetchPendingMemoriesAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded_params[0].get("email_strategy"), "small_only")
 
 
+class StripExistingEnrichmentTests(unittest.TestCase):
+    def test_preserves_raw_categories_containing_summary(self):
+        samples = {
+            "emails": (
+                "Subject: Q4 Launch Plan\n"
+                "From: alice@example.com\n"
+                "Date: 2026-01-15\n"
+                "Body:\n"
+                "Summary: Executive overview of Q4 milestones.\n\n"
+                "Detailed rollout steps follow."
+            ),
+            "obsidian": (
+                "# Architecture Notes\n"
+                "Tags: #design\n"
+                "Summary: Core trade-offs for sync engine.\n\n"
+                "## Details\nKeep all original paragraphs intact."
+            ),
+            "code": (
+                "# File: worker/sync.py\n"
+                '"""\n'
+                "Summary: Synchronizes local index with upstream state.\n\n"
+                "Raises RuntimeError on timeout.\n"
+                '"""\n'
+                "def sync():\n"
+                "    return True"
+            ),
+            "documents": (
+                "Quarterly Engineering Report\n"
+                "Author: Platform Team\n"
+                "Summary: Reliability metrics improved across all regions.\n\n"
+                "Section 1: Latency breakdown."
+            ),
+        }
+
+        enrichment = {
+            "title": "Enriched Title",
+            "summary": "Enriched summary.",
+            "topics": ["ops"],
+        }
+
+        for category, raw_content in samples.items():
+            with self.subTest(category=category):
+                self.assertEqual(enricher.strip_existing_enrichment(raw_content), raw_content)
+
+                enriched = enricher.build_enriched_content(category, raw_content, enrichment)
+                self.assertTrue(enriched.startswith("Enrichment:\nCategory: "))
+                self.assertIn(raw_content, enriched)
+
+                embedding_text = enricher.build_embedding_text(category, raw_content, enrichment)
+                self.assertIn(raw_content, embedding_text)
+
+    def test_raw_email_with_summary_is_not_misclassified_by_strategy(self):
+        raw_large_email = (
+            "Subject: Weekly Digest\n"
+            "From: digest@example.com\n"
+            "Date: 2026-01-20\n"
+            "Body:\n"
+            + ("Important context line.\n" * 60)
+            + "Summary: Key highlights above.\n\n"
+            + "Short closing note."
+        )
+        self.assertGreater(len(raw_large_email), 200)
+        self.assertEqual(enricher.strip_existing_enrichment(raw_large_email), raw_large_email)
+
+        small_settings = {
+            "email_strategy": "small_only",
+            "email_max_chars": 200,
+            "email_require_no_attachments": True,
+        }
+        large_settings = {
+            "email_strategy": "large_only",
+            "email_max_chars": 200,
+            "email_require_no_attachments": True,
+        }
+        self.assertFalse(enricher.email_matches_strategy(raw_large_email, {}, small_settings))
+        self.assertTrue(enricher.email_matches_strategy(raw_large_email, {}, large_settings))
+
+    def test_preserves_non_v2_enrichment_prefix_without_category(self):
+        legacy = "Enrichment:\nSummary: old v1 summary\n\nOriginal body text."
+        self.assertEqual(enricher.strip_existing_enrichment(legacy), legacy)
+        self.assertEqual(enricher.strip_existing_enrichment("Enrichment:"), "Enrichment:")
+
+    def test_v2_enrichment_header_strips_cleanly_on_reenrichment(self):
+        original_body = (
+            "Subject: Incident Follow-up\n"
+            "Body:\n"
+            "Summary: Root cause was a stale cache entry.\n\n"
+            "Action items assigned to SRE."
+        )
+        first_enrichment = {
+            "title": "First Title",
+            "summary": "First summary.",
+            "topics": ["incident"],
+        }
+        second_enrichment = {
+            "title": "Updated Title",
+            "summary": "Updated summary.",
+            "topics": ["incident", "cache"],
+        }
+
+        first_doc = enricher.build_enriched_content("emails", original_body, first_enrichment)
+        self.assertTrue(first_doc.startswith("Enrichment:\nCategory: email message\n"))
+        self.assertEqual(enricher.strip_existing_enrichment(first_doc), original_body)
+
+        second_doc = enricher.build_enriched_content("emails", first_doc, second_enrichment)
+        self.assertEqual(second_doc.count("Enrichment:\nCategory: email message\n"), 1)
+        self.assertNotIn("First summary.", second_doc)
+        self.assertIn("Updated summary.", second_doc)
+        self.assertEqual(enricher.strip_existing_enrichment(second_doc), original_body)
+
+        self.assertEqual(enricher.strip_existing_enrichment("Enrichment:\nCategory: email message\nSummary: only header"), "")
+        self.assertEqual(enricher.strip_existing_enrichment("Enrichment:\nCategory: email message\nSummary: only header\n\n   \n"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
