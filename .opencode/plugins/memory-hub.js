@@ -454,8 +454,8 @@ function memoryTools(worktree) {
       },
       async execute(args) {
         const metadata = objectMetadata(args.metadata);
-        if ((args.category || "agent") === "agent" && defaultProfile === "coding" && project) {
-          metadata.project ??= project;
+        if ((args.category || "agent") === "agent" && defaultProfile === "coding" && project && !hasExplicitProjectFilter(metadata)) {
+          metadata.project = project;
         }
         const relatedTo = parseRelatedTo(args.relatedTo);
         return memoryOutput(

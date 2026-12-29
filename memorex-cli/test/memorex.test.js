@@ -1297,4 +1297,76 @@ test("memorex supersede omits blank --new-category values and forwards trimmed o
   }
 });
 
+test("memorex store skips default project injection when --meta supplies a project alias key", async (t) => {
+  const gateway = await startMockGateway();
+  const repoDir = await mkdtemp(path.join(os.tmpdir(), "memorex-store-alias-"));
+  t.after(async () => {
+    await gateway.close();
+    await rm(repoDir, { recursive: true, force: true });
+  });
+  await execFileAsync("git", ["init", "-q", repoDir]);
+
+  const envWithProject = {
+    ...process.env,
+    MEMORY_HUB_PROFILE: "coding",
+    MEMORY_HUB_PROJECT: "repo-a",
+  };
+  const envWithoutProject = {
+    ...process.env,
+    MEMORY_HUB_PROFILE: "coding",
+  };
+  delete envWithoutProject.MEMORY_HUB_PROJECT;
+
+  const run = (args, env = envWithProject) =>
+    execFileAsync(
+      process.execPath,
+      [cliPath, ...args, "--url", gateway.url, "--token", "test-token"],
+      { cwd: repoDir, env },
+    );
+
+  // Default unscoped store and non-project --meta inject MEMORY_HUB_PROJECT for category="agent".
+  await run(["store", "Workspace rule."]);
+  assert.equal(gateway.requests.at(-1).body.metadata.project, "repo-a");
+
+  await run(["store", "Workspace rule with topic.", "--meta", "topic=infra"]);
+  assert.deepEqual(gateway.requests.at(-1).body.metadata, { topic: "infra", project: "repo-a" });
+
+  // Explicit repo, repository, enrichment_project, and mixed-case/padded keys suppress default project injection.
+  const aliasCases = [
+    ["repo=repo-b", { repo: "repo-b" }],
+    ["repository=org/repo-b", { repository: "org/repo-b" }],
+    ["enrichment_project=repo-b", { enrichment_project: "repo-b" }],
+    ["Repo=repo-b", { Repo: "repo-b" }],
+    ["  Repository  =org/repo-b", { "  Repository  ": "org/repo-b" }],
+    ["ENRICHMENT_PROJECT=repo-b", { ENRICHMENT_PROJECT: "repo-b" }],
+    ["Project=repo-b", { Project: "repo-b" }],
+  ];
+  for (const [metaArg, expectedMeta] of aliasCases) {
+    await run(["store", "Cross-repo rule.", "--meta", metaArg], envWithProject);
+    const sentMeta = gateway.requests.at(-1).body.metadata;
+    assert.deepEqual(sentMeta, expectedMeta);
+    assert.equal("project" in sentMeta, false, `metadata.project should not be injected for --meta ${metaArg}`);
+
+    // Also suppresses Git inferred project when MEMORY_HUB_PROJECT is unset.
+    await run(["store", "Cross-repo rule inferred.", "--meta", metaArg], envWithoutProject);
+    const sentInferredMeta = gateway.requests.at(-1).body.metadata;
+    assert.deepEqual(sentInferredMeta, expectedMeta);
+    assert.equal("project" in sentInferredMeta, false, `inferred project should not be injected for --meta ${metaArg}`);
+  }
+
+  // Explicit --project still sets metadata.project even when --meta supplies an alias key.
+  await run(["store", "Forced project rule.", "--project", "forced-app", "--meta", "repo=repo-b"]);
+  assert.deepEqual(gateway.requests.at(-1).body.metadata, { repo: "repo-b", project: "forced-app" });
+
+  // Conflicting --project and --meta project is still rejected.
+  await assert.rejects(
+    run(["store", "Conflicting rule.", "--project", "forced-app", "--meta", "project=repo-b"]),
+    (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /conflicts with --meta project/);
+      return true;
+    },
+  );
+});
+
 
