@@ -284,6 +284,42 @@ test('ARIA labels and toggle attributes comply with WCAG 2.2 SC 2.5.3 and 4.1.2 
 			'#query-project must omit aria-label="Project filter" so its accessible name matches the visible Project label'
 		);
 
+		// 2a. New memory form #record-project exposes a visible Project label with no conflicting aria-label
+		// and pairs with its helper note via aria-describedby.
+		const storeBlankRes = await fetch(`${baseUrl}/?/store`, {
+			method: 'POST',
+			headers: {
+				accept: 'text/html',
+				'content-type': 'application/x-www-form-urlencoded',
+				origin: baseUrl,
+				authorization: authHeader
+			},
+			body: new URLSearchParams({ content: '', project: 'alpha-service' }).toString()
+		});
+		assert.equal(storeBlankRes.status, 400, `POST /?/store blank content expected 400; stderr=${stderr}`);
+		const storeHtml = await storeBlankRes.text();
+		assert.match(
+			storeHtml,
+			/<label\b[^>]*\bfor="record-project"[^>]*>\s*Project\s*<\/label>/,
+			'New memory #record-project input must have an explicit visible <label for="record-project">Project</label>'
+		);
+		const recordProjectMatch = storeHtml.match(/<input\b[^>]*\bid="record-project"[^>]*>/);
+		assert.ok(recordProjectMatch, 'expected #record-project input on New memory form');
+		assert.ok(
+			!/\baria-label=/i.test(recordProjectMatch[0]),
+			'#record-project must omit aria-label so its accessible name matches the visible Project label'
+		);
+		assert.match(
+			recordProjectMatch[0],
+			/\baria-describedby="record-project-help"/,
+			'#record-project should reference #record-project-help via aria-describedby'
+		);
+		assert.match(
+			storeHtml,
+			/<p\b[^>]*\bid="record-project-help"[^>]*>\s*Optional\. Leave blank for global memory\.\s*<\/p>/,
+			'New memory form should render the #record-project-help note'
+		);
+
 		assert.ok(!homeHtml.includes('Read source:'), 'home memory link must not render truncated "Read source:" aria-label');
 		const recentLinkMatch = homeHtml.match(/<a\b[^>]*href="\/memories\/agent\/mem-long"[^>]*>([\s\S]*?)<\/a>/);
 		assert.ok(recentLinkMatch, 'expected memory entry link in Recent memories');
