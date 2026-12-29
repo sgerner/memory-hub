@@ -734,7 +734,7 @@
 														</div>
 													{:else}
 														<a
-															class="mb-1 inline-block font-mono text-xs text-primary-400 transition-colors hover:text-primary-300 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+															class="mb-1 inline-block font-mono text-xs text-primary-400 underline underline-offset-4 transition-colors hover:text-primary-300 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 															href={item.href}
 														>
 															{item.category !== data.memory.category ? `${item.category} / #${item.id}` : `#${item.id}`}

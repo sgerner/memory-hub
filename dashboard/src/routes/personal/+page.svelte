@@ -341,7 +341,7 @@
 												<span>
 													Supersedes
 													{#if version.supersedes.href}
-														<a href={version.supersedes.href} class="font-mono text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline">{version.supersedes.id}</a>
+														<a href={version.supersedes.href} class="font-mono text-primary-300 underline underline-offset-4 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">{version.supersedes.id}</a>
 													{:else}
 														<span class="font-mono text-surface-300">{version.supersedes.id}</span>
 													{/if}
@@ -351,7 +351,7 @@
 												<span>
 													Superseded by
 													{#if version.supersededBy.href}
-														<a href={version.supersededBy.href} class="font-mono text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline">{version.supersededBy.id}</a>
+														<a href={version.supersededBy.href} class="font-mono text-primary-300 underline underline-offset-4 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">{version.supersededBy.id}</a>
 													{:else}
 														<span class="font-mono text-surface-300">{version.supersededBy.id}</span>
 													{/if}
