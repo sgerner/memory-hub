@@ -35,8 +35,8 @@
 		documents: false,
 		obsidian: false
 	});
-	let documentsHeadingEl = $state<HTMLParagraphElement | undefined>();
-	let obsidianHeadingEl = $state<HTMLParagraphElement | undefined>();
+	let documentsHeadingEl = $state<HTMLHeadingElement | undefined>();
+	let obsidianHeadingEl = $state<HTMLHeadingElement | undefined>();
 	let emailAccountSummaryEls = $state<Record<string, HTMLElement | undefined>>({});
 	let addEmailAccountSummaryEl = $state<HTMLElement | undefined>();
 	let documentSourceRemoveEls = $state<Record<string, HTMLButtonElement | undefined>>({});
@@ -741,11 +741,11 @@
 						<div class="mt-8">
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0">
-									<p
+									<h4
 										bind:this={documentsHeadingEl}
 										tabindex="-1"
 										class="text-sm font-medium uppercase tracking-wider text-surface-300 focus-visible:outline-2 focus-visible:outline-primary-400"
-									>File Explorer</p>
+									>File Explorer</h4>
 									<p class="mt-1 truncate font-mono text-sm text-surface-300">{documentBrowser.rootPath}</p>
 								</div>
 								<a
@@ -860,11 +860,11 @@
 						<div class="mt-8">
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0">
-									<p
+									<h4
 										bind:this={obsidianHeadingEl}
 										tabindex="-1"
 										class="text-sm font-medium uppercase tracking-wider text-surface-300 focus-visible:outline-2 focus-visible:outline-primary-400"
-									>Vault Explorer</p>
+									>Vault Explorer</h4>
 									<p class="mt-1 truncate font-mono text-sm text-surface-300">{obsidianBrowser.rootPath}</p>
 								</div>
 								<a
