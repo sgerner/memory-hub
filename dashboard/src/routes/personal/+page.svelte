@@ -378,20 +378,29 @@
 		{#if data.view==='Library'}
 			<form method="GET" class="flex flex-col gap-3 py-10 sm:flex-row sm:items-center">
 				<input type="hidden" name="view" value="Library"/>
-				<input class="input min-w-0 flex-1 text-sm" name="query" aria-label="Filter sources" placeholder="Filter titles and excerpts"/>
-				<select class="select text-sm sm:w-auto" name="category" aria-label="Source type">
-					<option value="">All sources</option>
-					{#each withCustomCategories(['agent','code','documents','obsidian','emails','contacts','calendar']) as category}
-						<option value={category}>{category}</option>
-					{/each}
-				</select>
-				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto">Filter</button>
+				<div class="flex w-full min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
+					<label for="library-query" class="text-xs whitespace-nowrap text-surface-300">Filter sources</label>
+					<input id="library-query" class="input min-h-11 w-full min-w-0 flex-1 text-sm" name="query" placeholder="Filter titles and excerpts"/>
+				</div>
+				<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
+					<label for="library-category" class="text-xs whitespace-nowrap text-surface-300">Source type</label>
+					<select id="library-category" class="select min-h-11 w-full text-sm sm:w-auto" name="category">
+						<option value="">All sources</option>
+						{#each withCustomCategories(['agent','code','documents','obsidian','emails','contacts','calendar']) as category}
+							<option value={category}>{category}</option>
+						{/each}
+					</select>
+				</div>
+				<button class="btn preset-filled-primary-500 min-h-11 w-full text-sm sm:w-auto">Filter</button>
 			</form>
 		{/if}
 		{#if data.view==='Ask'||data.view==='Research'}
 			<form method="POST" use:enhance={enhanceAskOrWatch} class="flex flex-col gap-3 {data.view==='Ask' ? 'pt-8 pb-5' : 'py-10'} sm:flex-row sm:items-center">
 				<input type="hidden" name="intent" value={data.view==='Ask'?'ask':'watch'}/>
-				<input class="input min-w-0 flex-1 text-sm" aria-label="Search terms" name="query" value={askQuery} placeholder="Search your indexed sources" maxlength="500" required/>
+				<div class="flex w-full min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
+					<label for="personal-query" class="text-xs whitespace-nowrap text-surface-300">{data.view==='Ask' ? 'Search terms' : 'Topic to watch'}</label>
+					<input id="personal-query" class="input min-h-11 w-full min-w-0 flex-1 text-sm" name="query" value={askQuery} placeholder={data.view==='Ask' ? 'Search your indexed sources' : 'e.g. Quarterly budget updates'} maxlength="500" required/>
+				</div>
 				{#if data.view==='Ask'}
 					<label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm whitespace-nowrap text-surface-200 select-none">
 						<input id="ask-explain" type="checkbox" class="checkbox" name="explain" value="true" checked={askExplain}/>
@@ -399,9 +408,12 @@
 					</label>
 				{/if}
 				{#if data.view==='Research'}
-					<select class="select text-sm sm:w-auto" name="days" aria-label="Frequency"><option value="7">Weekly</option><option value="1">Daily</option></select>
+					<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
+						<label for="research-frequency" class="text-xs whitespace-nowrap text-surface-300">Frequency</label>
+						<select id="research-frequency" class="select min-h-11 w-full text-sm sm:w-auto" name="days"><option value="7">Weekly</option><option value="1">Daily</option></select>
+					</div>
 				{/if}
-				<button class="btn preset-filled-primary-500 w-full text-sm sm:w-auto" disabled={data.view==='Ask' && pendingAsk}>{data.view==='Ask' ? (pendingAsk ? 'Searching…' : 'Search') : 'Watch topic'}</button>
+				<button class="btn preset-filled-primary-500 min-h-11 w-full text-sm sm:w-auto" disabled={data.view==='Ask' && pendingAsk}>{data.view==='Ask' ? (pendingAsk ? 'Searching…' : 'Search') : 'Watch topic'}</button>
 			</form>
 		{/if}
 		{#if askDegradation}<p role="status" data-testid="ask-degradation" class="mb-4 border-l-2 border-warning-400 pl-4 text-sm text-surface-300">{askDegradation}</p>{/if}

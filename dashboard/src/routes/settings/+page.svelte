@@ -564,7 +564,20 @@
 												<label class="text-sm font-medium text-surface-300" for="essl-{accountId}">Use SSL/TLS</label>
 											</div>
 										</div>
-										<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="epw-{accountId}">Password</label><input id="epw-{accountId}" class="input" type="password" name="password" autocomplete="new-password" placeholder={account.hasPassword ? 'Leave blank to keep existing…' : 'App password or token…'} /></div>
+										<div>
+											<label class="mb-1.5 block text-sm font-medium text-surface-300" for="epw-{accountId}">Password</label>
+											<input
+												id="epw-{accountId}"
+												class="input"
+												type="password"
+												name="password"
+												autocomplete="new-password"
+												aria-describedby="epw-{accountId}-detail"
+											/>
+											<p id="epw-{accountId}-detail" class="mt-1.5 text-sm text-surface-300">
+												{account.hasPassword ? 'Leave blank to keep the existing password.' : 'Enter an app password or token.'}
+											</p>
+										</div>
 										<div class="flex flex-wrap justify-end gap-2 pt-1">
 											<button
 												class="btn preset-filled-primary-500"
@@ -622,7 +635,19 @@
 									<label class="text-sm font-medium text-surface-300" for="new-essl">Use SSL/TLS</label>
 								</div>
 							</div>
-							<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-epw">Password</label><input id="new-epw" class="input" type="password" name="password" autocomplete="current-password" placeholder="App password or token…" required /></div>
+							<div>
+								<label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-epw">Password</label>
+								<input
+									id="new-epw"
+									class="input"
+									type="password"
+									name="password"
+									autocomplete="current-password"
+									aria-describedby="new-epw-detail"
+									required
+								/>
+								<p id="new-epw-detail" class="mt-1.5 text-sm text-surface-300">Enter an app password or token.</p>
+							</div>
 							<div class="flex justify-end pt-1">
 								<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy('email-add')}>
 									{actionBusy('email-add') ? '…' : 'add mailbox'}
