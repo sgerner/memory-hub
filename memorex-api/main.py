@@ -2406,6 +2406,30 @@ def safe_metadata_key(key: str) -> Optional[str]:
     return safe_key
 
 
+def normalize_lifecycle_status_write_value(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = sanitize(str(value)).strip().lower()
+    return cleaned or None
+
+
+def _sync_response_lifecycle_status(
+    response_metadata: Dict[str, Any],
+    sanitized_metadata: Dict[str, Any],
+) -> Dict[str, Any]:
+    if "lifecycle_status" not in sanitized_metadata:
+        return response_metadata
+    synced = {
+        k: v
+        for k, v in response_metadata.items()
+        if safe_metadata_key(k) != "lifecycle_status"
+    }
+    normalized_status = sanitized_metadata["lifecycle_status"]
+    if normalized_status is not None:
+        synced["lifecycle_status"] = normalized_status
+    return synced
+
+
 def sanitize_metadata_columns(
     metadata: Optional[Dict[str, Any]],
     *,
@@ -2416,7 +2440,9 @@ def sanitize_metadata_columns(
         safe_key = safe_metadata_key(k)
         if not safe_key:
             continue
-        if category == "emails" and safe_key == "message_id":
+        if safe_key == "lifecycle_status":
+            sanitized[safe_key] = normalize_lifecycle_status_write_value(v)
+        elif category == "emails" and safe_key == "message_id":
             sanitized[safe_key] = normalize_message_id(v)
         elif category == "emails" and safe_key == "uidvalidity":
             sanitized[safe_key] = normalize_uidvalidity(v)
@@ -4437,7 +4463,8 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                         None,
                     ]
 
-                    for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
+                    sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
+                    for safe_key, val in sanitized_metadata.items():
                         cols.append(safe_key)
                         vals.append(val)
 
@@ -4459,7 +4486,10 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                     _ensure_table(conn, data.category, metadata)
             conn.commit()
         invalidate_search_cache(data.category)
-        response_metadata = {k: v for k, v in metadata.items() if v is not None}
+        response_metadata = _sync_response_lifecycle_status(
+            {k: v for k, v in metadata.items() if v is not None},
+            sanitized_metadata,
+        )
         return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": response_metadata}}
     except Exception as e:
         logger.error(f"Error in /remember: {e}")
@@ -6334,14 +6364,13 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             if data.related_to:
                 metadata["related_to"] = json.dumps(data.related_to)
         previous_metadata = dict(data.previous_metadata or {})
-        resolved_lifecycle_status = ""
+        resolved_lifecycle_status: Optional[str] = None
         for existing_key in [k for k in list(previous_metadata.keys()) if safe_metadata_key(k) == "lifecycle_status"]:
             raw_status = previous_metadata.pop(existing_key)
-            if raw_status is not None:
-                cleaned_status = sanitize(str(raw_status)).strip()
-                if cleaned_status:
-                    resolved_lifecycle_status = cleaned_status
-        if resolved_lifecycle_status.lower() == "active":
+            cleaned_status = normalize_lifecycle_status_write_value(raw_status)
+            if cleaned_status is not None:
+                resolved_lifecycle_status = cleaned_status
+        if resolved_lifecycle_status == "active":
             raise HTTPException(
                 status_code=422,
                 detail="Superseded memory cannot keep lifecycle_status='active'.",
@@ -6449,7 +6478,8 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             0,
             None,
         ]
-        for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
+        sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
+        for safe_key, val in sanitized_metadata.items():
             cols.append(safe_key)
             vals.append(val)
 
@@ -6504,7 +6534,10 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             conn.commit()
 
         invalidate_search_cache([data.previous_category, data.category])
-        response_metadata = {k: v for k, v in metadata.items() if v is not None}
+        response_metadata = _sync_response_lifecycle_status(
+            {k: v for k, v in metadata.items() if v is not None},
+            sanitized_metadata,
+        )
         return {
             "success": True,
             "memory": {
