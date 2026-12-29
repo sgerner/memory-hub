@@ -121,13 +121,10 @@ class Pause:
     def active(self):
         return self.until > time.time()
 
-    def succeeded(self, generation=None):
-        if generation is None:
-            if self.active():
-                return
-        elif generation != self.generation:
-            return
-        self.until, self.error, self.failures = 0.0, "", 0
+    def succeeded(self, generation):
+        """Clear the pause, unless something failed or the provider changed since the request started."""
+        if generation == self.generation:
+            self.until, self.error, self.failures = 0.0, "", 0
 
     def failed(self, error, record_key):
         if error.record:

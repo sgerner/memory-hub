@@ -309,7 +309,7 @@ def test_pause_backs_off_and_starts_over_for_a_new_provider():
     assert not pause.active() and pause.error == ""
 
 
-def test_pause_ignores_stale_or_unversioned_success_during_active_pause_and_recovers():
+def test_pause_ignores_stale_success_and_recovers():
     pause = provider.Pause()
     pause.use(API)
     before_failure = pause.generation
@@ -327,13 +327,6 @@ def test_pause_ignores_stale_or_unversioned_success_during_active_pause_and_reco
     assert pause.failures == 1
     assert pause.error == "HTTP 429: Rate limited"
 
-    # A no-argument succeeded() call during an active pause is also ignored.
-    pause.succeeded()
-    assert pause.active()
-    assert pause.until == expected_until
-    assert pause.failures == 1
-    assert pause.error == "HTTP 429: Rate limited"
-
     # Another failure while already paused still increments generation.
     pause.failed(provider.ProviderError("HTTP 429: Still limited", retry_after=1800), ("agent", 2))
     assert pause.generation > after_failure
@@ -342,7 +335,7 @@ def test_pause_ignores_stale_or_unversioned_success_during_active_pause_and_reco
     assert pause.active()
     assert pause.error == "HTTP 429: Still limited"
 
-    # Once the pause expires, a fresh request with the current generation (or no-arg succeeded()) clears it.
+    # Once the pause expires, a fresh request with the current generation clears it.
     pause.until = 0.0
     assert not pause.active()
     pause.succeeded(pause.generation)
@@ -350,12 +343,6 @@ def test_pause_ignores_stale_or_unversioned_success_during_active_pause_and_reco
     assert pause.until == 0.0
     assert pause.failures == 0
     assert pause.error == ""
-
-    # No-arg succeeded() also clears expired failure state.
-    pause.failed(provider.ProviderError("HTTP 503: Unavailable"), ("agent", 3))
-    pause.until = 0.0
-    pause.succeeded()
-    assert pause.failures == 0 and pause.error == ""
 
     # Switching providers advances generation monotonically so old requests cannot match a new pause.
     old_provider_gen = pause.generation
