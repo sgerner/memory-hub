@@ -114,11 +114,8 @@
 				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
 			}) => {
 				try {
-					if (action === 'store') {
-						await update({ invalidateAll: false, reset: false });
-					} else {
-						await update({ invalidateAll: false });
-					}
+					// A failed store keeps the typed values; everything else resets as usual.
+					await update({ invalidateAll: false, reset: action !== 'store' || result.type === 'success' });
 					if (action === 'recall') {
 						const returnedProject =
 							form?.operation === 'recall' && typeof form.project === 'string'
@@ -126,14 +123,9 @@
 								: searchProject.trim();
 						searchProject = returnedProject;
 						if (projectInput) projectInput.value = returnedProject;
-					} else if (action === 'store') {
-						if (result.type === 'success') {
-							await tick();
-							draft = '';
-							recordProject = data.project;
-						} else if (form?.operation === 'store' && typeof form.project === 'string') {
-							recordProject = form.project;
-						}
+					} else if (action === 'store' && result.type === 'success') {
+						await tick();
+						recordProject = data.project;
 					}
 					const target = options?.invalidate === undefined ? 'app:memories' : options.invalidate;
 					if (target && result.type === 'success') {
@@ -265,18 +257,17 @@
 
 	$effect(() => {
 		recordsProject = data.project;
-		recordProject = data.project;
+	});
+
+	// Derived so that reloads with an unchanged project filter don't overwrite what was typed.
+	const filterProject = $derived(data.project);
+	$effect(() => {
+		recordProject = filterProject;
 	});
 
 	$effect(() => {
 		if (form?.operation === 'recall' && typeof form.project === 'string') {
 			searchProject = form.project;
-		}
-	});
-
-	$effect(() => {
-		if (form?.operation === 'store' && typeof form.project === 'string') {
-			recordProject = form.project;
 		}
 	});
 
