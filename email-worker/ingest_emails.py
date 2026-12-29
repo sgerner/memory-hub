@@ -1020,6 +1020,8 @@ def remove_dead_letter(ledger, account_name, folder_name, uidvalidity, uid):
 
 
 def prune_dead_letters_for_uidvalidity(ledger, account_name, folder_name, current_uidvalidity):
+    if not _is_valid_uidvalidity(current_uidvalidity):
+        return 0
     accounts = ledger.get("accounts")
     if not isinstance(accounts, dict):
         return 0
@@ -1053,6 +1055,8 @@ def _has_stale_dead_letter_epochs(ledger, account_name, observed_epochs):
     if not isinstance(account_bucket, dict):
         return False
     for folder_name, current_uidvalidity in observed_epochs.items():
+        if not _is_valid_uidvalidity(current_uidvalidity):
+            continue
         folder_bucket = account_bucket.get(folder_name)
         if not isinstance(folder_bucket, dict):
             continue
@@ -1281,6 +1285,22 @@ def is_active_memory_metadata(metadata):
         return False
     status = metadata.get("lifecycle_status")
     return status is None or str(status).strip() == "" or str(status).strip().lower() == "active"
+
+
+def _is_valid_uidvalidity(value):
+    text = sanitize_str(value).strip()
+    return text.isascii() and text.isdigit() and int(text) > 0
+
+
+def _extract_uidvalidity(selected):
+    if not isinstance(selected, dict):
+        return ""
+    raw = selected.get(b"UIDVALIDITY")
+    if raw is None or raw == "":
+        raw = selected.get("UIDVALIDITY")
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", errors="replace")
+    return sanitize_str(raw).strip()
 
 
 def _same_uidvalidity(left, right):
@@ -4253,11 +4273,13 @@ def replay_dead_letters(
                         stats["transient_failures"] += 1
                         continue
 
-                    live_uidvalidity = sanitize_str(
-                        selected.get(b"UIDVALIDITY") or selected.get("UIDVALIDITY")
-                    ).strip()
-                    if not live_uidvalidity:
-                        logger.warning("Replay: missing UIDVALIDITY for %s/%s; skipping folder", acct_name, current_folder)
+                    live_uidvalidity = _extract_uidvalidity(selected)
+                    if not _is_valid_uidvalidity(live_uidvalidity):
+                        logger.warning(
+                            "Replay: invalid or missing UIDVALIDITY for %s/%s; skipping folder",
+                            acct_name,
+                            current_folder,
+                        )
                         continue
 
                     folder_bucket = account_bucket.get(current_folder)
@@ -4303,6 +4325,8 @@ def replay_dead_letters(
 
                         uid_keys = sorted(epoch_bucket.keys(), key=_entry_sort_key)
                         idx = 0
+                        # Entries at idx that must be fetched one at a time.
+                        confirm_alone = 0
                         while idx < len(uid_keys):
                             if transient_abort or folder_abort:
                                 break
@@ -4330,7 +4354,8 @@ def replay_dead_letters(
                                 continue
 
                             chunk_is_delete = (first_entry.get("operation") or "ingest") == "delete"
-                            max_chunk_size = 1 if batch_disabled else DEFAULT_BODY_FETCH_CHUNK_SIZE
+                            max_chunk_size = 1 if batch_disabled or confirm_alone else DEFAULT_BODY_FETCH_CHUNK_SIZE
+                            confirm_alone = max(0, confirm_alone - 1)
                             if limit is not None:
                                 remaining_budget = max(0, limit - stats["attempted"])
                                 max_chunk_size = min(max_chunk_size, remaining_budget)
@@ -4373,11 +4398,15 @@ def replay_dead_letters(
                                         header_map = fetch_message_headers(client, chunk_uids)
                                         header_parse_errors = {}
                                     if not isinstance(header_map, dict):
-                                        header_map = {}
+                                        raise TypeError(
+                                            f"Expected dict from fetch_message_headers, got {type(header_map).__name__}"
+                                        )
                                 else:
                                     fetched_bodies = fetch_message_bodies(client, chunk_uids)
                                     if not isinstance(fetched_bodies, dict):
-                                        fetched_bodies = {}
+                                        raise TypeError(
+                                            f"Expected dict from fetch_message_bodies, got {type(fetched_bodies).__name__}"
+                                        )
                             except Exception as error:
                                 if len(chunk_entries) > 1:
                                     batch_disabled = True
@@ -4413,11 +4442,14 @@ def replay_dead_letters(
 
                             try:
                                 selected_after = client.select_folder(current_folder, readonly=True)
+                                after_uidvalidity = _extract_uidvalidity(selected_after)
+                                if not _is_valid_uidvalidity(after_uidvalidity):
+                                    raise ValueError("invalid or missing UIDVALIDITY")
                             except Exception as error:
                                 uid_key, _entry, uid = chunk_entries[0]
                                 stats["attempted"] += 1
                                 logger.warning(
-                                    "Replay: IMAP fetch failed for %s/%s UID %s (%s)",
+                                    "Replay: post-fetch UIDVALIDITY check failed for %s/%s UID %s (%s)",
                                     acct_name,
                                     current_folder,
                                     uid,
@@ -4435,9 +4467,6 @@ def replay_dead_letters(
                                 folder_abort = True
                                 break
 
-                            after_uidvalidity = sanitize_str(
-                                selected_after.get(b"UIDVALIDITY") or selected_after.get("UIDVALIDITY")
-                            ).strip()
                             if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
                                 pending_mutations.append(
                                     ("prune_uidvalidity", acct_name, current_folder, after_uidvalidity)
@@ -4448,7 +4477,17 @@ def replay_dead_letters(
                                 break
 
                             idx = scan_idx
+                            omitted_keys = []
                             for uid_key, entry, uid in chunk_entries:
+                                if (
+                                    not chunk_is_delete
+                                    and len(chunk_entries) > 1
+                                    and fetched_bodies.get(uid) is None
+                                ):
+                                    # A batched response can omit a live message; only a
+                                    # single-UID fetch is trusted to prune it.
+                                    omitted_keys.append(uid_key)
+                                    continue
                                 stats["attempted"] += 1
 
                                 if chunk_is_delete:
@@ -4560,6 +4599,9 @@ def replay_dead_letters(
                                     header_map.clear()
                                     transient_abort = True
                                     break
+
+                            uid_keys[idx:idx] = omitted_keys
+                            confirm_alone += len(omitted_keys)
 
             flush_pending_mutations(ignore_errors=False)
     except BaseException:
