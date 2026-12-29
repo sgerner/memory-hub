@@ -482,19 +482,11 @@ def strip_existing_enrichment(content: str) -> str:
     if not text:
         return ""
 
-    if text.startswith("Enrichment:"):
+    if text.startswith("Enrichment:\nCategory:"):
         parts = text.split("\n\n", 1)
         if len(parts) == 2:
             return parts[1].strip()
         return ""
-
-    summary_index = text.find("Summary:")
-    if 0 <= summary_index < 2000:
-        separator_index = text.find("\n\n", summary_index)
-        if separator_index != -1:
-            prefix = text[:summary_index]
-            if "\n" in prefix or "Body:" in prefix or "Subject:" in prefix:
-                return text[separator_index + 2 :].strip()
 
     return text
 
