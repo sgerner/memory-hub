@@ -221,11 +221,11 @@ function boundedRecallQuery(value) {
 }
 
 function projectFor(profile, cwd) {
+  if (profile !== 'coding') return null;
   if (Object.prototype.hasOwnProperty.call(process.env, 'MEMORY_HUB_PROJECT')) {
     const explicitProject = String(process.env.MEMORY_HUB_PROJECT || '').trim();
     return explicitProject ? explicitProject : null;
   }
-  if (profile !== 'coding') return null;
 
   const workingDirectory = String(cwd || process.env.PWD || process.cwd());
   const git = (...args) => execFileSync('git', ['-C', workingDirectory, ...args], {
