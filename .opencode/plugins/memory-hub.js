@@ -362,11 +362,33 @@ function projectName(worktree) {
   return basename(worktree);
 }
 
+function configuredProject() {
+  const value = process.env.MEMORY_HUB_PROJECT;
+  if (value === undefined || !value.trim()) return undefined;
+  const project = value.trim();
+  if ([...project].length > 200) {
+    throw new Error("MEMORY_HUB_PROJECT must be at most 200 Unicode characters");
+  }
+  return project;
+}
+
+function validateProject(value) {
+  if (value === undefined) return undefined;
+  const project = value.trim();
+  if (!project) return undefined;
+  if ([...project].length > 200) {
+    throw new Error("project must be at most 200 Unicode characters");
+  }
+  return project;
+}
+
 function memoryTools(worktree) {
   const defaultProfile = process.env.MEMORY_HUB_PROFILE || "coding";
   const mailEnabled = MAIL_PROFILES.includes(defaultProfile) && Boolean(process.env.MEMORY_MAIL_TOKEN);
-  const configuredProject = process.env.MEMORY_HUB_PROJECT;
-  const project = configuredProject ?? projectName(worktree);
+  const project =
+    process.env.MEMORY_HUB_PROJECT !== undefined
+      ? configuredProject()
+      : projectName(worktree) || undefined;
   return {
     memory_health: tool({
       description: "Check whether Memory Hub is reachable.",
@@ -400,11 +422,12 @@ function memoryTools(worktree) {
         const minScore = parseMinScore(args.minScore);
         const metadata = objectMetadata(args.metadata);
         const parsedFilters = parseFilters(args.filters);
-        const scope = args.project ?? (
-          profile === "coding" && !explicit.length && !hasExplicitProjectFilter(metadata, parsedFilters)
-            ? project
-            : undefined
-        );
+        const scope =
+          args.project !== undefined
+            ? validateProject(args.project)
+            : profile === "coding" && !explicit.length && !hasExplicitProjectFilter(metadata, parsedFilters)
+              ? project
+              : undefined;
         const result = await gatewayRequest("/v1/recall", {
           method: "POST",
           body: {
@@ -761,8 +784,9 @@ function memoryTools(worktree) {
           reason: args.reason || "Superseded by a corrected or newer memory",
           metadata,
         };
-        if (args.category) {
-          body.category = args.category;
+        const trimmedCategory = typeof args.category === "string" ? args.category.trim() : "";
+        if (trimmedCategory) {
+          body.category = trimmedCategory;
         }
         if (args.inheritProjectScope !== undefined) {
           body.inherit_project_scope = args.inheritProjectScope;
