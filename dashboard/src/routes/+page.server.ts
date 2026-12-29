@@ -157,7 +157,23 @@ export const actions: Actions = {
 		}
 		const input = await request.formData();
 		const content = String(input.get('content') ?? '').trim();
-		if (!content) return fail(400, { operation: 'store', message: 'Memory content is required.' });
+		const projectCheck = validateRecallProject(input.get('project'));
+		if (!content) {
+			return fail(400, {
+				operation: 'store',
+				project: projectCheck.value,
+				message: 'Memory content is required.'
+			});
+		}
+		if (!projectCheck.ok) {
+			return fail(400, {
+				operation: 'store',
+				error: true,
+				project: projectCheck.value,
+				message: projectCheck.message
+			});
+		}
+		const project = projectCheck.value;
 		await gateway('/v1/memories', {
 			method: 'POST',
 			body: JSON.stringify({
@@ -167,10 +183,11 @@ export const actions: Actions = {
 				retention: String(input.get('retention') ?? 'normal'),
 				importance: Number(input.get('importance') ?? 0.5),
 				confidence: Number(input.get('confidence') ?? 0.8),
-				source_agent: 'dashboard'
+				source_agent: 'dashboard',
+				...(project ? { metadata: { project } } : {})
 			})
 		});
-		return { operation: 'store', message: 'Memory stored.' };
+		return { operation: 'store', project, message: 'Memory stored.' };
 	},
 	archive: async ({ request }) => changeLifecycle(request, 'archive'),
 	forget: async ({ request }) => changeLifecycle(request, 'forget'),
