@@ -2903,6 +2903,12 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
         )
         self.assertEqual(worker.count_dead_letters(ledger, "acct"), 0)
 
+    def test_extract_uidvalidity_accepts_int_bytes_and_str(self):
+        for raw in (55, b"55", "55"):
+            for key in (b"UIDVALIDITY", "UIDVALIDITY"):
+                with self.subTest(raw=raw, key=key):
+                    self.assertEqual(worker._extract_uidvalidity({key: raw}), "55")
+
     def test_replay_invalid_post_fetch_uidvalidity_aborts_without_pruning(self):
         for label, bad_after in (
             ("empty_dict", {}),
@@ -3031,7 +3037,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                 self.assertEqual(stats["pruned"], 0)
                 self.assertEqual(stats["remaining"], 2)
 
-    def test_replay_partial_batch_fetch_recovers_omitted_uid_and_disables_batching(self):
+    def test_replay_partial_batch_fetch_recovers_omitted_uid_and_keeps_batching(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             accounts_path = Path(temp_dir) / "accounts.json"
             dl_path = Path(temp_dir) / "dead-letter.json"
@@ -3095,11 +3101,10 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                     list(range(1, 21)),
                     [2],
                     [19],
-                    [21],
-                    [22],
+                    [21, 22],
                 ],
             )
-            self.assertEqual(pushed_uids, [uid for uid in range(1, 23) if uid != 19])
+            self.assertEqual(sorted(pushed_uids), [uid for uid in range(1, 23) if uid != 19])
             self.assertEqual(stats["attempted"], 22)
             self.assertEqual(stats["replayed"], 21)
             self.assertEqual(stats["removed"], 21)
@@ -3108,12 +3113,12 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
 
     def test_replay_partial_batch_fallback_edge_cases(self):
         cases = (
-            ("fallback_exception", "raise", {b"UIDVALIDITY": 55}, 0, 1, 2),
-            ("fallback_non_dict", "non_dict", {b"UIDVALIDITY": 55}, 0, 1, 2),
-            ("fallback_missing_uidvalidity", "ok", {}, 0, 1, 2),
-            ("fallback_zero_uidvalidity", "ok", {b"UIDVALIDITY": 0}, 0, 1, 2),
-            ("fallback_non_dict_select", "ok", None, 0, 1, 2),
-            ("fallback_changed_uidvalidity", "ok", {b"UIDVALIDITY": 56}, 2, 0, 0),
+            ("fallback_exception", "raise", {b"UIDVALIDITY": 55}, 0, 1, 1),
+            ("fallback_non_dict", "non_dict", {b"UIDVALIDITY": 55}, 0, 1, 1),
+            ("fallback_missing_uidvalidity", "ok", {}, 0, 1, 1),
+            ("fallback_zero_uidvalidity", "ok", {b"UIDVALIDITY": 0}, 0, 1, 1),
+            ("fallback_non_dict_select", "ok", None, 0, 1, 1),
+            ("fallback_changed_uidvalidity", "ok", {b"UIDVALIDITY": 56}, 1, 0, 0),
         )
         for label, fetch_mode, fallback_select_resp, expected_pruned, expected_transient, expected_remaining in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as temp_dir:
@@ -3184,9 +3189,9 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                      patch.object(worker, "push_to_memory", side_effect=fake_push):
                     stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
 
-                self.assertEqual(pushed_uids, [1])
-                self.assertEqual(stats["replayed"], 1)
-                self.assertEqual(stats["removed"], 1)
+                self.assertEqual(pushed_uids, [1, 3])
+                self.assertEqual(stats["replayed"], 2)
+                self.assertEqual(stats["removed"], 2)
                 self.assertEqual(stats["pruned"], expected_pruned)
                 self.assertEqual(stats["transient_failures"], expected_transient)
                 self.assertEqual(stats["remaining"], expected_remaining)

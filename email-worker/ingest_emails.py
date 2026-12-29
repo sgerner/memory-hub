@@ -1298,6 +1298,8 @@ def _extract_uidvalidity(selected):
     raw = selected.get(b"UIDVALIDITY")
     if raw is None or raw == "":
         raw = selected.get("UIDVALIDITY")
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", errors="replace")
     return sanitize_str(raw).strip()
 
 
@@ -4323,6 +4325,8 @@ def replay_dead_letters(
 
                         uid_keys = sorted(epoch_bucket.keys(), key=_entry_sort_key)
                         idx = 0
+                        # Entries at idx that must be fetched one at a time.
+                        confirm_alone = 0
                         while idx < len(uid_keys):
                             if transient_abort or folder_abort:
                                 break
@@ -4350,7 +4354,8 @@ def replay_dead_letters(
                                 continue
 
                             chunk_is_delete = (first_entry.get("operation") or "ingest") == "delete"
-                            max_chunk_size = 1 if batch_disabled else DEFAULT_BODY_FETCH_CHUNK_SIZE
+                            max_chunk_size = 1 if batch_disabled or confirm_alone else DEFAULT_BODY_FETCH_CHUNK_SIZE
+                            confirm_alone = max(0, confirm_alone - 1)
                             if limit is not None:
                                 remaining_budget = max(0, limit - stats["attempted"])
                                 max_chunk_size = min(max_chunk_size, remaining_budget)
@@ -4437,11 +4442,14 @@ def replay_dead_letters(
 
                             try:
                                 selected_after = client.select_folder(current_folder, readonly=True)
+                                after_uidvalidity = _extract_uidvalidity(selected_after)
+                                if not _is_valid_uidvalidity(after_uidvalidity):
+                                    raise ValueError("invalid or missing UIDVALIDITY")
                             except Exception as error:
                                 uid_key, _entry, uid = chunk_entries[0]
                                 stats["attempted"] += 1
                                 logger.warning(
-                                    "Replay: IMAP fetch failed for %s/%s UID %s (%s)",
+                                    "Replay: post-fetch UIDVALIDITY check failed for %s/%s UID %s (%s)",
                                     acct_name,
                                     current_folder,
                                     uid,
@@ -4459,30 +4467,6 @@ def replay_dead_letters(
                                 folder_abort = True
                                 break
 
-                            after_uidvalidity = _extract_uidvalidity(selected_after)
-                            if not _is_valid_uidvalidity(after_uidvalidity):
-                                uid_key, _entry, uid = chunk_entries[0]
-                                stats["attempted"] += 1
-                                logger.warning(
-                                    "Replay: invalid or missing post-fetch UIDVALIDITY for %s/%s UID %s; "
-                                    "aborting folder without pruning",
-                                    acct_name,
-                                    current_folder,
-                                    uid,
-                                )
-                                pending_mutations.append((
-                                    "update_entry",
-                                    acct_name,
-                                    current_folder,
-                                    stored_validity,
-                                    uid_key,
-                                    {"last_replayed_at": utc_now()},
-                                ))
-                                stats["transient_failures"] += 1
-                                fetched_bodies.clear()
-                                header_map.clear()
-                                folder_abort = True
-                                break
                             if not _same_uidvalidity(after_uidvalidity, live_uidvalidity):
                                 pending_mutations.append(
                                     ("prune_uidvalidity", acct_name, current_folder, after_uidvalidity)
@@ -4493,7 +4477,17 @@ def replay_dead_letters(
                                 break
 
                             idx = scan_idx
+                            omitted_keys = []
                             for uid_key, entry, uid in chunk_entries:
+                                if (
+                                    not chunk_is_delete
+                                    and len(chunk_entries) > 1
+                                    and fetched_bodies.get(uid) is None
+                                ):
+                                    # A batched response can omit a live message; only a
+                                    # single-UID fetch is trusted to prune it.
+                                    omitted_keys.append(uid_key)
+                                    continue
                                 stats["attempted"] += 1
 
                                 if chunk_is_delete:
@@ -4523,95 +4517,6 @@ def replay_dead_letters(
                                     }))
                                 else:
                                     msg_data = fetched_bodies.pop(uid, None)
-                                    if msg_data is None and len(chunk_entries) > 1:
-                                        batch_disabled = True
-                                        try:
-                                            fallback_bodies = fetch_message_bodies(client, [uid])
-                                            if not isinstance(fallback_bodies, dict):
-                                                raise TypeError(
-                                                    f"Expected dict from fetch_message_bodies, "
-                                                    f"got {type(fallback_bodies).__name__}"
-                                                )
-                                        except Exception as error:
-                                            logger.warning(
-                                                "Replay: single-UID fallback IMAP fetch failed for %s/%s UID %s (%s)",
-                                                acct_name,
-                                                current_folder,
-                                                uid,
-                                                type(error).__name__,
-                                            )
-                                            pending_mutations.append((
-                                                "update_entry",
-                                                acct_name,
-                                                current_folder,
-                                                stored_validity,
-                                                uid_key,
-                                                {"last_replayed_at": utc_now()},
-                                            ))
-                                            stats["transient_failures"] += 1
-                                            fetched_bodies.clear()
-                                            header_map.clear()
-                                            folder_abort = True
-                                            break
-
-                                        try:
-                                            fallback_selected = client.select_folder(current_folder, readonly=True)
-                                        except Exception as error:
-                                            logger.warning(
-                                                "Replay: single-UID fallback UIDVALIDITY check failed for %s/%s UID %s (%s)",
-                                                acct_name,
-                                                current_folder,
-                                                uid,
-                                                type(error).__name__,
-                                            )
-                                            pending_mutations.append((
-                                                "update_entry",
-                                                acct_name,
-                                                current_folder,
-                                                stored_validity,
-                                                uid_key,
-                                                {"last_replayed_at": utc_now()},
-                                            ))
-                                            stats["transient_failures"] += 1
-                                            fetched_bodies.clear()
-                                            header_map.clear()
-                                            folder_abort = True
-                                            break
-
-                                        fallback_uidvalidity = _extract_uidvalidity(fallback_selected)
-                                        if not _is_valid_uidvalidity(fallback_uidvalidity):
-                                            logger.warning(
-                                                "Replay: invalid or missing post-fallback UIDVALIDITY for %s/%s UID %s; "
-                                                "aborting folder without pruning",
-                                                acct_name,
-                                                current_folder,
-                                                uid,
-                                            )
-                                            pending_mutations.append((
-                                                "update_entry",
-                                                acct_name,
-                                                current_folder,
-                                                stored_validity,
-                                                uid_key,
-                                                {"last_replayed_at": utc_now()},
-                                            ))
-                                            stats["transient_failures"] += 1
-                                            fetched_bodies.clear()
-                                            header_map.clear()
-                                            folder_abort = True
-                                            break
-
-                                        if not _same_uidvalidity(fallback_uidvalidity, live_uidvalidity):
-                                            pending_mutations.append(
-                                                ("prune_uidvalidity", acct_name, current_folder, fallback_uidvalidity)
-                                            )
-                                            fetched_bodies.clear()
-                                            header_map.clear()
-                                            folder_abort = True
-                                            break
-
-                                        msg_data = fallback_bodies.pop(uid, None)
-
                                     if msg_data is None:
                                         logger.warning(
                                             "Replay: UID %s not found in %s/%s under UIDVALIDITY %s; pruning expunged entry",
@@ -4694,6 +4599,9 @@ def replay_dead_letters(
                                     header_map.clear()
                                     transient_abort = True
                                     break
+
+                            uid_keys[idx:idx] = omitted_keys
+                            confirm_alone += len(omitted_keys)
 
             flush_pending_mutations(ignore_errors=False)
     except BaseException:
