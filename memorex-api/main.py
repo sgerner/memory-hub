@@ -5235,7 +5235,7 @@ CROSS JOIN LATERAL (
 CROSS JOIN LATERAL (
     SELECT CASE
         WHEN norm.norm_text = '' THEN ''
-        WHEN LEFT(norm.norm_text, 11) = 'Enrichment:' THEN
+        WHEN LEFT(norm.norm_text, 21) = E'Enrichment:\\nCategory:' THEN
             CASE
                 WHEN STRPOS(norm.norm_text, E'\\n\\n') > 0 THEN
                     BTRIM(
@@ -5244,22 +5244,6 @@ CROSS JOIN LATERAL (
                     )
                 ELSE ''
             END
-        WHEN STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') > 0
-             AND STRPOS(SUBSTRING(norm.norm_text FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')), E'\\n\\n') > 0
-             AND (
-                 STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), E'\\n') > 0
-                 OR STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), 'Body:') > 0
-                 OR STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), 'Subject:') > 0
-             ) THEN
-            BTRIM(
-                SUBSTRING(
-                    norm.norm_text
-                    FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')
-                         + STRPOS(SUBSTRING(norm.norm_text FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')), E'\\n\\n')
-                         + 1
-                ),
-                {EMAIL_TRIM_CHARS_SQL}
-            )
         ELSE norm.norm_text
     END AS body
     LIMIT 1
@@ -5271,11 +5255,11 @@ EMAIL_NON_EMPTY_BODY_SQL = f"""(
     CASE
         WHEN t.document IS NULL OR t.document = '' THEN FALSE
         WHEN BTRIM(LEFT(t.document, 1), {EMAIL_TRIM_CHARS_SQL}) <> ''
-             AND LEFT(t.document, 11) <> 'Enrichment:' THEN TRUE
+             AND LEFT(t.document, 21) <> E'Enrichment:\\nCategory:' THEN TRUE
         ELSE (
             BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}) <> ''
             AND (
-                LEFT(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), 11) <> 'Enrichment:'
+                LEFT(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), 21) <> E'Enrichment:\\nCategory:'
                 OR STRPOS(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), E'\\n\\n') > 0
             )
         )
