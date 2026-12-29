@@ -300,7 +300,7 @@ function objectMetadata(value) {
 
 function storeMetadata(category, value) {
   const result = objectMetadata(value);
-  if (category === "agent" && DEFAULT_PROFILE === "coding" && result.project === undefined) {
+  if (category === "agent" && DEFAULT_PROFILE === "coding" && !hasExplicitProjectFilter(result)) {
     const project = configuredProject();
     if (project) result.project = project;
   }

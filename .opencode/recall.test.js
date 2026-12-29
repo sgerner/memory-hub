@@ -941,3 +941,59 @@ test("OpenCode memory_supersede trims padded category and omits blank category",
     assert.equal("category" in requests.at(-1), false);
   }
 });
+
+test("OpenCode memory_store skips default project injection for explicit project alias keys and project: null", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  process.env.MEMORY_HUB_PROFILE = "coding";
+  process.env.MEMORY_HUB_PROJECT = "repo-a";
+  t.after(() => {
+    delete process.env.MEMORY_HUB_PROFILE;
+    delete process.env.MEMORY_HUB_PROJECT;
+  });
+
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ id: "mem-1", status: "ok" });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  // Default unscoped case and non-project metadata inject MEMORY_HUB_PROJECT for category="agent".
+  await tool.memory_store.execute({ content: "Workspace rule." });
+  assert.deepEqual(requests.at(-1).metadata, { project: "repo-a" });
+
+  await tool.memory_store.execute({ content: "Workspace rule with topic.", metadata: { topic: "infra" } });
+  assert.deepEqual(requests.at(-1).metadata, { topic: "infra", project: "repo-a" });
+
+  // Explicit repo, repository, enrichment_project, and mixed-case/padded keys suppress default project injection.
+  const aliasMetadataCases = [
+    { repo: "repo-b" },
+    { repository: "org/repo-b" },
+    { enrichment_project: "repo-b" },
+    { Repo: "repo-b" },
+    { "  Repository  ": "org/repo-b" },
+    { ENRICHMENT_PROJECT: "repo-b" },
+    { Project: "repo-b" },
+  ];
+  for (const meta of aliasMetadataCases) {
+    await tool.memory_store.execute({ content: "Cross-repo rule (object).", metadata: meta });
+    assert.deepEqual(requests.at(-1).metadata, meta);
+    assert.equal("project" in requests.at(-1).metadata, false, `object metadata should omit project for ${JSON.stringify(meta)}`);
+
+    await tool.memory_store.execute({ content: "Cross-repo rule (JSON).", metadata: JSON.stringify(meta) });
+    assert.deepEqual(requests.at(-1).metadata, meta);
+    assert.equal("project" in requests.at(-1).metadata, false, `JSON metadata should omit project for ${JSON.stringify(meta)}`);
+  }
+
+  // Explicit project: null is preserved (both plain object and JSON string).
+  await tool.memory_store.execute({ content: "Global rule (object).", metadata: { project: null, topic: "global" } });
+  assert.deepEqual(requests.at(-1).metadata, { project: null, topic: "global" });
+
+  await tool.memory_store.execute({ content: "Global rule (JSON).", metadata: JSON.stringify({ project: null }) });
+  assert.deepEqual(requests.at(-1).metadata, { project: null });
+
+  // Non-agent categories do not inject the default project.
+  await tool.memory_store.execute({ content: "Non-agent note.", category: "notes" });
+  assert.deepEqual(requests.at(-1).metadata, {});
+});

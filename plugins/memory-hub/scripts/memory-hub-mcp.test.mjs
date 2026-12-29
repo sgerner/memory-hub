@@ -223,4 +223,59 @@ for (const target of MCP_SERVERS) {
     assert.ok(!invalidRes.isError, `memory_supersede failed for invalid category: ${invalidRes.content?.[0]?.text}`);
     assert.equal(gateway.requests.at(-1).body.category, 'INVALID!');
   });
+
+  test(`${target.name} memory_store skips default project injection for explicit project alias keys and project: null`, async (t) => {
+    const gateway = await startMockGateway(t);
+    const client = await connectMcpClient(t, target.script, gateway.url, {
+      MEMORY_HUB_PROFILE: 'coding',
+      MEMORY_HUB_PROJECT: 'repo-a',
+    });
+
+    // Default unscoped case and non-project metadata inject MEMORY_HUB_PROJECT for category="agent".
+    for (const extra of [{}, { metadata: JSON.stringify({ topic: 'infra' }) }]) {
+      const res = await client.callTool({
+        name: 'memory_store',
+        arguments: { content: 'Workspace rule.', ...extra },
+      });
+      assert.ok(!res.isError, `memory_store failed for ${JSON.stringify(extra)}: ${res.content?.[0]?.text}`);
+      assert.equal(gateway.requests.at(-1).body.metadata.project, 'repo-a');
+    }
+
+    // Explicit repo, repository, enrichment_project, and mixed-case/padded keys suppress default project injection.
+    const aliasMetadataCases = [
+      { repo: 'repo-b' },
+      { repository: 'org/repo-b' },
+      { enrichment_project: 'repo-b' },
+      { Repo: 'repo-b' },
+      { '  Repository  ': 'org/repo-b' },
+      { ENRICHMENT_PROJECT: 'repo-b' },
+      { Project: 'repo-b' },
+    ];
+    for (const meta of aliasMetadataCases) {
+      const res = await client.callTool({
+        name: 'memory_store',
+        arguments: { content: 'Cross-repo rule.', metadata: JSON.stringify(meta) },
+      });
+      assert.ok(!res.isError, `memory_store failed for ${JSON.stringify(meta)}: ${res.content?.[0]?.text}`);
+      const sentMetadata = gateway.requests.at(-1).body.metadata;
+      assert.deepEqual(sentMetadata, meta);
+      assert.equal('project' in sentMetadata, false, `metadata.project should not be injected for ${JSON.stringify(meta)}`);
+    }
+
+    // Explicit project: null is preserved instead of overwritten.
+    const nullRes = await client.callTool({
+      name: 'memory_store',
+      arguments: { content: 'Unscoped global rule.', metadata: JSON.stringify({ project: null, topic: 'global' }) },
+    });
+    assert.ok(!nullRes.isError, `memory_store failed for project: null: ${nullRes.content?.[0]?.text}`);
+    assert.deepEqual(gateway.requests.at(-1).body.metadata, { project: null, topic: 'global' });
+
+    // Non-agent categories do not inject the default project.
+    const nonAgentRes = await client.callTool({
+      name: 'memory_store',
+      arguments: { content: 'Non-agent note.', category: 'notes' },
+    });
+    assert.ok(!nonAgentRes.isError, `memory_store failed for category=notes: ${nonAgentRes.content?.[0]?.text}`);
+    assert.deepEqual(gateway.requests.at(-1).body.metadata, {});
+  });
 }
