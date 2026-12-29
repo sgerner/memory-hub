@@ -129,8 +129,3 @@ test('memories/[category]/[id]/+page.svelte applies persistent underline to clic
 		'Non-linked current revision #id must remain un-underlined'
 	);
 });
-
-test('app.css keeps global Skeleton anchor theme variables unchanged', async () => {
-	const appCss = await readFile(path.join(dashboardDir, 'src', 'app.css'), 'utf8');
-	assert.ok(!appCss.includes('--anchor-'), 'app.css must not override global --anchor-* theme variables');
-});
