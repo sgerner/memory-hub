@@ -720,13 +720,14 @@ class WorkerRuntime:
 
     async def test_connection(self):
         """Send one short note through the chosen provider, without saving anything."""
+        generation = self.pause.generation
         text = await self.complete(
             build_system_prompt("agent"),
             build_user_prompt("agent", "Chose PostgreSQL over SQLite because several workers write at once.", 1000),
         )
         if extract_json_object(text) is None:
             raise ProviderError("The model replied, but not in the format enrichment needs. Try another model")
-        self.pause.succeeded()
+        self.pause.succeeded(generation)
 
     async def reflect(self):
         await asyncio.sleep(REFLECTION_START_DELAY_SECONDS)
@@ -957,6 +958,7 @@ async def enrich_with_connection(session, runtime, item, settings):
     record_key = (category, item["id"])
     if runtime.pause.active():
         return "RATE_LIMIT"
+    generation = runtime.pause.generation
     try:
         text = await provider_connection.complete(
             session,
@@ -980,7 +982,7 @@ async def enrich_with_connection(session, runtime, item, settings):
             return "RECORD_ERROR"
         logger.warning("Enrichment through %s failed: %s", provider_connection.describe(chosen), exc)
         return "RATE_LIMIT"
-    runtime.pause.succeeded()
+    runtime.pause.succeeded(generation)
     return normalize_enrichment(text, category)
 
 
