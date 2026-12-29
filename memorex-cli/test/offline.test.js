@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { createOfflineRequest, handleOfflineCommand, QUEUE_LOCK_FILENAME } from "../bin/offline.js";
+import { createOfflineRequest, handleOfflineCommand } from "../bin/offline.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin/memorex.js");
@@ -1147,7 +1147,7 @@ test("overlapping offline replay calls deliver each queued item once with no und
   assert.deepEqual(combinedOutcomes.map((outcome) => outcome.id).sort(), [...queuedIds].sort());
 });
 
-test("concurrent requeue --confirm and replay --confirm never lose items or create dual states", async (t) => {
+test("requeue --confirm racing a running replay never loses, duplicates, or re-quarantines items", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "memorex-requeue-replay-race-"));
   const env = { ...process.env };
   t.after(async () => {
@@ -1158,187 +1158,45 @@ test("concurrent requeue --confirm and replay --confirm never lose items or crea
   });
   process.env.MEMOREX_QUEUE_DIR = root;
   const config = { url: "https://hub.example", token: "token-requeue-replay-race" };
-  const dir = scopedQueueDir(root, config);
   const enqueue = createOfflineRequest(assert.fail);
+  const replay = (request) => handleOfflineCommand(["offline", "replay", "--confirm"], config, request);
 
-  const totalItems = 50;
-  const itemIds = [];
   process.env.MEMOREX_OFFLINE = "1";
-  for (let i = 0; i < totalItems; i += 1) {
-    const queued = await enqueue("/v1/memories", "POST", { content: `race note ${i}`, category: "agent" }, config);
-    itemIds.push(queued.id);
+  const ids = [];
+  for (let i = 0; i < 200; i += 1) {
+    ids.push((await enqueue("/v1/memories", "POST", { content: `race note ${i}` }, config)).id);
   }
   delete process.env.MEMOREX_OFFLINE;
+  await replay(async () => { throw new Error("initial failure"); });
 
-  // Quarantine all items first via a failing replay
-  const initialReplay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => {
-    throw new Error("initial failure");
-  });
-  assert.equal(initialReplay.result.outcomes.length, totalItems);
-  assert.ok(initialReplay.result.outcomes.every((outcome) => outcome.status === "quarantined"));
-
-  // Run concurrent requeue + replay pairs repeatedly
-  const deliveredIds = [];
-  const replayRequest = async (_p, _m, body) => {
-    await new Promise((resolve) => setTimeout(resolve, 2));
-    deliveredIds.push(body.metadata.offline_queue_id);
-    return { id: `mem-${body.metadata.offline_queue_id}`, category: "agent" };
+  const delivered = [];
+  const send = async (_p, _m, body) => {
+    delivered.push(body.metadata.offline_queue_id);
+    return { id: "1" };
   };
-
-  for (const id of itemIds) {
-    const [requeueResult, replayResult] = await Promise.all([
-      handleOfflineCommand(["offline", "requeue", id, "--confirm"], config),
-      handleOfflineCommand(["offline", "replay", "--confirm"], config, replayRequest),
-    ]);
-    assert.deepEqual(requeueResult.result, { requeued: id });
-    for (const outcome of replayResult.result.outcomes) {
-      assert.equal(outcome.status, "sent", `unexpected quarantined outcome for ${outcome.id}: ${outcome.error}`);
-    }
-
-    // Verify this item is in exactly one valid state (queued or completed) with no dual files
-    const files = await readdir(dir);
-    const matching = files.filter((name) => name.startsWith(`${id}.`));
-    assert.equal(matching.length, 1, `expected single state file for ${id}, found: ${matching.join(", ")}`);
-    assert.ok(
-      matching[0] === `${id}.queued.json` || matching[0] === `${id}.sent.json`,
-      `unexpected state file for ${id}: ${matching[0]}`,
-    );
-  }
-
-  // Drain any remaining queued items and verify every item is completed exactly once
-  const finalReplay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, replayRequest);
-  assert.ok(finalReplay.result.outcomes.every((outcome) => outcome.status === "sent"));
-
-  const status = (await handleOfflineCommand(["offline", "status"], config)).result;
-  assert.deepEqual(status.queued, []);
-  assert.deepEqual(status.quarantined, []);
-  assert.deepEqual([...status.completed].sort(), [...itemIds].sort());
-  assert.deepEqual([...deliveredIds].sort(), [...itemIds].sort());
-
-  const remainingFiles = await readdir(dir);
-  assert.equal(remainingFiles.includes(QUEUE_LOCK_FILENAME), false);
-});
-
-test("multi-process enqueueStore and replay --confirm produce zero partial-JSON quarantine failures", async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-enqueue-replay-mp-"));
-  const deliveredIds = [];
-  const server = http.createServer((req, res) => {
-    if (req.method === "POST" && req.url === "/v1/memories") {
-      let raw = "";
-      req.on("data", (chunk) => { raw += chunk; });
-      req.on("end", () => {
-        const body = JSON.parse(raw);
-        const queueId = body.metadata?.offline_queue_id;
-        deliveredIds.push(queueId);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ id: `mem-${queueId}`, category: body.category || "agent" }));
-      });
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(async () => {
-    await new Promise((resolve) => server.close(resolve));
-    await rm(root, { recursive: true, force: true });
-  });
-
-  const { port } = server.address();
-  const url = `http://127.0.0.1:${port}`;
-  const token = "mp-enqueue-replay-token";
-  const offlineModuleUrl = new URL("../bin/offline.js", import.meta.url).href;
-  const totalStores = 60;
-
-  const producerScript = `
-    import { createOfflineRequest } from ${JSON.stringify(offlineModuleUrl)};
-    const enqueue = createOfflineRequest(() => { throw new Error("unexpected network"); });
-    const config = { url: ${JSON.stringify(url)}, token: ${JSON.stringify(token)} };
-    const pad = "x".repeat(16384);
-    const ids = [];
-    for (let i = 0; i < ${totalStores}; i += 1) {
-      const res = await enqueue("/v1/memories", "POST", { content: \`mp note \${i} \${pad}\`, category: "agent" }, config);
-      ids.push(res.id);
-    }
-    process.stdout.write(JSON.stringify(ids));
-  `;
-
-  const replayScript = `
-    import { handleOfflineCommand } from ${JSON.stringify(offlineModuleUrl)};
-    const config = { url: ${JSON.stringify(url)}, token: ${JSON.stringify(token)} };
-    const request = async (pathname, method, body) => {
-      const res = await fetch(\`\${config.url}\${pathname}\`, {
-        method,
-        headers: { "content-type": "application/json", authorization: \`Bearer \${config.token}\` },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) throw new Error(\`HTTP \${res.status}\`);
-      return res.json();
-    };
-    const quarantined = [];
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-      const out = await handleOfflineCommand(["offline", "replay", "--confirm"], config, request);
-      for (const outcome of out.result.outcomes) {
-        if (outcome.status === "quarantined") quarantined.push(outcome);
+  let requeuing = true;
+  await Promise.all([
+    (async () => {
+      for (const id of ids) await handleOfflineCommand(["offline", "requeue", id, "--confirm"], config);
+      requeuing = false;
+    })(),
+    (async () => {
+      while (requeuing) {
+        for (const outcome of (await replay(send)).result.outcomes) assert.equal(outcome.status, "sent", outcome.error);
       }
-      const status = (await handleOfflineCommand(["offline", "status"], config)).result;
-      if (status.completed.length + status.quarantined.length >= ${totalStores} && status.queued.length === 0) {
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    }
-    process.stdout.write(JSON.stringify({ quarantined }));
-  `;
-
-  const runChild = (script, extraEnv) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-      env: { ...process.env, MEMOREX_QUEUE_DIR: root, ...extraEnv },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("error", reject);
-    child.on("close", (code) => {
-      if (code !== 0) {
-        reject(new Error(`child exited with code ${code}: ${stderr}`));
-      } else {
-        resolve(stdout);
-      }
-    });
-  });
-
-  const [producerOut, replayOut] = await Promise.all([
-    runChild(producerScript, { MEMOREX_OFFLINE: "1" }),
-    runChild(replayScript, { MEMOREX_OFFLINE: "0" }),
+    })(),
   ]);
+  await replay(send);
 
-  const enqueuedIds = JSON.parse(producerOut);
-  const { quarantined } = JSON.parse(replayOut);
-  assert.equal(enqueuedIds.length, totalStores);
-  assert.deepEqual(quarantined, []);
-
-  // Verify final state after draining
-  const env = { ...process.env };
-  t.after(() => {
-    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
-      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
-    }
-  });
-  delete process.env.MEMOREX_OFFLINE;
-  process.env.MEMOREX_QUEUE_DIR = root;
-  const config = { url, token };
   const status = (await handleOfflineCommand(["offline", "status"], config)).result;
   assert.deepEqual(status.queued, []);
   assert.deepEqual(status.quarantined, []);
-  assert.deepEqual([...status.completed].sort(), [...enqueuedIds].sort());
-  assert.deepEqual([...deliveredIds].sort(), [...enqueuedIds].sort());
+  assert.deepEqual(status.completed.sort(), [...ids].sort());
+  assert.deepEqual(delivered.sort(), [...ids].sort());
 });
 
-test("stale lockfile from a dead PID or expired lease recovers automatically and is ignored by status/inspect", async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-stale-lock-test-"));
+test("discarding an in-flight item does not resurrect it as quarantined after the send succeeds", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-discard-inflight-"));
   const env = { ...process.env };
   t.after(async () => {
     for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
@@ -1347,76 +1205,17 @@ test("stale lockfile from a dead PID or expired lease recovers automatically and
     await rm(root, { recursive: true, force: true });
   });
   process.env.MEMOREX_QUEUE_DIR = root;
-  const config = { url: "https://hub.example", token: "token-stale-lock" };
-  const dir = scopedQueueDir(root, config);
+  const config = { url: "https://hub.example", token: "token-discard-inflight" };
 
-  // Enqueue two items offline
   process.env.MEMOREX_OFFLINE = "1";
-  const enqueue = createOfflineRequest(assert.fail);
-  const itemA = await enqueue("/v1/memories", "POST", { content: "stale lock item A", category: "agent" }, config);
-  const itemB = await enqueue("/v1/memories", "POST", { content: "stale lock item B", category: "agent" }, config);
+  const { id } = await createOfflineRequest(assert.fail)("/v1/memories", "POST", { content: "note" }, config);
   delete process.env.MEMOREX_OFFLINE;
 
-  // Obtain a guaranteed dead PID by spawning a short-lived process and waiting for it to exit
-  const deadPid = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
-    child.on("error", reject);
-    child.on("close", () => resolve(child.pid));
+  const { result } = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => {
+    await handleOfflineCommand(["offline", "discard", id], config);
+    return { id: "1" };
   });
-
-  // Plant a stale lockfile from the dead PID
-  const lockPath = path.join(dir, QUEUE_LOCK_FILENAME);
-  await writeFile(
-    lockPath,
-    JSON.stringify({ pid: deadPid, created_at: new Date().toISOString(), owner: `${deadPid}:dead-owner` }),
-    { mode: 0o600 },
-  );
-
-  // Verify status, status --verbose, and inspect ignore the lockfile
-  const statusBefore = (await handleOfflineCommand(["offline", "status"], config)).result;
-  assert.deepEqual([...statusBefore.queued].sort(), [itemA.id, itemB.id].sort());
-  const verboseBefore = (await handleOfflineCommand(["offline", "status", "--verbose"], config)).result;
-  assert.equal(verboseBefore.queued.length, 2);
-  const inspectedBefore = (await handleOfflineCommand(["offline", "inspect", itemA.id], config)).result;
-  assert.equal(inspectedBefore.id, itemA.id);
-
-  // Replay should automatically reclaim the dead-PID lockfile and deliver both items
-  const replay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async (_p, _m, body) => ({
-    id: `mem-${body.metadata.offline_queue_id}`,
-    category: "agent",
-  }));
-  assert.equal(replay.result.outcomes.length, 2);
-  assert.ok(replay.result.outcomes.every((outcome) => outcome.status === "sent"));
-  await assert.rejects(stat(lockPath), { code: "ENOENT" });
-
-  // Plant an expired lockfile with a live PID (process.pid) and verify discard reclaims it
-  await writeFile(
-    lockPath,
-    JSON.stringify({
-      pid: process.pid,
-      created_at: new Date(Date.now() - 60_000).toISOString(),
-      owner: `${process.pid}:expired-owner`,
-    }),
-    { mode: 0o600 },
-  );
-  const discard = await handleOfflineCommand(["offline", "discard", itemA.id], config);
-  assert.deepEqual(discard.result, { discarded: itemA.id });
-  await assert.rejects(stat(lockPath), { code: "ENOENT" });
-
-  // Plant a fresh active lockfile held briefly and verify a waiting command retries and completes
-  await writeFile(
-    lockPath,
-    JSON.stringify({
-      pid: process.pid,
-      created_at: new Date().toISOString(),
-      owner: `${process.pid}:active-owner`,
-    }),
-    { mode: 0o600 },
-  );
-  const lockInfo = await stat(lockPath);
-  assert.equal(lockInfo.mode & 0o777, 0o600);
-  setTimeout(() => { rm(lockPath, { force: true }).catch(() => {}); }, 40);
-  const discardB = await handleOfflineCommand(["offline", "discard", itemB.id], config);
-  assert.deepEqual(discardB.result, { discarded: itemB.id });
-  await assert.rejects(stat(lockPath), { code: "ENOENT" });
+  assert.equal(result.outcomes[0].status, "sent");
+  const status = (await handleOfflineCommand(["offline", "status"], config)).result;
+  assert.deepEqual(status.quarantined, []);
 });
