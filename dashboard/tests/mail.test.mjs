@@ -291,6 +291,30 @@ test('mail page: auth, no-store, mail token, paging, actions, draft/preview/conf
 		assert.ok(!html.includes(MAIL_TOKEN), 'mail token must never reach the client');
 		assert.ok(!html.includes(GATEWAY_TOKEN), 'gateway token must never reach the client');
 
+		// Move-folder input exposes a visible label with sr-only subject context and persistent format hint via aria-describedby.
+		const moveLabelMatch = html.match(
+			/<label\b[^>]*\bfor="move-folder-e1"[^>]*>Destination folder<span\b[^>]*\bclass="[^"]*sr-only[^"]*"[^>]*>\s*for Indexed hello\s*<\/span><\/label>/
+		);
+		assert.ok(moveLabelMatch, 'move-folder label must be visible with sr-only subject context');
+		const moveLabelOpenTag = moveLabelMatch[0].match(/^<label\b[^>]*>/)?.[0] ?? '';
+		assert.ok(!/\bsr-only\b/.test(moveLabelOpenTag), 'move-folder <label> itself must not be sr-only');
+		const moveInputMatch = html.match(/<input\b[^>]*\bid="move-folder-e1"[^>]*>/);
+		assert.ok(moveInputMatch, 'expected #move-folder-e1 input');
+		assert.match(
+			moveInputMatch[0],
+			/\baria-describedby="move-folder-e1-hint"/,
+			'#move-folder-e1 must reference #move-folder-e1-hint via aria-describedby'
+		);
+		assert.ok(
+			!/\bplaceholder=/i.test(moveInputMatch[0]),
+			'#move-folder-e1 must not rely on placeholder-only format hint'
+		);
+		assert.match(
+			html,
+			/<p\b[^>]*\bid="move-folder-e1-hint"[^>]*>\s*e\.g\. Archive\s*<\/p>/,
+			'expected persistent #move-folder-e1-hint format hint'
+		);
+
 		// Draft preview rendered via query uses a named section landmark and focusable body region.
 		const reviewHref = html.match(/href="([^"]+)">Review draft<\/a/)?.[1]?.replaceAll('&amp;', '&');
 		assert.equal(reviewHref, '/mail?account=work&draft_id=draft-9');

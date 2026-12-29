@@ -114,7 +114,8 @@
 				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
 			}) => {
 				try {
-					await update({ invalidateAll: false });
+					// A failed store keeps the typed values; everything else resets as usual.
+					await update({ invalidateAll: false, reset: action !== 'store' || result.type === 'success' });
 					if (action === 'recall') {
 						const returnedProject =
 							form?.operation === 'recall' && typeof form.project === 'string'
@@ -122,6 +123,9 @@
 								: searchProject.trim();
 						searchProject = returnedProject;
 						if (projectInput) projectInput.value = returnedProject;
+					} else if (action === 'store' && result.type === 'success') {
+						await tick();
+						recordProject = data.project;
 					}
 					const target = options?.invalidate === undefined ? 'app:memories' : options.invalidate;
 					if (target && result.type === 'success') {
@@ -234,10 +238,13 @@
 
 	const duration = $derived(prefersReducedMotion.current ? 0 : 180);
 	const canRecord = $derived(Boolean(writeCategory(data.categories)));
-	let recording = $state(false);
+	let recording = $state(untrack(() => form?.operation === 'store'));
 	let draft = $state("");
 	let kind = $state("fact");
 	let retention = $state("normal");
+	let recordProject = $state(
+		untrack(() => (form?.operation === 'store' && typeof form.project === 'string' ? form.project : data.project))
+	);
 	let searchCategory = $state(untrack(() => (form?.operation === 'recall' ? (form.category ?? '') : "")));
 	let searchProject = $state(
 		untrack(() => (form?.operation === 'recall' && typeof form.project === 'string' ? form.project : ''))
@@ -250,6 +257,12 @@
 
 	$effect(() => {
 		recordsProject = data.project;
+	});
+
+	// Derived so that reloads with an unchanged project filter don't overwrite what was typed.
+	const filterProject = $derived(data.project);
+	$effect(() => {
+		recordProject = filterProject;
 	});
 
 	$effect(() => {
@@ -418,20 +431,27 @@
 				<span>Memory content</span>
 				<textarea bind:this={recordInput} bind:value={draft} id="record-content" class="textarea min-h-28" name="content" placeholder="What should your agents remember?" aria-keyshortcuts="Control+K Meta+K" required></textarea>
 			</label>
-			<div class="grid gap-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
-				<label class="label">Memory kind
+			<div class="grid gap-4 md:grid-cols-[1fr_1fr_1fr_auto] md:items-end">
+				<label class="label">
+					<span>Memory kind</span>
 					<select bind:value={kind} id="record-kind" class="select min-h-11" name="kind">
 						{#each ['fact','preference','decision','procedure','observation','episode'] as option}
 							<option value={option}>{option}</option>
 						{/each}
 					</select>
 				</label>
-				<label class="label">Retention
+				<label class="label">
+					<span>Retention</span>
 					<select bind:value={retention} id="record-retention" class="select min-h-11" name="retention">
 						{#each ['normal','durable','ephemeral'] as option}<option>{option}</option>{/each}
 					</select>
 				</label>
-				<button class="btn preset-filled-primary-400-600 min-h-11" disabled={actionBusy('store')}>{actionBusy('store') ? 'Saving…' : 'Save memory'}</button>
+				<div class="label">
+					<label for="record-project">Project</label>
+					<input bind:value={recordProject} id="record-project" type="text" class="input min-h-11" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} aria-describedby="record-project-help"/>
+				</div>
+				<p id="record-project-help" class="-mt-2.5 text-xs text-surface-300 md:col-start-3 md:row-start-2">Optional. Leave blank for global memory.</p>
+				<button class="btn preset-filled-primary-400-600 min-h-11 md:col-start-4 md:row-start-1 md:self-end" disabled={actionBusy('store')}>{actionBusy('store') ? 'Saving…' : 'Save memory'}</button>
 			</div>
 			<input type="hidden" name="importance" value="0.5"/>
 			<input type="hidden" name="confidence" value="0.8"/>

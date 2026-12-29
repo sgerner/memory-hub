@@ -322,6 +322,25 @@ test('WCAG 2.2 SC 1.3.1 semantic HTML and ARIA associations across /, /memories/
 		assert.deepEqual(dtMatches, ['repository', 'last_snapshot', 'nested.snapshots', 'nested.compression']);
 		assert.deepEqual(ddMatches, ['kopia-local', '2026-12-12T03:00:00Z', '14', 'zstd']);
 		assert.ok(!/<span\b/i.test(backupDlMatch[1]), 'System Backup manifest <dl> should not use <span> for keys/values');
+
+		assert.match(
+			settingsHtml,
+			/<h4\b[^>]*\btabindex="-1"[^>]*>\s*File Explorer\s*<\/h4>/,
+			'/settings must render File Explorer as <h4 tabindex="-1">'
+		);
+		assert.ok(
+			!/<p\b[^>]*>\s*File Explorer\s*<\/p>/i.test(settingsHtml),
+			'/settings must not render File Explorer as <p>'
+		);
+		assert.match(
+			settingsHtml,
+			/<h4\b[^>]*\btabindex="-1"[^>]*>\s*Vault Explorer\s*<\/h4>/,
+			'/settings must render Vault Explorer as <h4 tabindex="-1">'
+		);
+		assert.ok(
+			!/<p\b[^>]*>\s*Vault Explorer\s*<\/p>/i.test(settingsHtml),
+			'/settings must not render Vault Explorer as <p>'
+		);
 	} finally {
 		await stop(proc);
 		await new Promise((resolve) => gateway.close(resolve));

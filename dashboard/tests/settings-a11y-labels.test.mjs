@@ -171,9 +171,9 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 
 		// 1. IMAP account forms: safe non-whitespace IDs, aria-labelledby, fieldset/legend, and SC 2.5.3 button labels.
 		const expectedAccounts = [
-			{ name: 'Work Mailbox', slug: 'work-mailbox-0' },
-			{ name: 'Work-Mailbox', slug: 'work-mailbox-1' },
-			{ name: 'Café Mail', slug: 'cafe-mail-2' }
+			{ name: 'Work Mailbox', slug: 'work-mailbox-0', hasPassword: true },
+			{ name: 'Work-Mailbox', slug: 'work-mailbox-1', hasPassword: true },
+			{ name: 'Café Mail', slug: 'cafe-mail-2', hasPassword: false }
 		];
 		const fieldPrefixes = ['ename', 'ehost', 'euser', 'eport', 'efolder', 'essl', 'epw'];
 		const seenIds = new Set();
@@ -220,6 +220,28 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 				);
 			}
 
+			const pwId = `epw-${account.slug}`;
+			const pwDetailId = `${pwId}-detail`;
+			const pwInputMatch = formBody.match(new RegExp(`<input\\b[^>]*\\bid="${escapeRegExp(pwId)}"[^>]*>`));
+			assert.ok(pwInputMatch, `Missing password input #${pwId} in ${account.name}`);
+			assert.match(
+				pwInputMatch[0],
+				new RegExp(`\\baria-describedby="${escapeRegExp(pwDetailId)}"`),
+				`#${pwId} must set aria-describedby="${pwDetailId}"`
+			);
+			assert.ok(
+				!/\bplaceholder=/i.test(pwInputMatch[0]),
+				`#${pwId} must not rely on placeholder text for password guidance`
+			);
+			const expectedPwHint = account.hasPassword
+				? 'Leave blank to keep the existing password.'
+				: 'Enter an app password or token.';
+			assert.match(
+				formBody,
+				new RegExp(`<p\\b[^>]*\\bid="${escapeRegExp(pwDetailId)}"[^>]*>\\s*${escapeRegExp(expectedPwHint)}\\s*</p>`),
+				`Expected persistent helper text #${pwDetailId} for ${account.name}`
+			);
+
 			assert.match(
 				formBody,
 				new RegExp(
@@ -235,6 +257,29 @@ test('GET /settings renders safe IMAP IDs, semantic grouping, ul/li source_paths
 				`Remove button for ${account.name} must expose SC 2.5.3 aria-label`
 			);
 		}
+
+		// Add IMAP account form #new-epw renders persistent helper text linked via aria-describedby without placeholder text.
+		assert.match(
+			html,
+			/<label\b[^>]*\bfor="new-epw"[^>]*>\s*Password\s*<\/label>/,
+			'Add IMAP account form must render visible label for #new-epw'
+		);
+		const newPwInputMatch = html.match(/<input\b[^>]*\bid="new-epw"[^>]*>/);
+		assert.ok(newPwInputMatch, 'expected #new-epw input on /settings');
+		assert.match(
+			newPwInputMatch[0],
+			/\baria-describedby="new-epw-detail"/,
+			'#new-epw must set aria-describedby="new-epw-detail"'
+		);
+		assert.ok(
+			!/\bplaceholder=/i.test(newPwInputMatch[0]),
+			'#new-epw must not rely on placeholder text for password guidance'
+		);
+		assert.match(
+			html,
+			/<p\b[^>]*\bid="new-epw-detail"[^>]*>\s*Enter an app password or token\.\s*<\/p>/,
+			'expected persistent #new-epw-detail helper text on /settings'
+		);
 
 		assert.ok(!html.includes('id="ename-Work Mailbox"'), 'Raw whitespace account name must never appear in HTML id');
 		assert.ok(!html.includes('for="ename-Work Mailbox"'), 'Raw whitespace account name must never appear in HTML for');

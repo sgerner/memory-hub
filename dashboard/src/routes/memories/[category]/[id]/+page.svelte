@@ -293,7 +293,7 @@
 				<p class="mt-2 font-mono text-sm text-surface-500 wrap-anywhere">#{data.memory.id}</p>
 			</div>
 
-			<div class="flex flex-wrap items-center gap-2 lg:shrink-0 lg:justify-end">
+			<div class="flex flex-wrap items-center gap-2 lg:max-w-xl lg:justify-end">
 				<button
 					bind:this={copyButtonEl}
 					type="button"
@@ -333,8 +333,10 @@
 				{/if}
 				{#if lifecycle !== 'expired' && (lifecycle === 'active' || !isSuperseded)}
 					<form method="POST" class="flex flex-wrap items-center gap-2" use:enhance={enhanceLifecycle} aria-busy={pendingLifecycle !== null}>
-						<label class="sr-only" for="reader-lifecycle-reason">Lifecycle reason</label>
-						<input id="reader-lifecycle-reason" class="input min-h-11 w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" placeholder="Reason (optional)" disabled={pendingLifecycle !== null || pendingSupersede}/>
+						<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
+							<label class="text-xs whitespace-nowrap text-surface-300" for="reader-lifecycle-reason">Reason (optional)</label>
+							<input id="reader-lifecycle-reason" class="input min-h-11 w-full sm:w-44" type="text" name="reason" bind:value={reasonInput} maxlength="500" disabled={pendingLifecycle !== null || pendingSupersede}/>
+						</div>
 						{#if lifecycle === 'active'}
 							<button bind:this={archiveButtonEl} type="submit" formaction="?/archive" class="btn preset-tonal-warning min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'archive' ? 'archiving…' : 'archive'}</button>
 							<button type="submit" formaction="?/forget" class="btn preset-tonal-error min-h-11" disabled={pendingLifecycle !== null || pendingSupersede}>{pendingLifecycle === 'forget' ? 'forgetting…' : 'forget'}</button>
@@ -734,7 +736,7 @@
 														</div>
 													{:else}
 														<a
-															class="mb-1 inline-block font-mono text-xs text-primary-400 transition-colors hover:text-primary-300 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+															class="mb-1 inline-block font-mono text-xs text-primary-400 underline underline-offset-4 transition-colors hover:text-primary-300 wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 															href={item.href}
 														>
 															{item.category !== data.memory.category ? `${item.category} / #${item.id}` : `#${item.id}`}

@@ -494,22 +494,25 @@
 									</button>
 								</form>
 
-								<form method="POST" action="?/move" use:enhance={makeEnhancer(`move-${key}`)} class="flex flex-wrap items-center gap-2">
+								<form method="POST" action="?/move" use:enhance={makeEnhancer(`move-${key}`)} class="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
 									<input type="hidden" name="account" value={data.account} />
 									<input type="hidden" name="request_id" value={`${data.nonce}-move-${key}`} />
 									<input type="hidden" name="memory_id" value={message.memory_id} />
-									<label class="sr-only" for={`move-folder-${key}`}>Destination folder for {message.subject}</label>
-									<input
-										id={`move-folder-${key}`}
-										class="input w-44"
-										type="text"
-										name="folder"
-										placeholder="Folder, e.g. Archive"
-										required
-										autocomplete="off"
-									/>
+									<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
+										<label class="text-xs whitespace-nowrap text-surface-300" for={`move-folder-${key}`}>Destination folder<span class="sr-only"> for {message.subject}</span></label>
+										<input
+											id={`move-folder-${key}`}
+											class="input min-h-11 w-full sm:w-44"
+											type="text"
+											name="folder"
+											aria-describedby={`move-folder-${key}-hint`}
+											required
+											autocomplete="off"
+										/>
+										<p id={`move-folder-${key}-hint`} class="text-xs whitespace-nowrap text-surface-300">e.g. Archive</p>
+									</div>
 									<button
-										class="btn preset-tonal-surface"
+										class="btn preset-tonal-surface min-h-11"
 										type="submit"
 										disabled={busy(`move-${key}`)}
 										aria-label={`Move to another folder: ${message.subject}`}
