@@ -591,7 +591,7 @@ function storeMetadata(category, values, projectOverride) {
       throw new Error("--project conflicts with --meta project");
     }
     result.project = explicitProject;
-  } else if (category === "agent" && profileOption(process.env.MEMORY_HUB_PROFILE) === "coding" && result.project === undefined) {
+  } else if (category === "agent" && profileOption(process.env.MEMORY_HUB_PROFILE) === "coding" && !hasExplicitProjectFilter(result)) {
     const project = configuredProject();
     const resolved = project === undefined ? inferredProject() : project;
     if (resolved) result.project = resolved;

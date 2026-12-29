@@ -252,7 +252,8 @@ async function enqueueStore(pathname, method, body, config) {
     method,
     body: withProvenanceMetadata(body, { createdAt, id, overwrite: true }),
   };
-  await writeFile(path.join(directory, `${id}.queued.json`), JSON.stringify(item, null, 2), { mode: 0o600, flag: "wx" });
+  // Publish with a rename so a concurrent replay never reads a half-written item.
+  await writeJsonAtomic(path.join(directory, `${id}.queued.json`), item);
   return { queued: true, id };
 }
 
@@ -373,15 +374,15 @@ export async function handleOfflineCommand(args, config, request) {
     delete requeuedItem.claimed_at;
     delete requeuedItem.last_error;
     delete requeuedItem.failed_at;
+    // Rewrite in place, then move with one rename. Replay only replaces a claimed file by renaming a
+    // queued one onto it, so it cannot pick this item up until the move has finished.
+    await writeJsonAtomic(claimed, requeuedItem);
     try {
-      await writeJsonExclusiveAtomic(queued, requeuedItem);
+      await rename(claimed, queued);
     } catch (error) {
-      if (error.code === "EEXIST") {
-        throw new Error(`offline queue item is already queued: ${id}`);
-      }
+      if (error.code === "ENOENT") throw new Error(`offline queue item is not quarantined: ${id}`);
       throw error;
     }
-    await rm(claimed);
     return { handled: true, result: { requeued: id } };
   }
   if (action === "discard" && args.length === 3 && UUID_PATTERN.test(args[2])) {
@@ -458,7 +459,8 @@ export async function handleOfflineCommand(args, config, request) {
             completedReceipt.project = replayBody.metadata.project;
           }
           await writeJsonExclusiveAtomic(sent, completedReceipt);
-          await rm(claimed);
+          // The send succeeded even if a requeue or discard already moved the claim.
+          await rm(claimed, { force: true });
           outcomes[index] = { id: item.id, status: "sent", result };
         } catch (error) {
           // A claim is never automatically retried because the server may have committed it.
