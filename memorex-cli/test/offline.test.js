@@ -1177,8 +1177,11 @@ test("requeue --confirm racing a running replay never loses, duplicates, or re-q
   let requeuing = true;
   await Promise.all([
     (async () => {
-      for (const id of ids) await handleOfflineCommand(["offline", "requeue", id, "--confirm"], config);
-      requeuing = false;
+      try {
+        for (const id of ids) await handleOfflineCommand(["offline", "requeue", id, "--confirm"], config);
+      } finally {
+        requeuing = false; // Stop the replay loop even if a requeue fails.
+      }
     })(),
     (async () => {
       while (requeuing) {
