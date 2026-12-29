@@ -1146,3 +1146,79 @@ test("overlapping offline replay calls deliver each queued item once with no und
   assert.ok(combinedOutcomes.every((outcome) => outcome.status === "sent"));
   assert.deepEqual(combinedOutcomes.map((outcome) => outcome.id).sort(), [...queuedIds].sort());
 });
+
+test("requeue --confirm racing a running replay never loses, duplicates, or re-quarantines items", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-requeue-replay-race-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-requeue-replay-race" };
+  const enqueue = createOfflineRequest(assert.fail);
+  const replay = (request) => handleOfflineCommand(["offline", "replay", "--confirm"], config, request);
+
+  process.env.MEMOREX_OFFLINE = "1";
+  const ids = [];
+  for (let i = 0; i < 200; i += 1) {
+    ids.push((await enqueue("/v1/memories", "POST", { content: `race note ${i}` }, config)).id);
+  }
+  delete process.env.MEMOREX_OFFLINE;
+  await replay(async () => { throw new Error("initial failure"); });
+
+  const delivered = [];
+  const send = async (_p, _m, body) => {
+    delivered.push(body.metadata.offline_queue_id);
+    return { id: "1" };
+  };
+  let requeuing = true;
+  await Promise.all([
+    (async () => {
+      try {
+        for (const id of ids) await handleOfflineCommand(["offline", "requeue", id, "--confirm"], config);
+      } finally {
+        requeuing = false; // Stop the replay loop even if a requeue fails.
+      }
+    })(),
+    (async () => {
+      while (requeuing) {
+        for (const outcome of (await replay(send)).result.outcomes) assert.equal(outcome.status, "sent", outcome.error);
+      }
+    })(),
+  ]);
+  await replay(send);
+
+  const status = (await handleOfflineCommand(["offline", "status"], config)).result;
+  assert.deepEqual(status.queued, []);
+  assert.deepEqual(status.quarantined, []);
+  assert.deepEqual(status.completed.sort(), [...ids].sort());
+  assert.deepEqual(delivered.sort(), [...ids].sort());
+});
+
+test("discarding an in-flight item does not resurrect it as quarantined after the send succeeds", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-discard-inflight-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-discard-inflight" };
+
+  process.env.MEMOREX_OFFLINE = "1";
+  const { id } = await createOfflineRequest(assert.fail)("/v1/memories", "POST", { content: "note" }, config);
+  delete process.env.MEMOREX_OFFLINE;
+
+  const { result } = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => {
+    await handleOfflineCommand(["offline", "discard", id], config);
+    return { id: "1" };
+  });
+  assert.equal(result.outcomes[0].status, "sent");
+  const status = (await handleOfflineCommand(["offline", "status"], config)).result;
+  assert.deepEqual(status.quarantined, []);
+});

@@ -35,8 +35,8 @@
 		documents: false,
 		obsidian: false
 	});
-	let documentsHeadingEl = $state<HTMLParagraphElement | undefined>();
-	let obsidianHeadingEl = $state<HTMLParagraphElement | undefined>();
+	let documentsHeadingEl = $state<HTMLHeadingElement | undefined>();
+	let obsidianHeadingEl = $state<HTMLHeadingElement | undefined>();
 	let emailAccountSummaryEls = $state<Record<string, HTMLElement | undefined>>({});
 	let addEmailAccountSummaryEl = $state<HTMLElement | undefined>();
 	let documentSourceRemoveEls = $state<Record<string, HTMLButtonElement | undefined>>({});
@@ -564,7 +564,20 @@
 												<label class="text-sm font-medium text-surface-300" for="essl-{accountId}">Use SSL/TLS</label>
 											</div>
 										</div>
-										<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="epw-{accountId}">Password</label><input id="epw-{accountId}" class="input" type="password" name="password" autocomplete="new-password" placeholder={account.hasPassword ? 'Leave blank to keep existing…' : 'App password or token…'} /></div>
+										<div>
+											<label class="mb-1.5 block text-sm font-medium text-surface-300" for="epw-{accountId}">Password</label>
+											<input
+												id="epw-{accountId}"
+												class="input"
+												type="password"
+												name="password"
+												autocomplete="new-password"
+												aria-describedby="epw-{accountId}-detail"
+											/>
+											<p id="epw-{accountId}-detail" class="mt-1.5 text-sm text-surface-300">
+												{account.hasPassword ? 'Leave blank to keep the existing password.' : 'Enter an app password or token.'}
+											</p>
+										</div>
 										<div class="flex flex-wrap justify-end gap-2 pt-1">
 											<button
 												class="btn preset-filled-primary-500"
@@ -622,7 +635,19 @@
 									<label class="text-sm font-medium text-surface-300" for="new-essl">Use SSL/TLS</label>
 								</div>
 							</div>
-							<div><label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-epw">Password</label><input id="new-epw" class="input" type="password" name="password" autocomplete="current-password" placeholder="App password or token…" required /></div>
+							<div>
+								<label class="mb-1.5 block text-sm font-medium text-surface-300" for="new-epw">Password</label>
+								<input
+									id="new-epw"
+									class="input"
+									type="password"
+									name="password"
+									autocomplete="current-password"
+									aria-describedby="new-epw-detail"
+									required
+								/>
+								<p id="new-epw-detail" class="mt-1.5 text-sm text-surface-300">Enter an app password or token.</p>
+							</div>
 							<div class="flex justify-end pt-1">
 								<button class="btn preset-filled-primary-500" type="submit" disabled={actionBusy('email-add')}>
 									{actionBusy('email-add') ? '…' : 'add mailbox'}
@@ -741,11 +766,11 @@
 						<div class="mt-8">
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0">
-									<p
+									<h4
 										bind:this={documentsHeadingEl}
 										tabindex="-1"
 										class="text-sm font-medium uppercase tracking-wider text-surface-300 focus-visible:outline-2 focus-visible:outline-primary-400"
-									>File Explorer</p>
+									>File Explorer</h4>
 									<p class="mt-1 truncate font-mono text-sm text-surface-300">{documentBrowser.rootPath}</p>
 								</div>
 								<a
@@ -860,11 +885,11 @@
 						<div class="mt-8">
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div class="min-w-0">
-									<p
+									<h4
 										bind:this={obsidianHeadingEl}
 										tabindex="-1"
 										class="text-sm font-medium uppercase tracking-wider text-surface-300 focus-visible:outline-2 focus-visible:outline-primary-400"
-									>Vault Explorer</p>
+									>Vault Explorer</h4>
 									<p class="mt-1 truncate font-mono text-sm text-surface-300">{obsidianBrowser.rootPath}</p>
 								</div>
 								<a

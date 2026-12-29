@@ -8,6 +8,7 @@ type ActionsMap = Record<'archive' | 'forget' | 'restore', ActionFn>;
 
 
 type RecallActionFn = (event: { request: Request }) => Promise<Record<string, unknown>>;
+type StoreActionFn = (event: { request: Request }) => Promise<Record<string, unknown>>;
 
 describe('home route +page.server.ts load', () => {
 	let vite: ViteDevServer;
@@ -16,6 +17,7 @@ describe('home route +page.server.ts load', () => {
 
 
 	let recallAction: RecallActionFn;
+	let storeAction: StoreActionFn;
 	const originalFetch = globalThis.fetch;
 	const originalGatewayUrl = process.env.MEMORY_GATEWAY_URL;
 	const originalGatewayToken = process.env.MEMORY_GATEWAY_TOKEN;
@@ -33,13 +35,14 @@ describe('home route +page.server.ts load', () => {
 		});
 		const mod = (await vite.ssrLoadModule('/src/routes/+page.server.ts')) as {
 			load: LoadFn;
-			actions: ActionsMap & { recall: RecallActionFn };
+			actions: ActionsMap & { recall: RecallActionFn; store: StoreActionFn };
 		};
 		load = mod.load;
 		actions = mod.actions;
 
 
 		recallAction = mod.actions.recall;
+		storeAction = mod.actions.store;
 	});
 
 	after(async () => {
@@ -716,5 +719,85 @@ describe('home route +page.server.ts load', () => {
 		assert.equal(overlongResult.data?.error, true);
 		assert.equal(overlongResult.data?.project, 'x'.repeat(201));
 		assert.match(String(overlongResult.data?.message ?? ''), /200 characters or fewer/);
+	});
+
+	it('store action trims and forwards metadata.project when non-empty, omits metadata when blank/omitted, and rejects overlong project or empty content with 400', async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			bodies.push(JSON.parse(String(init?.body ?? '{}')));
+			return new Response(JSON.stringify({ id: 'mem-stored-1' }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}) as typeof fetch;
+
+		// Non-empty project with surrounding whitespace -> trimmed & sent as metadata.project
+		const scopedForm = new FormData();
+		scopedForm.set('content', 'Use blue-green deploys for alpha.');
+		scopedForm.set('kind', 'decision');
+		scopedForm.set('retention', 'durable');
+		scopedForm.set('project', '  alpha/service  ');
+		const scopedResult = await storeAction({
+			request: new Request('http://localhost/?/store', { method: 'POST', body: scopedForm })
+		});
+		assert.equal(bodies.length, 1);
+		assert.deepEqual(bodies[0].metadata, { project: 'alpha/service' });
+		assert.equal(scopedResult.operation, 'store');
+		assert.equal(scopedResult.project, 'alpha/service');
+		assert.equal(scopedResult.message, 'Memory stored.');
+
+		// Blank project -> metadata omitted
+		const blankForm = new FormData();
+		blankForm.set('content', 'Global note without project.');
+		blankForm.set('project', '   ');
+		const blankResult = await storeAction({
+			request: new Request('http://localhost/?/store', { method: 'POST', body: blankForm })
+		});
+		assert.equal(bodies.length, 2);
+		assert.equal('metadata' in bodies[1], false, 'metadata must be omitted when project is blank');
+		assert.equal(blankResult.project, '');
+
+		// Omitted project -> metadata omitted
+		const omittedForm = new FormData();
+		omittedForm.set('content', 'Another global note.');
+		const omittedResult = await storeAction({
+			request: new Request('http://localhost/?/store', { method: 'POST', body: omittedForm })
+		});
+		assert.equal(bodies.length, 3);
+		assert.equal('metadata' in bodies[2], false, 'metadata must be omitted when project is omitted');
+		assert.equal(omittedResult.project, '');
+
+		// Overlong (>200 chars) project -> 400 validation error without calling gateway
+		const overlongForm = new FormData();
+		overlongForm.set('content', 'Scoped memory with too-long project.');
+		overlongForm.set('project', 'x'.repeat(201));
+		const overlongResult = (await storeAction({
+			request: new Request('http://localhost/?/store', { method: 'POST', body: overlongForm })
+		})) as {
+			status?: number;
+			data?: { operation?: string; error?: boolean; project?: string; message?: string };
+		};
+		assert.equal(bodies.length, 3, 'overlong store project must not call gateway');
+		assert.equal(overlongResult.status, 400);
+		assert.equal(overlongResult.data?.operation, 'store');
+		assert.equal(overlongResult.data?.error, true);
+		assert.equal(overlongResult.data?.project, 'x'.repeat(201));
+		assert.match(String(overlongResult.data?.message ?? ''), /200 characters or fewer/);
+
+		// Empty content -> 400 validation error preserving entered project without calling gateway
+		const emptyContentForm = new FormData();
+		emptyContentForm.set('content', '   ');
+		emptyContentForm.set('project', '  alpha/service  ');
+		const emptyContentResult = (await storeAction({
+			request: new Request('http://localhost/?/store', { method: 'POST', body: emptyContentForm })
+		})) as {
+			status?: number;
+			data?: { operation?: string; project?: string; message?: string };
+		};
+		assert.equal(bodies.length, 3, 'empty content must not call gateway');
+		assert.equal(emptyContentResult.status, 400);
+		assert.equal(emptyContentResult.data?.operation, 'store');
+		assert.equal(emptyContentResult.data?.project, 'alpha/service');
+		assert.equal(emptyContentResult.data?.message, 'Memory content is required.');
 	});
 });

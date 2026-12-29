@@ -1040,30 +1040,31 @@ class EmailStrategySqlParityTests(unittest.TestCase):
             ("short_with_attachment_content_mixed", "See below.\nAttachment Content: invoice #42"),
             ("long_with_attachments", ("x" * (m + 20)) + "\nAttachments: deck.pptx"),
             ("long_without_attachments", "y" * (m + 50)),
-            ("enrichment_prefix_short_body", "Enrichment:\nSummary: old\n\nShort original email."),
-            ("enrichment_prefix_long_body", "Enrichment:\nSummary: old\n\n" + ("z" * (m + 10))),
-            ("enrichment_prefix_no_separator", "Enrichment:\nSummary: orphaned without blank line"),
-            ("enrichment_prefix_blank_body", "Enrichment:\nSummary: old\n\n   \n\t  "),
+            ("enrichment_v2_short_body", "Enrichment:\nCategory: email\nSummary: old\n\nShort original email."),
+            ("enrichment_v2_long_body", "Enrichment:\nCategory: email\nSummary: old\n\n" + ("z" * (m + 10))),
+            ("enrichment_v2_no_separator", "Enrichment:\nCategory: email\nSummary: orphaned without blank line"),
+            ("enrichment_v2_blank_body", "Enrichment:\nCategory: email\nSummary: old\n\n   \n\t  "),
             ("enrichment_prefix_only", "Enrichment:"),
             ("enrichment_prefix_without_colon", "Enrichment"),
-            ("enrichment_prefix_with_leading_ws_no_sep", "  \n\tEnrichment:\nSummary: orphaned"),
-            ("enrichment_prefix_with_leading_ws_blank_body", "  \nEnrichment:\nSummary: old\n\n  \t "),
-            ("enrichment_prefix_with_leading_ws_and_body", "  \nEnrichment:\nSummary: old\n\nReal body"),
+            ("enrichment_prefix_without_category_kept", "Enrichment:\nSummary: old\n\nBody must remain"),
+            ("enrichment_v2_with_leading_ws_no_sep", "  \n\tEnrichment:\nCategory: email\nSummary: orphaned"),
+            ("enrichment_v2_with_leading_ws_blank_body", "  \nEnrichment:\nCategory: email\nSummary: old\n\n  \t "),
+            ("enrichment_v2_with_leading_ws_and_body", "  \nEnrichment:\nCategory: email\nSummary: old\n\nReal body"),
             ("summary_with_trailing_blank_body", "Subject: Hi\nSummary: old\n\n   \n\t "),
             (
-                "enrichment_prefix_attachment_only_in_header",
-                "Enrichment:\nAttachments: mentioned in header\n\nClean short body.",
+                "enrichment_v2_attachment_only_in_header",
+                "Enrichment:\nCategory: email\nAttachments: mentioned in header\n\nClean short body.",
             ),
             (
-                "summary_with_newline_prefix_short",
+                "summary_with_newline_prefix_kept",
                 "Header line\nSummary: prior summary\n\nActual short body",
             ),
             (
-                "summary_with_body_prefix_short",
+                "summary_with_body_prefix_kept",
                 "Body: something Summary: prior summary\n\nActual short body",
             ),
             (
-                "summary_with_subject_prefix_long",
+                "summary_with_subject_prefix_kept",
                 "Subject: Re: Hi Summary: prior summary\n\n" + ("w" * (m + 5)),
             ),
             (
@@ -1075,11 +1076,11 @@ class EmailStrategySqlParityTests(unittest.TestCase):
                 "Summary: starts at zero\n\nShort tail",
             ),
             (
-                "summary_at_index_1999_stripped",
-                "Subject: " + ("p" * (1999 - len("Subject: "))) + "Summary: edge\n\nShort stripped",
+                "summary_at_index_1999_kept",
+                "Subject: " + ("p" * (1999 - len("Subject: "))) + "Summary: edge\n\nShort tail",
             ),
             (
-                "summary_at_index_2000_not_stripped",
+                "summary_at_index_2000_kept",
                 "Subject: " + ("p" * (2000 - len("Subject: "))) + "Summary: edge\n\nShort tail",
             ),
             (
@@ -1087,14 +1088,67 @@ class EmailStrategySqlParityTests(unittest.TestCase):
                 "Subject: Re: Hi\nSummary: no blank line after this",
             ),
             (
-                "enrichment_precedes_summary_no_separator",
+                "enrichment_without_category_and_summary_kept",
                 "Enrichment:\nSubject: Hi\nSummary: no blank line",
             ),
             (
-                "summary_with_attachment_after_strip",
+                "summary_with_attachment_kept",
                 "Subject: Hi\nSummary: old\n\nBody text\nAttachments: spec.pdf",
             ),
         ]
+
+    def test_v2_enrichment_stripping_and_summary_preservation(self):
+        self.assertIn("LEFT(norm.norm_text, 21) = E'Enrichment:\\nCategory:'", api.EMAIL_STRIPPED_BODY_LATERAL_SQL)
+        self.assertNotIn("Summary:", api.EMAIL_STRIPPED_BODY_LATERAL_SQL)
+        self.assertIn("LEFT(t.document, 21) <> E'Enrichment:\\nCategory:'", api.EMAIL_NON_EMPTY_BODY_SQL)
+        self.assertIn(
+            f"LEFT(BTRIM(t.document, {api.EMAIL_TRIM_CHARS_SQL}), 21) <> E'Enrichment:\\nCategory:'",
+            api.EMAIL_NON_EMPTY_BODY_SQL,
+        )
+
+        fixtures = dict(self._build_fixtures())
+        self.assertEqual(
+            enricher.strip_existing_enrichment(fixtures["enrichment_v2_short_body"]),
+            "Short original email.",
+        )
+        self.assertEqual(
+            enricher.strip_existing_enrichment(fixtures["enrichment_v2_no_separator"]),
+            "",
+        )
+        self.assertEqual(
+            enricher.strip_existing_enrichment(fixtures["enrichment_v2_blank_body"]),
+            "",
+        )
+        self.assertEqual(
+            enricher.strip_existing_enrichment(fixtures["enrichment_v2_with_leading_ws_and_body"]),
+            "Real body",
+        )
+        self.assertEqual(
+            enricher.strip_existing_enrichment(fixtures["enrichment_v2_attachment_only_in_header"]),
+            "Clean short body.",
+        )
+
+        preserved_fixture_names = [
+            "enrichment_prefix_only",
+            "enrichment_prefix_without_category_kept",
+            "summary_with_trailing_blank_body",
+            "summary_with_newline_prefix_kept",
+            "summary_with_body_prefix_kept",
+            "summary_with_subject_prefix_kept",
+            "summary_without_valid_prefix_kept",
+            "summary_at_index_zero_kept",
+            "summary_at_index_1999_kept",
+            "summary_at_index_2000_kept",
+            "summary_without_double_newline_kept",
+            "enrichment_without_category_and_summary_kept",
+            "summary_with_attachment_kept",
+        ]
+        for name in preserved_fixture_names:
+            with self.subTest(fixture=name):
+                self.assertEqual(
+                    enricher.strip_existing_enrichment(fixtures[name]),
+                    enricher.normalize_text(fixtures[name]),
+                )
 
     def test_sql_predicate_matches_python_email_matches_strategy(self):
         conn = _try_pg_connection()

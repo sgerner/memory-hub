@@ -189,7 +189,7 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	);
 	assert.match(
 		homeSource,
-		/await\s+update\(\{\s*invalidateAll:\s*false\s*\}\)/,
+		/await\s+update\(\{\s*invalidateAll:\s*false,\s*reset:\s*action\s*!==\s*'store'\s*\|\|\s*result\.type\s*===\s*'success'\s*\}\)/,
 		'home makeEnhancer should disable invalidateAll'
 	);
 	assert.match(

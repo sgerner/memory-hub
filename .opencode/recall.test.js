@@ -841,3 +841,159 @@ test("OpenCode memory_supersede omits category when unspecified and forwards exp
   assert.equal(requests[1].previous_category, "work");
   assert.equal(requests[1].category, "notes");
 });
+
+test("OpenCode normalizes MEMORY_HUB_PROJECT and args.project in memory_recall and rejects overlong values", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  t.after(() => {
+    delete process.env.MEMORY_HUB_PROJECT;
+  });
+
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ results: [] });
+  });
+
+  // Padded MEMORY_HUB_PROJECT is trimmed for recall and store.
+  process.env.MEMORY_HUB_PROJECT = "  env-repo  ";
+  const paddedEnv = await MemoryHubPlugin({ worktree: "/projects/demo" });
+  await paddedEnv.tool.memory_recall.execute({ query: "policy" });
+  assert.equal(requests.at(-1).project, "env-repo");
+  await paddedEnv.tool.memory_store.execute({ content: "remember" });
+  assert.equal(requests.at(-1).metadata.project, "env-repo");
+
+  // Explicit blank MEMORY_HUB_PROJECT opts out of worktree inference instead of falling back to "demo".
+  for (const blank of ["", "   \t\n  "]) {
+    process.env.MEMORY_HUB_PROJECT = blank;
+    const blankEnv = await MemoryHubPlugin({ worktree: "/projects/demo" });
+    await blankEnv.tool.memory_recall.execute({ query: "policy" });
+    assert.equal("project" in requests.at(-1), false);
+    await blankEnv.tool.memory_store.execute({ content: "remember" });
+    assert.equal("project" in requests.at(-1).metadata, false);
+  }
+
+  // Padded 200-Unicode-character MEMORY_HUB_PROJECT is accepted after trimming.
+  const maxUnicode = "🚀".repeat(200);
+  process.env.MEMORY_HUB_PROJECT = `  ${maxUnicode}  `;
+  const maxEnv = await MemoryHubPlugin({ worktree: "/projects/demo" });
+  await maxEnv.tool.memory_recall.execute({ query: "policy" });
+  assert.equal(requests.at(-1).project, maxUnicode);
+
+  // Overlong MEMORY_HUB_PROJECT (> 200 Unicode characters) rejects before calling fetch.
+  const sentBeforeOverlongEnv = requests.length;
+  process.env.MEMORY_HUB_PROJECT = "x".repeat(201);
+  await assert.rejects(
+    MemoryHubPlugin({ worktree: "/projects/demo" }),
+    /MEMORY_HUB_PROJECT must be at most 200 Unicode characters/,
+  );
+  assert.equal(requests.length, sentBeforeOverlongEnv);
+
+  // Padded args.project is trimmed; blank args.project omits project instead of falling back to default.
+  process.env.MEMORY_HUB_PROJECT = "env-repo";
+  const plugin = await MemoryHubPlugin({ worktree: "/projects/demo" });
+  await plugin.tool.memory_recall.execute({ query: "policy", project: "  override-repo  " });
+  assert.equal(requests.at(-1).project, "override-repo");
+
+  for (const blank of ["", "   "]) {
+    await plugin.tool.memory_recall.execute({ query: "policy", project: blank });
+    assert.equal("project" in requests.at(-1), false);
+  }
+
+  // Padded 200-Unicode-character args.project is accepted after trimming.
+  await plugin.tool.memory_recall.execute({ query: "policy", project: `  ${maxUnicode}  ` });
+  assert.equal(requests.at(-1).project, maxUnicode);
+
+  // Overlong args.project (> 200 Unicode characters) rejects before calling fetch.
+  const sentBeforeOverlongArg = requests.length;
+  await assert.rejects(
+    plugin.tool.memory_recall.execute({ query: "policy", project: "x".repeat(201) }),
+    /project must be at most 200 Unicode characters/,
+  );
+  assert.equal(requests.length, sentBeforeOverlongArg);
+});
+
+test("OpenCode memory_supersede trims padded category and omits blank category", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ memory: { category: "work", id: "2" } });
+  });
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  await tool.memory_supersede.execute({
+    previousCategory: "work",
+    previousId: "1",
+    content: "moved to trimmed notes",
+    category: "  notes  ",
+  });
+  assert.equal(requests.at(-1).category, "notes");
+
+  for (const blank of ["", "   \t\n  "]) {
+    await tool.memory_supersede.execute({
+      previousCategory: "work",
+      previousId: "1",
+      content: "keep previous category",
+      category: blank,
+    });
+    assert.equal("category" in requests.at(-1), false);
+  }
+});
+
+test("OpenCode memory_store skips default project injection for explicit project alias keys and project: null", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  process.env.MEMORY_HUB_PROFILE = "coding";
+  process.env.MEMORY_HUB_PROJECT = "repo-a";
+  t.after(() => {
+    delete process.env.MEMORY_HUB_PROFILE;
+    delete process.env.MEMORY_HUB_PROJECT;
+  });
+
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ id: "mem-1", status: "ok" });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+
+  // Default unscoped case and non-project metadata inject MEMORY_HUB_PROJECT for category="agent".
+  await tool.memory_store.execute({ content: "Workspace rule." });
+  assert.deepEqual(requests.at(-1).metadata, { project: "repo-a" });
+
+  await tool.memory_store.execute({ content: "Workspace rule with topic.", metadata: { topic: "infra" } });
+  assert.deepEqual(requests.at(-1).metadata, { topic: "infra", project: "repo-a" });
+
+  // Explicit repo, repository, enrichment_project, and mixed-case/padded keys suppress default project injection.
+  const aliasMetadataCases = [
+    { repo: "repo-b" },
+    { repository: "org/repo-b" },
+    { enrichment_project: "repo-b" },
+    { Repo: "repo-b" },
+    { "  Repository  ": "org/repo-b" },
+    { ENRICHMENT_PROJECT: "repo-b" },
+    { Project: "repo-b" },
+  ];
+  for (const meta of aliasMetadataCases) {
+    await tool.memory_store.execute({ content: "Cross-repo rule (object).", metadata: meta });
+    assert.deepEqual(requests.at(-1).metadata, meta);
+    assert.equal("project" in requests.at(-1).metadata, false, `object metadata should omit project for ${JSON.stringify(meta)}`);
+
+    await tool.memory_store.execute({ content: "Cross-repo rule (JSON).", metadata: JSON.stringify(meta) });
+    assert.deepEqual(requests.at(-1).metadata, meta);
+    assert.equal("project" in requests.at(-1).metadata, false, `JSON metadata should omit project for ${JSON.stringify(meta)}`);
+  }
+
+  // Explicit project: null is preserved (both plain object and JSON string).
+  await tool.memory_store.execute({ content: "Global rule (object).", metadata: { project: null, topic: "global" } });
+  assert.deepEqual(requests.at(-1).metadata, { project: null, topic: "global" });
+
+  await tool.memory_store.execute({ content: "Global rule (JSON).", metadata: JSON.stringify({ project: null }) });
+  assert.deepEqual(requests.at(-1).metadata, { project: null });
+
+  // Non-agent categories do not inject the default project.
+  await tool.memory_store.execute({ content: "Non-agent note.", category: "notes" });
+  assert.deepEqual(requests.at(-1).metadata, {});
+});

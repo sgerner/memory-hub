@@ -2406,6 +2406,30 @@ def safe_metadata_key(key: str) -> Optional[str]:
     return safe_key
 
 
+def normalize_lifecycle_status_write_value(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = sanitize(str(value)).strip().lower()
+    return cleaned or None
+
+
+def _sync_response_lifecycle_status(
+    response_metadata: Dict[str, Any],
+    sanitized_metadata: Dict[str, Any],
+) -> Dict[str, Any]:
+    if "lifecycle_status" not in sanitized_metadata:
+        return response_metadata
+    synced = {
+        k: v
+        for k, v in response_metadata.items()
+        if safe_metadata_key(k) != "lifecycle_status"
+    }
+    normalized_status = sanitized_metadata["lifecycle_status"]
+    if normalized_status is not None:
+        synced["lifecycle_status"] = normalized_status
+    return synced
+
+
 def sanitize_metadata_columns(
     metadata: Optional[Dict[str, Any]],
     *,
@@ -2416,7 +2440,9 @@ def sanitize_metadata_columns(
         safe_key = safe_metadata_key(k)
         if not safe_key:
             continue
-        if category == "emails" and safe_key == "message_id":
+        if safe_key == "lifecycle_status":
+            sanitized[safe_key] = normalize_lifecycle_status_write_value(v)
+        elif category == "emails" and safe_key == "message_id":
             sanitized[safe_key] = normalize_message_id(v)
         elif category == "emails" and safe_key == "uidvalidity":
             sanitized[safe_key] = normalize_uidvalidity(v)
@@ -4437,7 +4463,8 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                         None,
                     ]
 
-                    for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
+                    sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
+                    for safe_key, val in sanitized_metadata.items():
                         cols.append(safe_key)
                         vals.append(val)
 
@@ -4459,7 +4486,10 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                     _ensure_table(conn, data.category, metadata)
             conn.commit()
         invalidate_search_cache(data.category)
-        response_metadata = {k: v for k, v in metadata.items() if v is not None}
+        response_metadata = _sync_response_lifecycle_status(
+            {k: v for k, v in metadata.items() if v is not None},
+            sanitized_metadata,
+        )
         return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": response_metadata}}
     except Exception as e:
         logger.error(f"Error in /remember: {e}")
@@ -5235,7 +5265,7 @@ CROSS JOIN LATERAL (
 CROSS JOIN LATERAL (
     SELECT CASE
         WHEN norm.norm_text = '' THEN ''
-        WHEN LEFT(norm.norm_text, 11) = 'Enrichment:' THEN
+        WHEN LEFT(norm.norm_text, 21) = E'Enrichment:\\nCategory:' THEN
             CASE
                 WHEN STRPOS(norm.norm_text, E'\\n\\n') > 0 THEN
                     BTRIM(
@@ -5244,22 +5274,6 @@ CROSS JOIN LATERAL (
                     )
                 ELSE ''
             END
-        WHEN STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') > 0
-             AND STRPOS(SUBSTRING(norm.norm_text FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')), E'\\n\\n') > 0
-             AND (
-                 STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), E'\\n') > 0
-                 OR STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), 'Body:') > 0
-                 OR STRPOS(LEFT(norm.norm_text, STRPOS(LEFT(norm.norm_text, 2007), 'Summary:') - 1), 'Subject:') > 0
-             ) THEN
-            BTRIM(
-                SUBSTRING(
-                    norm.norm_text
-                    FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')
-                         + STRPOS(SUBSTRING(norm.norm_text FROM STRPOS(LEFT(norm.norm_text, 2007), 'Summary:')), E'\\n\\n')
-                         + 1
-                ),
-                {EMAIL_TRIM_CHARS_SQL}
-            )
         ELSE norm.norm_text
     END AS body
     LIMIT 1
@@ -5271,11 +5285,11 @@ EMAIL_NON_EMPTY_BODY_SQL = f"""(
     CASE
         WHEN t.document IS NULL OR t.document = '' THEN FALSE
         WHEN BTRIM(LEFT(t.document, 1), {EMAIL_TRIM_CHARS_SQL}) <> ''
-             AND LEFT(t.document, 11) <> 'Enrichment:' THEN TRUE
+             AND LEFT(t.document, 21) <> E'Enrichment:\\nCategory:' THEN TRUE
         ELSE (
             BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}) <> ''
             AND (
-                LEFT(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), 11) <> 'Enrichment:'
+                LEFT(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), 21) <> E'Enrichment:\\nCategory:'
                 OR STRPOS(BTRIM(t.document, {EMAIL_TRIM_CHARS_SQL}), E'\\n\\n') > 0
             )
         )
@@ -6334,14 +6348,13 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             if data.related_to:
                 metadata["related_to"] = json.dumps(data.related_to)
         previous_metadata = dict(data.previous_metadata or {})
-        resolved_lifecycle_status = ""
+        resolved_lifecycle_status: Optional[str] = None
         for existing_key in [k for k in list(previous_metadata.keys()) if safe_metadata_key(k) == "lifecycle_status"]:
             raw_status = previous_metadata.pop(existing_key)
-            if raw_status is not None:
-                cleaned_status = sanitize(str(raw_status)).strip()
-                if cleaned_status:
-                    resolved_lifecycle_status = cleaned_status
-        if resolved_lifecycle_status.lower() == "active":
+            cleaned_status = normalize_lifecycle_status_write_value(raw_status)
+            if cleaned_status is not None:
+                resolved_lifecycle_status = cleaned_status
+        if resolved_lifecycle_status == "active":
             raise HTTPException(
                 status_code=422,
                 detail="Superseded memory cannot keep lifecycle_status='active'.",
@@ -6449,7 +6462,8 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             0,
             None,
         ]
-        for safe_key, val in sanitize_metadata_columns(metadata, category=data.category).items():
+        sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
+        for safe_key, val in sanitized_metadata.items():
             cols.append(safe_key)
             vals.append(val)
 
@@ -6504,7 +6518,10 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
             conn.commit()
 
         invalidate_search_cache([data.previous_category, data.category])
-        response_metadata = {k: v for k, v in metadata.items() if v is not None}
+        response_metadata = _sync_response_lifecycle_status(
+            {k: v for k, v in metadata.items() if v is not None},
+            sanitized_metadata,
+        )
         return {
             "success": True,
             "memory": {

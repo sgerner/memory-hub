@@ -119,6 +119,12 @@ globalThis.fetch = async (input, init) => {
 			headers: { 'content-type': 'application/json' }
 		});
 	}
+	if (url === 'http://personal-hub:3122/tools/atlas') {
+		return new Response(JSON.stringify({ items: [] }), {
+			status: 200,
+			headers: { 'content-type': 'application/json' }
+		});
+	}
 	return origFetch(input, init);
 };
 `;
@@ -155,6 +161,60 @@ test('GET /personal assigns deterministic heading IDs, form aria-labelledby, and
 	});
 	assert.equal(researchRes.status, 200, Buffer.concat(stderrChunks).toString());
 	const researchHtml = await researchRes.text();
+
+	// Research view form controls expose visible labels and topic-watching copy.
+	const researchQueryLabel = researchHtml.match(/<label\b[^>]*\bfor="personal-query"[^>]*>\s*Topic to watch\s*<\/label>/);
+	assert.ok(researchQueryLabel, 'Research view must render visible label "Topic to watch" for #personal-query');
+	assert.ok(!/\bsr-only\b/.test(researchQueryLabel[0]), 'Research #personal-query label must not be sr-only');
+	const researchQueryInput = researchHtml.match(/<input\b[^>]*\bid="personal-query"[^>]*>/);
+	assert.ok(researchQueryInput, 'Research view must render #personal-query input');
+	assert.ok(
+		!/placeholder="Search your indexed sources"/i.test(researchQueryInput[0]),
+		'Research #personal-query input must not reuse Search placeholder copy'
+	);
+	assert.match(
+		researchQueryInput[0],
+		/\bplaceholder="e\.g\. Quarterly budget updates"/,
+		'Research #personal-query input must display topic-watching example placeholder'
+	);
+	const researchFreqLabel = researchHtml.match(/<label\b[^>]*\bfor="research-frequency"[^>]*>\s*Frequency\s*<\/label>/);
+	assert.ok(researchFreqLabel, 'Research view must render visible label "Frequency" for #research-frequency');
+	assert.ok(!/\bsr-only\b/.test(researchFreqLabel[0]), 'Research #research-frequency label must not be sr-only');
+	assert.match(
+		researchHtml,
+		/<select\b[^>]*\bid="research-frequency"[^>]*\bname="days"[^>]*>/,
+		'Research view must render #research-frequency select'
+	);
+
+	// 1b. Library view form controls expose visible labels.
+	const libraryRes = await fetch(`${baseUrl}/personal?view=Library`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(libraryRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const libraryHtml = await libraryRes.text();
+	const libraryQueryLabel = libraryHtml.match(/<label\b[^>]*\bfor="library-query"[^>]*>\s*Filter sources\s*<\/label>/);
+	assert.ok(libraryQueryLabel, 'Library view must render visible label "Filter sources" for #library-query');
+	assert.ok(!/\bsr-only\b/.test(libraryQueryLabel[0]), 'Library #library-query label must not be sr-only');
+	assert.match(libraryHtml, /<input\b[^>]*\bid="library-query"[^>]*\bname="query"[^>]*>/, 'Library view must render #library-query input');
+	const libraryCategoryLabel = libraryHtml.match(/<label\b[^>]*\bfor="library-category"[^>]*>\s*Source type\s*<\/label>/);
+	assert.ok(libraryCategoryLabel, 'Library view must render visible label "Source type" for #library-category');
+	assert.ok(!/\bsr-only\b/.test(libraryCategoryLabel[0]), 'Library #library-category label must not be sr-only');
+	assert.match(libraryHtml, /<select\b[^>]*\bid="library-category"[^>]*\bname="category"[^>]*>/, 'Library view must render #library-category select');
+
+	// 1c. Ask view query input exposes visible label "Search terms".
+	const askRes = await fetch(`${baseUrl}/personal?view=Ask`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(askRes.status, 200, Buffer.concat(stderrChunks).toString());
+	const askHtml = await askRes.text();
+	const askQueryLabel = askHtml.match(/<label\b[^>]*\bfor="personal-query"[^>]*>\s*Search terms\s*<\/label>/);
+	assert.ok(askQueryLabel, 'Ask view must render visible label "Search terms" for #personal-query');
+	assert.ok(!/\bsr-only\b/.test(askQueryLabel[0]), 'Ask #personal-query label must not be sr-only');
+	assert.match(
+		askHtml,
+		/<input\b[^>]*\bid="personal-query"[^>]*\bplaceholder="Search your indexed sources"[^>]*>/,
+		'Ask view must render #personal-query input with search placeholder'
+	);
 
 	const expectedResearch = [
 		{ headingId: 'personal-item-sub-1-0-title', label: 'Quarterly budget updates' },

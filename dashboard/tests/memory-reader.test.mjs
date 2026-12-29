@@ -394,6 +394,12 @@ test('reader renders safe markdown, home links to it, and email extras degrade',
 		const liveReader = await (await fetch(`${baseUrl}/memories/agent/mem-live`)).text();
 		assert.ok(liveReader.includes('Open replacement'), 'active superseded reader should link to replacement');
 		assert.ok(liveReader.includes('id="reader-lifecycle-reason"'), 'active superseded reader should expose reason input');
+		const reasonLabelMatch = liveReader.match(/<label\b[^>]*\bfor="reader-lifecycle-reason"[^>]*>\s*Reason \(optional\)\s*<\/label>/);
+		assert.ok(reasonLabelMatch, 'reader lifecycle reason must render visible label "Reason (optional)"');
+		assert.ok(!/\bsr-only\b/.test(reasonLabelMatch[0]), 'reader lifecycle reason label must not be sr-only');
+		const reasonInputMatch = liveReader.match(/<input\b[^>]*\bid="reader-lifecycle-reason"[^>]*>/);
+		assert.ok(reasonInputMatch, 'expected #reader-lifecycle-reason input');
+		assert.ok(!/\bplaceholder=/i.test(reasonInputMatch[0]), '#reader-lifecycle-reason must not duplicate optional status in placeholder');
 		assert.ok(liveReader.includes('formaction="?/archive"'), 'active superseded reader should offer archive');
 		assert.ok(liveReader.includes('formaction="?/forget"'), 'active superseded reader should offer forget');
 		assert.ok(!liveReader.includes('formaction="?/restore"'), 'active superseded reader must hide restore');

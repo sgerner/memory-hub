@@ -103,9 +103,11 @@ class Pause:
 
     def __init__(self):
         self.connection = None
+        self.generation = 0
         self.reset()
 
     def reset(self):
+        self.generation += 1
         self.until = 0.0
         self.error = ""
         self.failures = 0
@@ -119,8 +121,10 @@ class Pause:
     def active(self):
         return self.until > time.time()
 
-    def succeeded(self):
-        self.until, self.error, self.failures = 0.0, "", 0
+    def succeeded(self, generation):
+        """Clear the pause, unless something failed or the provider changed since the request started."""
+        if generation == self.generation:
+            self.until, self.error, self.failures = 0.0, "", 0
 
     def failed(self, error, record_key):
         if error.record:
@@ -130,6 +134,7 @@ class Pause:
             # succeeds, and worker restarts retry each poison row up to MAX_RECORD_FAILURES times.
             self.record_failures[record_key] = self.record_failures.get(record_key, 0) + 1
             return
+        self.generation += 1
         self.error = str(error)
         # Calls run side by side, so one outage fails several of them at once.
         if self.active():
