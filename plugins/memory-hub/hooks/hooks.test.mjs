@@ -1142,3 +1142,58 @@ test('both hooks populate empty gateway env vars from agent.env while preserving
   // Omitted MEMORY_HUB_PROJECT copies the empty override from agent.env.
   assert.deepEqual(harness.requests.map((request) => Object.hasOwn(request.body, 'project')), [false, false]);
 });
+
+test('both hooks omit project for personal, email, and all profiles even when MEMORY_HUB_PROJECT is set', async (t) => {
+  const prompt = 'Find my prior travel itinerary email and vault notes.';
+  for (const profile of ['personal', 'email', 'all']) {
+    await t.test(profile, async (t) => {
+      const harness = await makeHarness(t, () => ({
+        results: [
+          { category: 'emails', id: 201, summary: 'Flight confirmation email for upcoming trip.' },
+          { category: 'obsidian', id: 202, summary: 'Personal travel packing checklist note.' },
+        ],
+      }));
+      const env = { MEMORY_HUB_PROFILE: profile, MEMORY_HUB_PROJECT: 'my-repo' };
+
+      const codexOut = await runHook(
+        harness,
+        codexHook,
+        'UserPromptSubmit',
+        {
+          hook_event_name: 'UserPromptSubmit',
+          prompt,
+          cwd: harness.root,
+          turn_id: `non-coding-project-codex-${profile}`,
+        },
+        env,
+      );
+      assert.equal(harness.requests.length, 1);
+      assert.equal(harness.requests[0].path, '/v1/recall');
+      assert.equal(harness.requests[0].body.profile, profile);
+      assert.equal(Object.hasOwn(harness.requests[0].body, 'project'), false);
+      assert.match(codexOut.output.hookSpecificOutput.additionalContext, /Flight confirmation email/);
+
+      const transcriptPath = path.join(harness.root, `non-coding-project-${profile}.jsonl`);
+      await writeTranscript(transcriptPath, [
+        { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${prompt}</USER_REQUEST>` },
+      ]);
+      const antigravityOut = await runHook(
+        harness,
+        antigravityHook,
+        'pre-invocation',
+        {
+          conversationId: `non-coding-project-antigravity-${profile}`,
+          transcriptPath,
+          cwd: harness.root,
+        },
+        env,
+      );
+      assert.equal(harness.requests.length, 2);
+      assert.equal(harness.requests[1].path, '/v1/recall');
+      assert.equal(harness.requests[1].body.profile, profile);
+      assert.equal(Object.hasOwn(harness.requests[1].body, 'project'), false);
+      assert.equal(antigravityOut.output.injectSteps.length, 1);
+      assert.match(antigravityOut.output.injectSteps[0].ephemeralMessage, /Flight confirmation email/);
+    });
+  }
+});
