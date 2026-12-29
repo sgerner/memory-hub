@@ -218,7 +218,7 @@
 		{#if chatgpt.state === 'pending'}
 			<div class="mt-5" role="status">
 				<p class="text-sm text-surface-100">
-					Open <a class="anchor" href={chatgpt.url} target="_blank" rel="noreferrer">{chatgpt.url}</a>, sign in, and enter this code:
+					Open <a class="text-primary-400 underline underline-offset-4 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" href={chatgpt.url} target="_blank" rel="noreferrer">{chatgpt.url}</a>, sign in, and enter this code:
 				</p>
 				<p class="mt-2 font-mono text-2xl font-semibold tracking-widest text-surface-100">{chatgpt.code}</p>
 				<p class="mt-2 text-sm text-surface-300">
@@ -323,7 +323,7 @@
 				{#if loadError}
 					<p class="text-sm text-error-300" role="alert">
 						{loadError}
-						<button class="anchor" type="button" onclick={() => (providers.length > 0 ? loadModels() : loadProviders())}>Try again</button>
+						<button class="cursor-pointer text-primary-400 underline underline-offset-4 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" type="button" onclick={() => (providers.length > 0 ? loadModels() : loadProviders())}>Try again</button>
 					</p>
 				{/if}
 			{/if}
