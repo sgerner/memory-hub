@@ -460,6 +460,8 @@ publish_mail_journal_snapshot() {
     return 1
   fi
 
+  rm -f "${MAIL_JOURNAL_FILE}-wal" "${MAIL_JOURNAL_FILE}-shm"
+
   mail_swapped=1
   tmp_mail_journal_file=""
 }

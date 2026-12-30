@@ -551,6 +551,29 @@ if ! cmp -s "$STUB_DB_FILE" "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite";
   exit 1
 fi
 
+# Sidecar cleanup: stale -wal and -shm files are removed when a fresh snapshot is published
+printf 'stale-wal\n' > "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite-wal"
+printf 'stale-shm\n' > "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite-shm"
+printf 'ok\n' > "$STUB_MODE_FILE"
+PATH="$RUN_DIR/bin:$PATH" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$MAIL_RUN_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$RUN_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$MAIL_RUN_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT"
+
+assert_mode "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite" "600"
+if [ -e "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite-wal" ] || [ -e "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite-shm" ]; then
+  printf 'FAIL: expected stale mail-journal -wal and -shm sidecars to be removed on publish\n' >&2
+  exit 1
+fi
+
 # Verify no .previous.* sibling paths remain after successful cycles
 assert_no_previous_siblings() {
   check_root="$1"

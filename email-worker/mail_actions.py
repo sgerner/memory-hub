@@ -526,15 +526,19 @@ def backup_journal():
         with closing(sqlite3.connect(tmp_path)) as dst:
             with JOURNAL_LOCK, _journal_conn() as src:
                 src.backup(dst)
+            mode_row = dst.execute("PRAGMA journal_mode=DELETE").fetchone()
+            if not mode_row or str(mode_row[0]).lower() != "delete":
+                raise Error(500, "Journal backup failed to switch to DELETE journal mode")
             check = dst.execute("PRAGMA integrity_check").fetchall()
             if check != [("ok",)]:
                 raise Error(500, "Journal backup integrity check failed")
         return tmp_path
     except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        for path in (tmp_path, f"{tmp_path}-wal", f"{tmp_path}-shm", f"{tmp_path}-journal"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         raise
 
 
