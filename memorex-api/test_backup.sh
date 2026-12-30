@@ -713,6 +713,44 @@ assert "partial publish" not in err and "rollback failed" not in err, (case_name
 PY
 done
 
+# Sidecar cleanup failure after publishing the new SQLite file must trigger rollback.
+SIDECAR_BLOCKER="$ROLLBACK_DIR/backups/mail-journal/actions.sqlite-wal"
+mkdir -p "$SIDECAR_BLOCKER"
+printf 'keep sidecar directory\n' > "$SIDECAR_BLOCKER/sentinel"
+if PATH="$RUN_DIR/bin:$PATH" \
+  PG_DUMP_GENERATION="v2" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$ROLLBACK_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$ROLLBACK_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$ROLLBACK_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT" >/dev/null 2>&1; then
+  printf 'FAIL (mail_sidecar_cleanup): expected backup.sh to fail when a sidecar path is a directory\n' >&2
+  exit 1
+fi
+
+assert_v1_intact "mail_sidecar_cleanup"
+if [ ! -f "$SIDECAR_BLOCKER/sentinel" ]; then
+  printf 'FAIL (mail_sidecar_cleanup): expected sidecar blocker directory to remain intact\n' >&2
+  exit 1
+fi
+python3 - "$ROLLBACK_DIR/status/backup.json" <<'PY'
+import json
+import sys
+
+status = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert status.get("status") == "error", status
+err = status.get("last_error") or ""
+assert "rollback succeeded" in err and "previous backup was retained" in err, err
+assert "partial publish" not in err and "rollback failed" not in err, err
+PY
+rm -rf "$SIDECAR_BLOCKER"
+
 # Failed rollback records explicit partial-publish error without claiming retention
 if PATH="$FAULT_BIN:$RUN_DIR/bin:$PATH" \
   FAIL_MV_TARGET="$ROLLBACK_DIR/backups/manifest.json" \
