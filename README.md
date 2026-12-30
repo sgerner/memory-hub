@@ -412,6 +412,8 @@ Restore order:
    docker compose --profile local-backend --profile local-db --profile local-ollama --profile remote-embedding stop agentmemory embedding-worker embedding-worker-remote backup-stager docs-worker email-worker obsidian-worker github-worker enricher-worker
    docker compose --profile local-db up -d memory-db
    docker compose --profile tools run --rm db-restore
+   # For an external PostgreSQL container with limited /dev/shm, use this serial fallback instead:
+   docker compose --profile tools run --rm -e PGOPTIONS="-c max_parallel_maintenance_workers=0" db-restore
    ```
 5. Extract `backups/memory-hub-settings.tar.gz` into `MEMORY_DATA_DIR` to restore `settings/`, `email-worker/accounts.json`, and any present worker `state.json` files, recovery ledgers (`email-worker/dead-letter.json`, `email-worker/header-repair-state.json`), and pending sidecars (`docs-worker/state.pending`, `obsidian-worker/state.pending`, `github-worker/state.pending`) with their relative paths intact (and restore `status/` if present from host backups). Staged archives carry `BACKUP_OWNER_UID:BACKUP_OWNER_GID` (default `1000:1000`), and `--no-same-owner` provides defense-in-depth against older root-owned archives:
    ```bash
