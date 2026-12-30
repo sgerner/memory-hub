@@ -18,6 +18,7 @@ services:
     container_name: memory-db
     profiles: ["local-db"]
     restart: unless-stopped
+    shm_size: ${POSTGRES_SHM_SIZE:-2gb}
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-agentmemory}
       POSTGRES_USER: ${POSTGRES_USER:-admin}

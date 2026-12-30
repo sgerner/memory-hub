@@ -133,6 +133,8 @@ def _load_compose_services() -> dict[str, dict]:
                 services[current_service]["profiles"] = found
             elif stripped.startswith("restart:"):
                 services[current_service]["restart"] = stripped.split(":", 1)[1].strip().strip('"\'')
+            elif stripped.startswith("shm_size:"):
+                services[current_service]["shm_size"] = stripped.split(":", 1)[1].strip().strip('"\'')
             elif stripped.startswith("entrypoint:"):
                 found = [
                     a or b
@@ -237,6 +239,59 @@ def test_compose_db_restore_and_memory_db_contract():
     assert "--exit-on-error" in script
     assert "--clean" in script
     assert "--if-exists" in script
+
+
+def test_memory_db_shm_size_configuration(tmp_path):
+    compose_text = COMPOSE_FILE.read_text(encoding="utf-8")
+    assert "shm_size: ${POSTGRES_SHM_SIZE:-2gb}" in compose_text
+
+    env_example_text = ENV_EXAMPLE.read_text(encoding="utf-8")
+    assert re.search(r"^POSTGRES_SHM_SIZE=2gb$", env_example_text, flags=re.MULTILINE)
+
+    readme_text = README_FILE.read_text(encoding="utf-8")
+    assert "shm_size" in readme_text
+    assert "/dev/shm" in readme_text
+    assert "maintenance_work_mem" in readme_text
+    assert 'PGOPTIONS="-c max_parallel_maintenance_workers=0"' in readme_text
+
+    services = _load_compose_services()
+    shm_size = services["memory-db"].get("shm_size")
+    assert shm_size is not None, "memory-db must configure shm_size"
+    if _docker_available():
+        assert int(shm_size) == 2 * 1024 * 1024 * 1024
+
+        # Verify backward compatibility with existing .env files that omit POSTGRES_SHM_SIZE
+        env_without_shm = tmp_path / "legacy.env"
+        env_without_shm.write_text(
+            "\n".join(
+                line
+                for line in env_example_text.splitlines()
+                if not line.startswith("POSTGRES_SHM_SIZE=")
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(env_without_shm),
+                "--profile",
+                "local-db",
+                "config",
+                "--format",
+                "json",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        resolved = json.loads(proc.stdout)["services"]["memory-db"]
+        assert int(resolved["shm_size"]) == 2 * 1024 * 1024 * 1024
+    else:
+        assert shm_size == "${POSTGRES_SHM_SIZE:-2gb}"
 
 
 def test_stop_instructions_cover_all_active_writer_services():
@@ -642,6 +697,207 @@ def test_db_restore_live_postgres_clean_restore_and_atomic_rollback(tmp_path):
         # Atomic rollback must preserve pre-existing rows in BOTH tables
         assert _psql("agentmemory", "SELECT val FROM items_a WHERE id = 1;") == "live-a"
         assert _psql("agentmemory", "SELECT val FROM items_b WHERE id = 1;") == "live-b"
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        subprocess.run(["docker", "network", "rm", network], capture_output=True)
+
+
+@pytest.mark.skipif(
+    not _pgvector_image_available(),
+    reason="Docker daemon with pgvector/pgvector:pg16 image is required for live HNSW restore test",
+)
+def test_db_restore_live_postgres_hnsw_index_with_2gb_shm(tmp_path):
+    run_id = uuid.uuid4().hex[:8]
+    network = f"db-restore-hnsw-net-{run_id}"
+    container = f"db-restore-hnsw-pg-{run_id}"
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir(mode=0o755)
+    script = _extract_db_restore_script()
+
+    def _psql(dbname: str, sql: str) -> str:
+        proc = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-e",
+                "PGPASSWORD=testpass",
+                container,
+                "psql",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "admin",
+                "-d",
+                dbname,
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-tAc",
+                sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    try:
+        subprocess.run(["docker", "network", "create", network], check=True, capture_output=True)
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                container,
+                "--network",
+                network,
+                "--shm-size=2g",
+                "-e",
+                "POSTGRES_DB=agentmemory",
+                "-e",
+                "POSTGRES_USER=admin",
+                "-e",
+                "POSTGRES_PASSWORD=testpass",
+                "pgvector/pgvector:pg16",
+                "postgres",
+                "-c",
+                "maintenance_work_mem=1GB",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        # Wait for TCP readiness
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            probe = subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    "-e",
+                    "PGPASSWORD=testpass",
+                    container,
+                    "psql",
+                    "-h",
+                    "127.0.0.1",
+                    "-U",
+                    "admin",
+                    "-d",
+                    "agentmemory",
+                    "-c",
+                    "SELECT 1",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            pytest.fail("Timed out waiting for test PostgreSQL container")
+
+        # Confirm parallel maintenance workers remain enabled by default
+        parallel_workers = int(_psql("agentmemory", "SHOW max_parallel_maintenance_workers;"))
+        assert parallel_workers > 0
+
+        # Seed a synthetic pgvector table over 8 MB of main heap data with an HNSW index
+        row_count = 9000
+        _psql(
+            "agentmemory",
+            "CREATE EXTENSION vector;"
+            "CREATE TABLE synthetic_memories ("
+            "  id int PRIMARY KEY,"
+            "  body text NOT NULL,"
+            "  embedding vector(16) NOT NULL"
+            ");"
+            "ALTER TABLE synthetic_memories ALTER COLUMN body SET STORAGE PLAIN;"
+            f"INSERT INTO synthetic_memories (id, body, embedding) "
+            f"SELECT g, repeat('x', 1000), "
+            f"  (SELECT array_agg(((g * 31 + d) % 100)::float4 / 100.0) FROM generate_series(1, 16) AS d)::vector(16) "
+            f"FROM generate_series(1, {row_count}) AS g;"
+            "CREATE INDEX synthetic_memories_embedding_hnsw_idx "
+            "  ON synthetic_memories USING hnsw (embedding vector_cosine_ops);",
+        )
+        source_heap_bytes = int(_psql("agentmemory", "SELECT pg_relation_size('synthetic_memories');"))
+        assert source_heap_bytes > 8 * 1024 * 1024, (
+            f"Expected synthetic table heap > 8 MiB to trigger parallel HNSW build, got {source_heap_bytes} bytes"
+        )
+
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-u",
+                f"{os.getuid()}:{os.getgid()}",
+                "--network",
+                network,
+                "-v",
+                f"{backups_dir}:/backups",
+                "-e",
+                f"PGHOST={container}",
+                "-e",
+                "PGPORT=5432",
+                "-e",
+                "PGDATABASE=agentmemory",
+                "-e",
+                "PGUSER=admin",
+                "-e",
+                "PGPASSWORD=testpass",
+                "pgvector/pgvector:pg16",
+                "pg_dump",
+                "--format=directory",
+                "--file=/backups/agentmemory-db",
+                "agentmemory",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        # Restore into an empty target database using db-restore with default parallel workers
+        _psql("postgres", "CREATE DATABASE empty_hnsw_target OWNER admin;")
+        restore_proc = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                network,
+                "-v",
+                f"{backups_dir}:/backups:ro",
+                "-e",
+                f"PGHOST={container}",
+                "-e",
+                "PGPORT=5432",
+                "-e",
+                "PGDATABASE=empty_hnsw_target",
+                "-e",
+                "PGUSER=admin",
+                "-e",
+                "PGPASSWORD=testpass",
+                "-e",
+                "RESTORE_DB_READY_TIMEOUT_SECONDS=30",
+                "--entrypoint",
+                "/bin/sh",
+                "pgvector/pgvector:pg16",
+                "-ceu",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert restore_proc.returncode == 0, restore_proc.stderr
+        assert _psql("empty_hnsw_target", "SELECT count(*) FROM synthetic_memories;") == str(row_count)
+        restored_heap_bytes = int(_psql("empty_hnsw_target", "SELECT pg_relation_size('synthetic_memories');"))
+        assert restored_heap_bytes > 8 * 1024 * 1024
+        index_valid = _psql(
+            "empty_hnsw_target",
+            "SELECT i.indisvalid AND i.indisready "
+            "FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = 'synthetic_memories_embedding_hnsw_idx';",
+        )
+        assert index_valid == "t"
     finally:
         subprocess.run(["docker", "rm", "-f", container], capture_output=True)
         subprocess.run(["docker", "network", "rm", network], capture_output=True)
