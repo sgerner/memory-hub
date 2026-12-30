@@ -551,6 +551,29 @@ if ! cmp -s "$STUB_DB_FILE" "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite";
   exit 1
 fi
 
+# Sidecar cleanup: stale -wal and -shm files are removed when a fresh snapshot is published
+printf 'stale-wal\n' > "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite-wal"
+printf 'stale-shm\n' > "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite-shm"
+printf 'ok\n' > "$STUB_MODE_FILE"
+PATH="$RUN_DIR/bin:$PATH" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$MAIL_RUN_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$RUN_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$MAIL_RUN_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT"
+
+assert_mode "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite" "600"
+if [ -e "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite-wal" ] || [ -e "$MAIL_RUN_DIR/backups/mail-journal/actions.sqlite-shm" ]; then
+  printf 'FAIL: expected stale mail-journal -wal and -shm sidecars to be removed on publish\n' >&2
+  exit 1
+fi
+
 # Verify no .previous.* sibling paths remain after successful cycles
 assert_no_previous_siblings() {
   check_root="$1"
@@ -689,6 +712,44 @@ assert "rollback succeeded" in err and "previous backup was retained" in err, (c
 assert "partial publish" not in err and "rollback failed" not in err, (case_name, err)
 PY
 done
+
+# Sidecar cleanup failure after publishing the new SQLite file must trigger rollback.
+SIDECAR_BLOCKER="$ROLLBACK_DIR/backups/mail-journal/actions.sqlite-wal"
+mkdir -p "$SIDECAR_BLOCKER"
+printf 'keep sidecar directory\n' > "$SIDECAR_BLOCKER/sentinel"
+if PATH="$RUN_DIR/bin:$PATH" \
+  PG_DUMP_GENERATION="v2" \
+  BACKUP_RUN_ONCE=1 \
+  BACKUP_ROOT="$ROLLBACK_DIR/backups" \
+  BACKUP_OWNER_UID="$TEST_OWNER_UID" \
+  BACKUP_OWNER_GID="$TEST_OWNER_GID" \
+  SETTINGS_SOURCE="$ROLLBACK_DIR/settings" \
+  EMAIL_WORKER_SOURCE="$RUN_DIR/email-worker" \
+  STATUS_PATH="$ROLLBACK_DIR/status/backup.json" \
+  PGPASSWORD="inert-test-password" \
+  MAIL_ACTIONS_URL="http://127.0.0.1:$STUB_PORT" \
+  MEMORY_MAIL_ADMIN_TOKEN="$MAIL_ADMIN_TOKEN" \
+  /bin/sh "$BACKUP_SCRIPT" >/dev/null 2>&1; then
+  printf 'FAIL (mail_sidecar_cleanup): expected backup.sh to fail when a sidecar path is a directory\n' >&2
+  exit 1
+fi
+
+assert_v1_intact "mail_sidecar_cleanup"
+if [ ! -f "$SIDECAR_BLOCKER/sentinel" ]; then
+  printf 'FAIL (mail_sidecar_cleanup): expected sidecar blocker directory to remain intact\n' >&2
+  exit 1
+fi
+python3 - "$ROLLBACK_DIR/status/backup.json" <<'PY'
+import json
+import sys
+
+status = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+assert status.get("status") == "error", status
+err = status.get("last_error") or ""
+assert "rollback succeeded" in err and "previous backup was retained" in err, err
+assert "partial publish" not in err and "rollback failed" not in err, err
+PY
+rm -rf "$SIDECAR_BLOCKER"
 
 # Failed rollback records explicit partial-publish error without claiming retention
 if PATH="$FAULT_BIN:$RUN_DIR/bin:$PATH" \

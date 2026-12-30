@@ -1441,6 +1441,79 @@ def test_backup_serializes_concurrent_writes(client):
         os.unlink(path)
 
 
+def test_backup_journal_uses_delete_mode_and_is_readable_in_readonly_dir(client, tmp_path):
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="bk-delete-1", memory_id="4", flag="seen", enabled=True)
+
+    # Live journal must remain in WAL mode.
+    with mail.JOURNAL_LOCK, mail._journal_conn() as live:
+        assert live.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+    snap = mail.backup_journal()
+    ro_dir = tmp_path / "ro-backup"
+    ro_dir.mkdir(mode=0o700)
+    ro_snap = ro_dir / "actions.sqlite"
+    try:
+        shutil.copyfile(snap, ro_snap)
+    finally:
+        os.unlink(snap)
+
+    header = ro_snap.read_bytes()[:20]
+    assert (header[18], header[19]) == (1, 1)
+
+    os.chmod(ro_snap, 0o400)
+    os.chmod(ro_dir, 0o500)
+    try:
+        uri = ro_snap.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+            assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 1
+        finally:
+            conn.close()
+        assert sorted(p.name for p in ro_dir.iterdir()) == ["actions.sqlite"]
+    finally:
+        os.chmod(ro_dir, 0o700)
+        os.chmod(ro_snap, 0o600)
+
+
+def test_backup_journal_failure_raises_500_and_cleans_sidecars(client, monkeypatch):
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="bk-fail-mode-1", memory_id="4", flag="seen", enabled=True)
+
+    created = {}
+    real_connect = sqlite3.connect
+
+    class FakeCursor:
+        def fetchone(self):
+            return ("wal",)
+
+    class FailingDeleteModeConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if "journal_mode=delete" in sql.lower():
+                for suffix in ("-wal", "-shm", "-journal"):
+                    with open(created["path"] + suffix, "wb") as fh:
+                        fh.write(b"stale")
+                return FakeCursor()
+            return super().execute(sql, *args, **kwargs)
+
+    def patched_connect(database, *args, **kwargs):
+        if "mail-journal-backup-" in str(database):
+            created["path"] = str(database)
+            kwargs.setdefault("factory", FailingDeleteModeConnection)
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(mail.sqlite3, "connect", patched_connect)
+
+    with pytest.raises(mail.Error, match="DELETE") as exc_info:
+        mail.backup_journal()
+    assert exc_info.value.status == 500
+    assert "path" in created
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        assert not os.path.exists(created["path"] + suffix)
+
+
 def test_restored_journal_preserves_send_guard_undo_and_reconcile(client, monkeypatch, tmp_path):
     # 1. Record a send (for duplicate-send guard)
     client.preview.side_effect = lambda draft: dict(version="v1", draft_id=draft)
