@@ -70,6 +70,7 @@ class FakeConnection:
         self.working_tables = copy.deepcopy(db.committed_tables)
         self.working_next_id = db.next_id
         self.statements: list[tuple[str, list]] = []
+        self.tx_events: list[tuple[str, object]] = []
         self.commit_count = 0
         self.rollback_count = 0
         self._held_locks: list[threading.Lock] = []
@@ -83,6 +84,7 @@ class FakeConnection:
 
     def commit(self):
         self.commit_count += 1
+        self.tx_events.append(("COMMIT", None))
         with self.db._meta_lock:
             self.db.committed_tables = copy.deepcopy(self.working_tables)
             self.db.next_id = self.working_next_id
@@ -90,6 +92,7 @@ class FakeConnection:
 
     def rollback(self):
         self.rollback_count += 1
+        self.tx_events.append(("ROLLBACK", None))
         with self.db._meta_lock:
             self.working_tables = copy.deepcopy(self.db.committed_tables)
             self.working_next_id = self.db.next_id
@@ -145,6 +148,7 @@ class FakeCursor:
                 lock = self.conn.db.row_lock(table_name, row_id)
                 lock.acquire()
                 self.conn._held_locks.append(lock)
+                self.conn.tx_events.append(("LOCK", (table_name, row_id)))
                 # Emulate PostgreSQL READ COMMITTED visibility after acquiring FOR UPDATE.
                 with self.conn.db._meta_lock:
                     self.conn.working_tables = copy.deepcopy(self.conn.db.committed_tables)
@@ -2563,9 +2567,20 @@ class DeleteItemTests(unittest.TestCase):
             api.delete_item(api.MemoryDelete(id="3", category="agent"), token="test")
         self.assertEqual(db.committed_tables["memory_agent"][1]["superseded_by_id"], "2")
         self.assertEqual(db.committed_tables["memory_agent"][4]["supersedes_id"], "5")
-        statements = [sql for sql, _ in db.connections[0].statements]
-        advisory = next(i for i, sql in enumerate(statements) if "pg_advisory_xact_lock" in sql)
-        self.assertLess(advisory, next(i for i, sql in enumerate(statements) if sql.endswith("FOR UPDATE")))
+        conn = db.connections[0]
+        statements = [sql for sql, _ in conn.statements]
+        self.assertFalse(any("pg_advisory_xact_lock" in sql for sql in statements))
+        self.assertEqual(conn.rollback_count, 1)
+        self.assertEqual(
+            conn.tx_events[:5],
+            [
+                ("LOCK", ("memory_agent", 3)),
+                ("ROLLBACK", None),
+                ("LOCK", ("memory_agent", 1)),
+                ("LOCK", ("memory_agent", 3)),
+                ("LOCK", ("memory_agent", 4)),
+            ],
+        )
 
     def test_delete_legacy_table_without_supersession_columns(self):
         db = FakeTransactionalDB(
@@ -2864,6 +2879,387 @@ class DeleteItemTests(unittest.TestCase):
         self.assertIsNone(node_a["supersedes_id"])
         self.assertIsNone(node_a["supersedes_category"])
         invalidate.assert_called_once_with(["agent"])
+
+    def test_delete_standalone_uses_single_row_lock_without_advisory_lock_or_rollback(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    7: {
+                        "id": 7,
+                        "document": "standalone memory",
+                        "lifecycle_status": "active",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    }
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="7", category="agent"), token="test")
+        self.assertEqual(result, {"success": True})
+        self.assertNotIn(7, db.committed_tables["memory_agent"])
+        invalidate.assert_called_once_with(["agent"])
+
+        conn = db.connections[0]
+        statements = [sql for sql, _ in conn.statements]
+        self.assertFalse(any("pg_advisory_xact_lock" in sql for sql in statements))
+        for_update_stmts = [sql for sql in statements if sql.endswith("FOR UPDATE")]
+        self.assertEqual(len(for_update_stmts), 1)
+        self.assertEqual(conn.rollback_count, 0)
+        self.assertEqual(
+            [ev for ev in conn.tx_events if ev[0] in ("LOCK", "ROLLBACK")],
+            [("LOCK", ("memory_agent", 7))],
+        )
+
+    def test_delete_linked_retries_when_target_links_change_before_canonical_lock(self):
+        mutated = {"done": False}
+
+        def on_row_locked(table_name: str, row_id: int):
+            # After the initial target lock on row 3, simulate a concurrent splice
+            # replacing predecessor 2 with predecessor 1 before canonical locking reads row 3.
+            if not mutated["done"] and table_name == "memory_agent" and row_id == 2:
+                mutated["done"] = True
+                with db._meta_lock:
+                    db.committed_tables["memory_agent"].pop(2, None)
+                    db.committed_tables["memory_agent"][1]["superseded_by_id"] = "3"
+                    db.committed_tables["memory_agent"][3]["supersedes_id"] = "1"
+
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "v1",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "2",
+                    },
+                    2: {
+                        "id": 2,
+                        "document": "v2",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "1",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "3",
+                    },
+                    3: {
+                        "id": 3,
+                        "document": "v3",
+                        "lifecycle_status": "archived",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "2",
+                        "superseded_by_category": "agent",
+                        "superseded_by_id": "4",
+                    },
+                    4: {
+                        "id": 4,
+                        "document": "v4",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "3",
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    },
+                }
+            },
+            on_row_locked=on_row_locked,
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            result = api.delete_item(api.MemoryDelete(id="3", category="agent"), token="test")
+        self.assertEqual(result, {"success": True})
+        self.assertNotIn(3, db.committed_tables["memory_agent"])
+        self.assertEqual(db.committed_tables["memory_agent"][1]["superseded_by_id"], "4")
+        self.assertEqual(db.committed_tables["memory_agent"][4]["supersedes_id"], "1")
+        invalidate.assert_called_once_with(["agent"])
+
+        conn = db.connections[0]
+        # 1 rollback after initial lock + 1 rollback to retry with updated lock set [1, 3, 4].
+        self.assertEqual(conn.rollback_count, 2)
+        lock_and_rb = [ev for ev in conn.tx_events if ev[0] in ("LOCK", "ROLLBACK")]
+        self.assertEqual(
+            lock_and_rb,
+            [
+                ("LOCK", ("memory_agent", 3)),
+                ("ROLLBACK", None),
+                ("LOCK", ("memory_agent", 2)),
+                ("LOCK", ("memory_agent", 3)),
+                ("LOCK", ("memory_agent", 4)),
+                ("ROLLBACK", None),
+                ("LOCK", ("memory_agent", 1)),
+                ("LOCK", ("memory_agent", 3)),
+                ("LOCK", ("memory_agent", 4)),
+            ],
+        )
+
+    def test_delete_linked_exhausts_retries_and_returns_500(self):
+        next_pred = {"id": 10}
+
+        def on_row_locked(table_name: str, row_id: int):
+            if table_name == "memory_agent" and row_id == 1:
+                next_pred["id"] += 1
+                new_id = next_pred["id"]
+                with db._meta_lock:
+                    db.committed_tables["memory_agent"][1]["supersedes_id"] = str(new_id)
+
+        db = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: {
+                        "id": 1,
+                        "document": "v1",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "agent",
+                        "supersedes_id": "10",
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    }
+                }
+            },
+            on_row_locked=on_row_locked,
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            with self.assertRaises(api.HTTPException) as ctx:
+                api.delete_item(api.MemoryDelete(id="1", category="agent"), token="test")
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertIn(1, db.committed_tables["memory_agent"])
+        invalidate.assert_not_called()
+        # 5 canonical attempts + 1 rollback from get_db_connection exception handler.
+        self.assertEqual(db.connections[0].rollback_count, api.DELETE_LINK_LOCK_MAX_ATTEMPTS + 1)
+
+    def test_delete_concurrent_adjacent_nodes_no_deadlock_or_broken_pointers(self):
+        def make_row(row_id, pred_cat=None, pred_id=None, succ_cat=None, succ_id=None):
+            return {
+                "id": row_id,
+                "document": f"v{row_id}",
+                "lifecycle_status": "archived" if succ_id else "active",
+                "supersedes_category": pred_cat,
+                "supersedes_id": str(pred_id) if pred_id is not None else None,
+                "superseded_by_category": succ_cat,
+                "superseded_by_id": str(succ_id) if succ_id is not None else None,
+            }
+
+        # Scenario 1: Two threads concurrently delete adjacent nodes 1 and 2 in a 2-node chain.
+        initial_barrier = threading.Barrier(2, timeout=5.0)
+        seen_initial: set[tuple[str, int]] = set()
+        seen_lock = threading.Lock()
+
+        def sync_initial_locks(table_name: str, row_id: int):
+            key = (table_name, row_id)
+            should_wait = False
+            with seen_lock:
+                if key not in seen_initial and len(seen_initial) < 2:
+                    seen_initial.add(key)
+                    should_wait = True
+            if should_wait:
+                initial_barrier.wait()
+
+        db_pair = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: make_row(1, succ_cat="agent", succ_id=2),
+                    2: make_row(2, pred_cat="agent", pred_id=1),
+                }
+            },
+            on_row_locked=sync_initial_locks,
+        )
+        errors: list[Exception] = []
+
+        def run_delete(db_obj, cat: str, row_id: int):
+            try:
+                api.delete_item(api.MemoryDelete(id=str(row_id), category=cat), token="test")
+            except Exception as exc:
+                errors.append(exc)
+
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_pair.connection),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            t1 = threading.Thread(target=run_delete, args=(db_pair, "agent", 1))
+            t2 = threading.Thread(target=run_delete, args=(db_pair, "agent", 2))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(db_pair.committed_tables["memory_agent"], {})
+
+        # Scenario 2: Four-node chain 1 <-> 2 <-> 3 <-> 4; concurrently delete middle nodes 2 and 3.
+        barrier_4 = threading.Barrier(2, timeout=5.0)
+        seen_4: set[tuple[str, int]] = set()
+        seen_4_lock = threading.Lock()
+
+        def sync_initial_4(table_name: str, row_id: int):
+            key = (table_name, row_id)
+            should_wait = False
+            with seen_4_lock:
+                if key in {("memory_agent", 2), ("memory_agent", 3)} and key not in seen_4:
+                    seen_4.add(key)
+                    should_wait = True
+            if should_wait:
+                barrier_4.wait()
+
+        db_chain = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    1: make_row(1, succ_cat="agent", succ_id=2),
+                    2: make_row(2, pred_cat="agent", pred_id=1, succ_cat="agent", succ_id=3),
+                    3: make_row(3, pred_cat="agent", pred_id=2, succ_cat="agent", succ_id=4),
+                    4: make_row(4, pred_cat="agent", pred_id=3),
+                }
+            },
+            on_row_locked=sync_initial_4,
+        )
+        errors.clear()
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_chain.connection),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            t1 = threading.Thread(target=run_delete, args=(db_chain, "agent", 2))
+            t2 = threading.Thread(target=run_delete, args=(db_chain, "agent", 3))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(set(db_chain.committed_tables["memory_agent"].keys()), {1, 4})
+        self.assertEqual(db_chain.committed_tables["memory_agent"][1]["superseded_by_id"], "4")
+        self.assertEqual(db_chain.committed_tables["memory_agent"][1]["superseded_by_category"], "agent")
+        self.assertEqual(db_chain.committed_tables["memory_agent"][4]["supersedes_id"], "1")
+        self.assertEqual(db_chain.committed_tables["memory_agent"][4]["supersedes_category"], "agent")
+
+    def test_delete_concurrent_standalone_and_supersede_on_same_row(self):
+        # Ordering A: delete acquires FOR UPDATE first; supersede waits and gets 404.
+        delete_locked = threading.Event()
+        supersede_started = threading.Event()
+
+        def on_lock_delete_first(table_name: str, row_id: int):
+            if table_name == "memory_agent" and row_id == 5 and not delete_locked.is_set():
+                delete_locked.set()
+                supersede_started.wait(timeout=5.0)
+
+        db_a = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    5: {
+                        "id": 5,
+                        "document": "standalone",
+                        "lifecycle_status": "active",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    }
+                }
+            },
+            on_row_locked=on_lock_delete_first,
+        )
+        sup_outcome: dict[str, object] = {}
+
+        def run_supersede(db_obj):
+            delete_locked.wait(timeout=5.0)
+            supersede_started.set()
+            try:
+                sup_outcome["result"] = api.supersede(
+                    api.MemorySupersede(
+                        previous_id="5",
+                        previous_category="agent",
+                        category="agent",
+                        content="replacement",
+                    ),
+                    token="test",
+                )
+            except api.HTTPException as exc:
+                sup_outcome["status_code"] = exc.status_code
+
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_a.connection),
+            patch.object(api, "_ensure_table", side_effect=db_a.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            t_sup = threading.Thread(target=run_supersede, args=(db_a,))
+            t_sup.start()
+            del_res = api.delete_item(api.MemoryDelete(id="5", category="agent"), token="test")
+            t_sup.join(timeout=5.0)
+        self.assertEqual(del_res, {"success": True})
+        self.assertEqual(sup_outcome.get("status_code"), 404)
+        self.assertNotIn(5, db_a.committed_tables["memory_agent"])
+
+        # Ordering B: supersede acquires FOR UPDATE first and creates row 100;
+        # delete wakes up, sees the new link to 100, and clears row 100's backward pointer.
+        sup_locked = threading.Event()
+        del_started = threading.Event()
+
+        def on_lock_supersede_first(table_name: str, row_id: int):
+            if table_name == "memory_agent" and row_id == 5 and not sup_locked.is_set():
+                sup_locked.set()
+                del_started.wait(timeout=5.0)
+
+        db_b = FakeTransactionalDB(
+            tables={
+                "memory_agent": {
+                    5: {
+                        "id": 5,
+                        "document": "standalone",
+                        "lifecycle_status": "active",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    }
+                }
+            },
+            on_row_locked=on_lock_supersede_first,
+        )
+        del_outcome: dict[str, object] = {}
+
+        def run_delete_after_sup():
+            sup_locked.wait(timeout=5.0)
+            del_started.set()
+            del_outcome["result"] = api.delete_item(
+                api.MemoryDelete(id="5", category="agent"), token="test"
+            )
+
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_b.connection),
+            patch.object(api, "_ensure_table", side_effect=db_b.ensure_table),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            t_del = threading.Thread(target=run_delete_after_sup)
+            t_del.start()
+            sup_res = api.supersede(
+                api.MemorySupersede(
+                    previous_id="5",
+                    previous_category="agent",
+                    category="agent",
+                    content="replacement",
+                ),
+                token="test",
+            )
+            t_del.join(timeout=5.0)
+        new_id = sup_res["memory"]["id"]
+        self.assertEqual(del_outcome.get("result"), {"success": True})
+        self.assertNotIn(5, db_b.committed_tables["memory_agent"])
+        self.assertIn(new_id, db_b.committed_tables["memory_agent"])
+        self.assertIsNone(db_b.committed_tables["memory_agent"][new_id]["supersedes_id"])
+        self.assertIsNone(db_b.committed_tables["memory_agent"][new_id]["supersedes_category"])
 
 
 class SupersedeLifecycleNormalizationTests(unittest.TestCase):
