@@ -272,6 +272,22 @@ test('ARIA labels and toggle attributes comply with WCAG 2.2 SC 2.5.3 and 4.1.2 
 		assert.equal(homeRes.status, 200, `GET / failed; stderr=${stderr}`);
 		const homeHtml = await homeRes.text();
 
+		const queryCategoryLabelMatch = homeHtml.match(/<label\b[^>]*\bfor="query-category"[^>]*>\s*Category\s*<\/label>/);
+		assert.ok(
+			queryCategoryLabelMatch,
+			'recall #query-category select must have an explicit visible <label for="query-category">Category</label>'
+		);
+		assert.ok(
+			!/\bsr-only\b/.test(queryCategoryLabelMatch[0]),
+			'recall #query-category label must not be sr-only'
+		);
+		const queryCategoryMatch = homeHtml.match(/<select\b[^>]*\bid="query-category"[^>]*\bname="category"[^>]*>/);
+		assert.ok(queryCategoryMatch, 'expected #query-category select on /');
+		assert.ok(
+			!/\baria-label=/i.test(queryCategoryMatch[0]),
+			'#query-category must omit aria-label so its accessible name matches the visible Category label'
+		);
+
 		assert.match(
 			homeHtml,
 			/<label\b[^>]*\bfor="query-project"[^>]*>\s*Project\s*<\/label>/,

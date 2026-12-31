@@ -180,14 +180,17 @@ def _events(ref, title, data, now, local):
                    key=_digest([data.get("uid", ref), when.isoformat() if rule else "single"]))
 
 
-def _mail(sql):
+def _mail(sql, columns=None):
     if sql is None:
         return []
-    columns = sql("""SELECT attname FROM pg_attribute WHERE attrelid=to_regclass('memory_emails')
-        AND NOT attisdropped AND attname IN ('calendar_invite','lifecycle_status')""")
-    if "calendar_invite" not in columns:
+    if columns is None:
+        found = set(sql("""SELECT attname FROM pg_attribute WHERE attrelid=to_regclass('memory_emails')
+            AND NOT attisdropped AND attname IN ('calendar_invite','lifecycle_status')"""))
+    else:
+        found = set(columns("emails"))
+    if "calendar_invite" not in found:
         return []
-    active = "AND (lifecycle_status IS NULL OR lifecycle_status='active')" if "lifecycle_status" in columns else ""
+    active = "AND (lifecycle_status IS NULL OR lifecycle_status='active')" if "lifecycle_status" in found else ""
     # Invitations are only hints. Read no bodies, attachments or addresses.
     return sql(f"""SELECT json_build_array(id,left(calendar_invite,2049))
         FROM memory_emails WHERE calendar_invite IS NOT NULL {active}
@@ -246,7 +249,7 @@ def _item(event, clashes, history, links, local):
     return dict(body, revision=_digest(body))
 
 
-def collect(home: Path, *, now: datetime, sql=None):
+def collect(home: Path, *, now: datetime, sql=None, columns=None):
     """Build one private, bounded publish snapshot without changing any source."""
     if now.tzinfo is None:
         raise ValueError("An aware timestamp is required")
@@ -280,7 +283,7 @@ def collect(home: Path, *, now: datetime, sql=None):
             metrics["invalid"] += 1
     if not rows:
         try:
-            invites = _mail(sql)
+            invites = _mail(sql, columns=columns)
         except (OSError, subprocess.SubprocessError, RuntimeError, *INVALID):
             return snapshot("offline", "No calendar source. Invitation lookup unavailable.")
         if not invites:

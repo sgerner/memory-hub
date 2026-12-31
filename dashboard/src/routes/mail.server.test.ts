@@ -22,6 +22,7 @@ describe('mail route +page.server.ts', () => {
 	let waveOpen = false;
 	let fetchDelayMs = 0;
 	let accountsOverride: (() => Response) | null = null;
+	let writeOverride: ((action: string, body: Record<string, unknown>) => Response | Promise<Response>) | null = null;
 
 	const json = (body: unknown, status = 200) =>
 		new Response(JSON.stringify(body), {
@@ -101,7 +102,11 @@ describe('mail route +page.server.ts', () => {
 				});
 			}
 			if (urlStr.endsWith('/v1/mail/send')) return json({ status: 'sent', action_id: 'act-send' });
+			if (writeOverride && action && ['archive', 'move', 'flag', 'draft'].includes(action)) {
+				return writeOverride(action, body);
+			}
 			if (urlStr.endsWith('/v1/mail/archive')) return json({ status: 'completed', action_id: 'act-archive' });
+			if (urlStr.endsWith('/v1/mail/move')) return json({ status: 'completed', action_id: 'act-move' });
 			if (urlStr.endsWith('/v1/mail/flag')) return json({ status: 'completed', action_id: 'act-flag' });
 			if (urlStr.endsWith('/v1/mail/undo')) return json({ status: 'completed', action_id: 'act-undo' });
 			return json({ detail: `Unexpected endpoint: ${urlStr}` }, 404);
@@ -376,5 +381,109 @@ describe('mail route +page.server.ts', () => {
 			accountsOverride = null;
 			process.off('unhandledRejection', onUnhandled);
 		}
+	});
+
+	it('archive, move, and flag return historyEntry, nextRequestId, and delta fields with 1 gateway call each', async () => {
+		calls.length = 0;
+		const flagResult = (await actions.flag(
+			formEvent({ account: 'work', memory_id: 'e1', flag: 'seen', enabled: 'true', request_id: 'req-flag-1' })
+		)) as Record<string, unknown>;
+		assert.equal(calls.length, 1);
+		assert.equal(flagResult.operation, 'flag');
+		assert.equal(flagResult.account, 'work');
+		assert.equal(flagResult.memory_id, 'e1');
+		assert.equal(flagResult.flag, 'seen');
+		assert.equal(flagResult.enabled, true);
+		assert.match(String(flagResult.nextRequestId), /^mail-flag-/);
+		assert.notEqual(flagResult.nextRequestId, 'req-flag-1');
+		const flagHistory = flagResult.historyEntry as Record<string, unknown>;
+		assert.equal(flagHistory.action_id, 'act-flag');
+		assert.equal(flagHistory.action, 'flag');
+		assert.equal(flagHistory.account, 'work');
+		assert.equal(flagHistory.memory_id, 'e1');
+		assert.equal(flagHistory.undoable, true);
+		assert.equal(flagHistory.actor, 'dashboard');
+
+		calls.length = 0;
+		const archiveResult = (await actions.archive(
+			formEvent({ account: 'work', memory_id: 'e1', request_id: 'req-arch-1' })
+		)) as Record<string, unknown>;
+		assert.equal(calls.length, 1);
+		assert.equal(archiveResult.operation, 'archive');
+		assert.equal(archiveResult.account, 'work');
+		assert.equal(archiveResult.memory_id, 'e1');
+		assert.match(String(archiveResult.nextRequestId), /^mail-archive-/);
+		const archiveHistory = archiveResult.historyEntry as Record<string, unknown>;
+		assert.equal(archiveHistory.action_id, 'act-archive');
+		assert.equal(archiveHistory.action, 'archive');
+		assert.equal(archiveHistory.memory_id, 'e1');
+		assert.equal(archiveHistory.undoable, true);
+
+		calls.length = 0;
+		const moveResult = (await actions.move(
+			formEvent({ account: 'work', memory_id: 'e2', folder: 'Archive', request_id: 'req-move-1' })
+		)) as Record<string, unknown>;
+		assert.equal(calls.length, 1);
+		assert.equal(moveResult.operation, 'move');
+		assert.equal(moveResult.account, 'work');
+		assert.equal(moveResult.memory_id, 'e2');
+		assert.equal(moveResult.folder, 'Archive');
+		assert.match(String(moveResult.nextRequestId), /^mail-move-/);
+		const moveHistory = moveResult.historyEntry as Record<string, unknown>;
+		assert.equal(moveHistory.action_id, 'act-move');
+		assert.equal(moveHistory.action, 'move');
+		assert.equal(moveHistory.memory_id, 'e2');
+		assert.equal(moveHistory.undoable, true);
+	});
+
+	it('triage write failures return a fresh nextRequestId on both HTTP and network errors', async () => {
+		try {
+			writeOverride = () => json({ detail: 'Request already recorded.' }, 409);
+			const conflict = (await actions.flag(
+				formEvent({ account: 'work', memory_id: 'e1', flag: 'seen', enabled: 'true', request_id: 'req-1' })
+			)) as { status?: number; data?: { error?: boolean; nextRequestId?: string; message?: string } };
+			assert.equal(conflict.status, 409);
+			assert.equal(conflict.data?.error, true);
+			assert.match(String(conflict.data?.nextRequestId), /^mail-flag-/);
+			assert.notEqual(conflict.data?.nextRequestId, 'req-1');
+
+			writeOverride = () => {
+				throw new Error('ECONNREFUSED');
+			};
+			const networkErr = (await actions.archive(
+				formEvent({ account: 'work', memory_id: 'e1', request_id: 'req-2' })
+			)) as { status?: number; data?: { error?: boolean; nextRequestId?: string } };
+			assert.equal(networkErr.status, 502);
+			assert.equal(networkErr.data?.error, true);
+			assert.match(String(networkErr.data?.nextRequestId), /^mail-archive-/);
+			assert.notEqual(networkErr.data?.nextRequestId, 'req-2');
+
+			const moveNetErr = (await actions.move(
+				formEvent({ account: 'work', memory_id: 'e1', folder: 'Archive', request_id: 'req-3' })
+			)) as { status?: number; data?: { error?: boolean; nextRequestId?: string } };
+			assert.equal(moveNetErr.status, 502);
+			assert.equal(moveNetErr.data?.error, true);
+			assert.match(String(moveNetErr.data?.nextRequestId), /^mail-move-/);
+		} finally {
+			writeOverride = null;
+		}
+	});
+
+	it('triage action without reload uses 1 gateway call versus 4 with reload', async () => {
+		// Before: write + full loadMailPage reload = 4 gateway calls (write + accounts + list + history).
+		calls.length = 0;
+		await actions.flag(formEvent({ account: 'work', memory_id: 'e1', flag: 'seen', enabled: 'false' }));
+		await load({ url: new URL('http://localhost/mail'), setHeaders: () => {} });
+		const callsWithReload = calls.length;
+		assert.equal(callsWithReload, 4);
+
+		// After: triage action returning delta alone = 1 gateway call, 0 list/accounts/history calls.
+		calls.length = 0;
+		const delta = await actions.flag(formEvent({ account: 'work', memory_id: 'e1', flag: 'seen', enabled: 'true' }));
+		assert.equal(calls.length, 1);
+		assert.ok(calls[0].url.endsWith('/v1/mail/flag'));
+		assert.ok(delta.historyEntry);
+		assert.ok(delta.nextRequestId);
+		assert.equal(callsWithReload / calls.length, 4);
 	});
 });

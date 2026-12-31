@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isHttpError } from '@sveltejs/kit';
-import { loadMemoryReader, type GatewayGet } from './memory-reader.ts';
+import {
+	loadMemoryDocument,
+	loadMemoryReader,
+	loadMemoryReaderControls,
+	type GatewayGet
+} from './memory-reader.ts';
 import { assertSafeGatewayPath } from './memory-reference.ts';
 
 const params = (value = '') => new URLSearchParams(value);
@@ -249,8 +254,8 @@ test('email load resolves before thread and attachments settle', async () => {
 	assert.ok(data.attachmentsStream instanceof Promise);
 	assert.deepEqual(started, [
 		'/v1/memories/emails/e1',
-		'/v1/memories/emails/e1/thread?limit=10&offset=0',
 		'/v1/memories/emails/e1/attachments',
+		'/v1/memories/emails/e1/thread?limit=10&offset=0',
 		'/v1/memories/emails/e1/related'
 	]);
 
@@ -385,8 +390,8 @@ test('streamed email reads use the same validated email ID across all gateway pa
 	const data = await loadMemoryReader(get, 'emails', 'msg_1-2', params('thread_offset=5'));
 	assert.deepEqual(requested, [
 		'/v1/memories/emails/msg_1-2',
-		'/v1/memories/emails/msg_1-2/thread?limit=10&offset=5',
 		'/v1/memories/emails/msg_1-2/attachments',
+		'/v1/memories/emails/msg_1-2/thread?limit=10&offset=5',
 		'/v1/memories/emails/msg_1-2/related'
 	]);
 	assert.equal(data.originalPath, '/memories/emails/msg_1-2/original');
@@ -768,4 +773,160 @@ test('loadMemoryReader forwards include_inactive=true to /related and hydrates i
 		'/v1/memories/agent/mem-1',
 		'/v1/memories/agent/mem-1/related?include_inactive=true'
 	]);
+});
+
+test('loadMemoryDocument and loadMemoryReaderControls match loadMemoryReader and isolate primary vs query-dependent calls', async () => {
+	const docRequested: string[] = [];
+	const controlsRequested: string[] = [];
+	const combinedRequested: string[] = [];
+
+	const makeGet = (log: string[]): GatewayGet => async <T>(path: string): Promise<T> => {
+		log.push(path);
+		if (path === '/v1/memories/emails/e-split') {
+			return {
+				category: 'emails',
+				id: 'e-split',
+				document: 'Primary email body',
+				metadata: {
+					subject: 'Split loader test',
+					sender: 'Alice <alice@example.com>',
+					recorded_at: '2026-12-10T09:00:00Z',
+					lifecycle_status: 'active',
+					supersedes_category: 'emails',
+					supersedes_id: 'e-prev',
+					related_to: JSON.stringify(['agent/a-1'])
+				}
+			} as T;
+		}
+		if (path === '/v1/memories/emails/e-prev') {
+			return {
+				category: 'emails',
+				id: 'e-prev',
+				document: 'Previous email body',
+				metadata: { lifecycle_status: 'archived' }
+			} as T;
+		}
+		if (path.endsWith('/attachments')) {
+			return { attachments: [{ index: 0, name: 'spec.pdf', size: 128 }] } as T;
+		}
+		if (path.includes('/history')) {
+			return {
+				items: [{ category: 'emails', id: 'e-prev', lifecycle_status: 'archived', summary: 'Prev' }],
+				requested_index: 1,
+				head: { category: 'emails', id: 'e-split', lifecycle_status: 'active' }
+			} as T;
+		}
+		if (path.includes('/thread')) {
+			return {
+				total: 20,
+				partial: false,
+				messages: [{ id: 'e-old', document: 'Old reply', metadata: { subject: 'Re: Split' } }]
+			} as T;
+		}
+		if (path.includes('/related')) {
+			return { related_to: [], referenced_by: [], truncated: false } as T;
+		}
+		throw new Error(`Unexpected path: ${path}`);
+	};
+
+	const doc = await loadMemoryDocument(makeGet(docRequested), 'emails', 'e-split', true);
+	assert.deepEqual(docRequested, [
+		'/v1/memories/emails/e-split',
+		'/v1/memories/emails/e-split/attachments',
+		'/v1/memories/emails/e-split/history?include_start=false&supersedes_category=emails&supersedes_id=e-prev'
+	]);
+
+	// Query-only navigation (thread pagination + include_inactive) does not invoke lazy memory loader or primary endpoints.
+	let memoryResolverCalls = 0;
+	const lazyMemory = async () => {
+		memoryResolverCalls += 1;
+		return doc.memory;
+	};
+	const controlsNoCompare = await loadMemoryReaderControls(
+		makeGet(controlsRequested),
+		'emails',
+		'e-split',
+		params('thread_offset=10&include_inactive=true'),
+		{ related: true, memory: lazyMemory }
+	);
+	assert.equal(memoryResolverCalls, 0, 'lazy memory resolver must not run without ?compare=previous');
+	assert.deepEqual(controlsRequested, [
+		'/v1/memories/emails/e-split/thread?limit=10&offset=10',
+		'/v1/memories/emails/e-split/related?include_inactive=true'
+	]);
+	assert.equal(controlsNoCompare.includeInactiveRelated, true);
+	assert.equal(controlsNoCompare.comparePrevious, false);
+	assert.equal(controlsNoCompare.previousComparison, null);
+
+	// With ?compare=previous, lazy memory resolver runs and output matches loadMemoryReader.
+	controlsRequested.length = 0;
+	const controlsCompare = await loadMemoryReaderControls(
+		makeGet(controlsRequested),
+		'emails',
+		'e-split',
+		params('thread_offset=10&include_inactive=true&compare=previous'),
+		{ related: true, memory: lazyMemory }
+	);
+	assert.equal(memoryResolverCalls, 1, 'lazy memory resolver should run once for ?compare=previous');
+
+	const combined = await loadMemoryReader(
+		makeGet(combinedRequested),
+		'emails',
+		'e-split',
+		params('thread_offset=10&include_inactive=true&compare=previous'),
+		true,
+		true
+	);
+
+	const splitResolved = {
+		...doc,
+		...controlsCompare,
+		attachmentsStream: await doc.attachmentsStream,
+		historyStream: await doc.historyStream,
+		threadStream: await controlsCompare.threadStream,
+		relatedStream: await controlsCompare.relatedStream
+	};
+	const combinedResolved = {
+		...combined,
+		attachmentsStream: await combined.attachmentsStream,
+		historyStream: await combined.historyStream,
+		threadStream: await combined.threadStream,
+		relatedStream: await combined.relatedStream
+	};
+	assert.deepEqual(splitResolved, combinedResolved);
+});
+
+test('loadMemoryDocument and loadMemoryReaderControls preserve degraded error flags on gateway failures', async () => {
+	const failingSecondary: GatewayGet = async <T>(path: string): Promise<T> => {
+		if (path === '/v1/memories/emails/e-fail') {
+			return {
+				category: 'emails',
+				id: 'e-fail',
+				document: 'Still readable',
+				metadata: {
+					subject: 'Degraded test',
+					lifecycle_status: 'active',
+					supersedes_id: 'e-missing'
+				}
+			} as T;
+		}
+		throw new Error(`gateway 503 for ${path}`);
+	};
+
+	const doc = await loadMemoryDocument(failingSecondary, 'emails', 'e-fail', true);
+	const controls = await loadMemoryReaderControls(
+		failingSecondary,
+		'emails',
+		'e-fail',
+		params('compare=previous'),
+		{ related: true, memory: async () => doc.memory }
+	);
+
+	assert.deepEqual(await doc.attachmentsStream, { attachments: [], attachmentsUnavailable: true });
+	assert.deepEqual(await doc.historyStream, { history: null, historyUnavailable: true });
+	assert.deepEqual(await controls.threadStream, { thread: null, threadUnavailable: true });
+	assert.deepEqual(await controls.relatedStream, { related: null, relatedUnavailable: true });
+	assert.equal(controls.previousComparison?.unavailable, true);
+	assert.equal(controls.previousComparison?.previous, null);
+	assert.equal(controls.previousComparison?.diff, null);
 });

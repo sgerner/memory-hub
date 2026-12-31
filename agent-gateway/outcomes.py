@@ -51,7 +51,7 @@ MARKS = {
     "reopen",
 }
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS finding_work_id ON findings(json_extract(body, '$.work_id'))",
     "CREATE INDEX IF NOT EXISTS finding_project ON findings(lower(json_extract(body, '$.project')))",
@@ -59,6 +59,7 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS signal_feedback ON signals(event, at, id) WHERE event IN ('helpful', 'irrelevant')",
     "CREATE INDEX IF NOT EXISTS reservation_created ON reservations(created)",
     "CREATE INDEX IF NOT EXISTS reservation_active ON reservations(created) WHERE outcome IS NULL",
+    "CREATE INDEX IF NOT EXISTS finding_ready_active ON findings(quiet_until, priority, changed) WHERE state = 'ready' AND disposition IS NULL",
 )
 _SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS watches (

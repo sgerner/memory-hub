@@ -2,6 +2,7 @@ import base64
 import email
 import http.client
 import json
+import os
 import quopri
 import tempfile
 import threading
@@ -959,6 +960,251 @@ class FetchMemoryFromBackendTests(unittest.TestCase):
              patch.object(worker.session, "get", lambda *a, **k: self._fake_response(200, [b"123456", b"789012"])):
             with self.assertRaises(source_server.UpstreamError):
                 source_server.fetch_memory_from_backend("42")
+
+
+class SourceServerPoolAndCacheTests(unittest.TestCase):
+    def setUp(self):
+        source_server.close_pooled_connections()
+        self.addCleanup(source_server.close_pooled_connections)
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.accounts_path = Path(self.temp_dir.name) / "accounts.json"
+        self.accounts_path.write_text(json.dumps([{
+            "name": "acct", "host": "imap.example.test", "user": "u", "password": "p",
+        }]), encoding="utf-8")
+        patcher = patch.object(source_server, "ACCOUNTS_PATH", str(self.accounts_path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _enable_pool_with_factory(self, factory):
+        def open_fn(host, port, ssl=True, timeout=None, client_factory=None):
+            return factory()
+
+        patches = [
+            patch.object(source_server, "_REAL_IMAPCLIENT", factory),
+            patch.object(worker, "IMAPClient", factory),
+            patch.object(source_server, "_REAL_OPEN_IMAP_CLIENT", open_fn),
+            patch.object(worker, "open_imap_client", open_fn),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _make_pooled_fake_class(self):
+        class PooledFakeIMAPClient(FakeIMAPClient):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.logins = 0
+                self.noops = 0
+                self.closed = False
+                self.fail_noop = False
+
+            def login(self, _user, _password):
+                self.logins += 1
+                return None
+
+            def noop(self):
+                self.noops += 1
+                if self.fail_noop:
+                    raise OSError("dead socket")
+                return (b"OK", [])
+
+            def __exit__(self, *_args):
+                self.closed = True
+                return False
+
+        return PooledFakeIMAPClient
+
+    def test_pool_reuses_connections_checks_noop_caps_at_two_and_expires_ttl(self):
+        PooledFake = self._make_pooled_fake_class()
+        created = []
+
+        def make():
+            inst = PooledFake()
+            created.append(inst)
+            return inst
+
+        self._enable_pool_with_factory(make)
+        metadata = make_metadata()
+
+        # Sequential requests reuse the same pooled connection with NOOP liveness check.
+        raw1, _msg1 = source_server.fetch_original(metadata)
+        raw2, _msg2 = source_server.fetch_original(metadata)
+        self.assertEqual(raw1, ORIGINAL)
+        self.assertEqual(raw2, ORIGINAL)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].logins, 1)
+        self.assertEqual(created[0].noops, 1)
+        self.assertFalse(created[0].closed)
+
+        # Max 2 idle connections per key; 3rd concurrent checkout closes excess on release.
+        with source_server._imap_session(metadata) as (c1, _), \
+             source_server._imap_session(metadata) as (c2, _), \
+             source_server._imap_session(metadata) as (c3, _):
+            self.assertEqual(len(created), 3)
+            self.assertIsNot(c1, c2)
+            self.assertIsNot(c2, c3)
+        self.assertEqual(sum(1 for inst in created if inst.closed), 1)
+
+        # Failing NOOP evicts and closes stale connections and opens a fresh one.
+        for inst in created:
+            if not inst.closed:
+                inst.fail_noop = True
+        with source_server._imap_session(metadata) as (replacement, _):
+            self.assertIs(replacement, created[-1])
+        self.assertTrue(all(inst.closed for inst in created[:-1]))
+        self.assertFalse(created[-1].closed)
+
+        # TTL expiry closes idle connection before checkout.
+        fresh_inst = created[-1]
+        with patch.object(source_server, "_POOL_IDLE_TTL_SECONDS", 0.0):
+            with source_server._imap_session(metadata) as (after_ttl, _):
+                self.assertIsNot(after_ttl, fresh_inst)
+        self.assertTrue(fresh_inst.closed)
+
+        # close_pooled_connections closes remaining idle connections.
+        source_server.close_pooled_connections()
+        self.assertTrue(all(inst.closed for inst in created))
+
+    def test_pool_evicts_and_closes_on_session_error(self):
+        PooledFake = self._make_pooled_fake_class()
+        created = []
+
+        def make():
+            inst = PooledFake()
+            created.append(inst)
+            return inst
+
+        self._enable_pool_with_factory(make)
+        metadata = make_metadata()
+
+        with self.assertRaises(source_server.UpstreamError):
+            with source_server._imap_session(metadata):
+                raise RuntimeError("boom")
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+
+        # Next session opens a fresh connection instead of reusing the errored one.
+        with source_server._imap_session(metadata) as (c2, _):
+            self.assertIsNot(c2, created[0])
+        self.assertEqual(len(created), 2)
+
+    def test_pool_key_changes_when_credentials_rotate(self):
+        PooledFake = self._make_pooled_fake_class()
+        created = []
+
+        def make():
+            inst = PooledFake()
+            created.append(inst)
+            return inst
+
+        self._enable_pool_with_factory(make)
+        metadata = make_metadata()
+
+        with source_server._imap_session(metadata) as (c1, _):
+            self.assertIs(c1, created[0])
+        self.assertEqual(len(created), 1)
+
+        # Rotate password in accounts.json and bump mtime so cache reloads.
+        st_before = os.stat(self.accounts_path)
+        self.accounts_path.write_text(json.dumps([{
+            "name": "acct", "host": "imap.example.test", "user": "u", "password": "new-password",
+        }]), encoding="utf-8")
+        os.utime(self.accounts_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
+
+        with source_server._imap_session(metadata) as (c2, _):
+            self.assertIsNot(c2, created[0])
+        self.assertEqual(len(created), 2)
+
+    def test_accounts_cache_hits_and_invalidates_on_mtime_change(self):
+        load_calls = []
+        real_load = worker.load_accounts
+
+        def spy_load(path=None):
+            load_calls.append(path)
+            return real_load(path)
+
+        identity = {"account": "acct"}
+        with patch.object(source_server, "_REAL_LOAD_ACCOUNTS", spy_load), \
+             patch.object(worker, "load_accounts", spy_load):
+            acct1 = source_server._load_account(identity)
+            acct2 = source_server._load_account(identity)
+            self.assertEqual(acct1["password"], "p")
+            self.assertEqual(acct2["password"], "p")
+            self.assertEqual(len(load_calls), 1)
+
+            # Updating file content + mtime invalidates the cache immediately.
+            st_before = os.stat(self.accounts_path)
+            self.accounts_path.write_text(json.dumps([{
+                "name": "acct", "host": "imap.example.test", "user": "u", "password": "p2",
+            }]), encoding="utf-8")
+            os.utime(self.accounts_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
+
+            acct3 = source_server._load_account(identity)
+            self.assertEqual(acct3["password"], "p2")
+            self.assertEqual(len(load_calls), 2)
+
+            # Missing accounts.json still raises UpstreamError.
+            self.accounts_path.unlink()
+            with self.assertRaises(source_server.UpstreamError):
+                source_server._load_account(identity)
+
+    def test_bodystructure_fallback_runs_in_single_imap_session_with_post_uidvalidity(self):
+        created = []
+
+        def make(*_args, **_kwargs):
+            inst = FakeIMAPClient(include_bodystructure=False)
+            created.append(inst)
+            return inst
+
+        metadata = make_metadata()
+        with patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "IMAPClient", make):
+            listed = source_server.fetch_attachments_list(metadata)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(listed, {
+                "attachments": [{
+                    "index": 0,
+                    "name": "note.txt",
+                    "size": len(ATTACHMENT_BODY),
+                    "size_exact": True,
+                }],
+            })
+            # Single session: 2 selects (before & after) and BODYSTRUCTURE + RFC822 fetches on same client.
+            self.assertEqual(len(created[0].selects), 2)
+            fetched_items = [item for _uids, items in created[0].fetches for item in items]
+            self.assertIn("BODYSTRUCTURE", fetched_items)
+            self.assertIn("RFC822.SIZE", fetched_items)
+            self.assertIn("RFC822", fetched_items)
+
+            created.clear()
+            ctype, name, payload = source_server.fetch_attachment(metadata, 0)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(ctype, "text/plain")
+            self.assertEqual(name, "note.txt")
+            self.assertEqual(payload, ATTACHMENT_BODY)
+            self.assertEqual(len(created[0].selects), 2)
+
+        # Post-yield UIDVALIDITY change during fallback still raises IdentityMismatch on the same session.
+        created.clear()
+
+        def make_changing_validity(*_args, **_kwargs):
+            inst = FakeIMAPClient(validity=[99, 100], include_bodystructure=False)
+            created.append(inst)
+            return inst
+
+        with patch.object(worker, "validate_imap_host", lambda host, port: host), \
+             patch.object(worker, "IMAPClient", make_changing_validity):
+            with self.assertRaises(source_server.IdentityMismatch):
+                source_server.fetch_attachments_list(metadata)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(len(created[0].selects), 2)
+
+            created.clear()
+            with self.assertRaises(source_server.IdentityMismatch):
+                source_server.fetch_attachment(metadata, 0)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(len(created[0].selects), 2)
 
 
 if __name__ == "__main__":

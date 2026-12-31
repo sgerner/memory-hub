@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+import contextlib
 import json
 import logging
 import os
@@ -725,8 +726,10 @@ class WorkerRuntime:
         await asyncio.sleep(REFLECTION_START_DELAY_SECONDS)
         await reflection_worker.worker_loop(self.complete)
 
-    async def ensure_session(self, concurrency: int) -> aiohttp.ClientSession:
-        required_limit = max(1, int(concurrency))
+    async def ensure_session(self, concurrency: int, backend_concurrency: int | None = None) -> aiohttp.ClientSession:
+        llm_limit = max(1, int(concurrency))
+        backend_limit = llm_limit if backend_concurrency is None else max(1, int(backend_concurrency))
+        required_limit = llm_limit + backend_limit
         if (
             self.session is None
             or self.session.closed
@@ -1037,19 +1040,22 @@ async def update_memory(
         return False
 
 
-async def process_item(session, semaphore, item, settings, runtime):
+async def process_item(session, semaphore, item, settings, runtime, backend_semaphore=None):
+    memory_id = item["id"]
+    category = item["category"]
+
     async with semaphore:
-        memory_id = item["id"]
-        category = item["category"]
-
         enrichment = await enrich_with_connection(session, runtime, item, settings)
-        if enrichment == "RATE_LIMIT":
-            return "RATE_LIMIT"
-        if enrichment == "RECORD_ERROR":
-            return "RECORD_ERROR"
-        if not enrichment:
-            return "SKIPPED"
 
+    if enrichment == "RATE_LIMIT":
+        return "RATE_LIMIT"
+    if enrichment == "RECORD_ERROR":
+        return "RECORD_ERROR"
+    if not enrichment:
+        return "SKIPPED"
+
+    update_context = backend_semaphore if backend_semaphore is not None else contextlib.nullcontext()
+    async with update_context:
         success = await update_memory(
             session,
             memory_id,
@@ -1059,11 +1065,11 @@ async def process_item(session, semaphore, item, settings, runtime):
             item.get("metadata") or {},
             may_be_truncated=bool(item.get("_may_be_truncated")),
         )
-        if success:
-            logger.info("Successfully enriched memory %s in %s", memory_id, category)
-            return "SUCCESS"
-        logger.error("Failed to save enrichment for %s", memory_id)
-        return "FAILED"
+    if success:
+        logger.info("Successfully enriched memory %s in %s", memory_id, category)
+        return "SUCCESS"
+    logger.error("Failed to save enrichment for %s", memory_id)
+    return "FAILED"
 
 
 async def _cancel_all(tasks):
@@ -1096,7 +1102,8 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
             )
             return False
         concurrency = provider_connection.MAX_CONCURRENCY[chosen["type"]]
-        session = await runtime.ensure_session(concurrency)
+        backend_concurrency = concurrency
+        session = await runtime.ensure_session(concurrency, backend_concurrency)
         # Pass runtime.pause.gave_up_on so cursor pagination advances past in-memory skipped rows
         # without mutating needs_enrichment in Postgres (see Pause.failed tradeoff note).
         pending = [
@@ -1111,7 +1118,8 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
             return False
 
         started_at = utc_now()
-        semaphore = asyncio.Semaphore(concurrency)
+        llm_semaphore = asyncio.Semaphore(concurrency)
+        backend_semaphore = asyncio.Semaphore(backend_concurrency)
         save_cycle_status(
             settings,
             chosen,
@@ -1132,7 +1140,7 @@ async def enrich_batch(runtime: WorkerRuntime | None = None):
             }
 
         tasks = [
-            asyncio.create_task(process_item(session, semaphore, item, settings, runtime))
+            asyncio.create_task(process_item(session, llm_semaphore, item, settings, runtime, backend_semaphore))
             for item in pending
         ]
 

@@ -1561,6 +1561,186 @@ def test_restored_journal_preserves_send_guard_undo_and_reconcile(client, monkey
     assert backend.call_count == 2
 
 
+def _extract_restore_script(doc_relpath):
+    import re
+    import textwrap
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    text = (repo_root / doc_relpath).read_text(encoding="utf-8")
+    match = re.search(r"mail-actions -c '\n(.*?)\n[ ]*'", text, re.DOTALL)
+    assert match is not None, f"Restore shell snippet not found in {doc_relpath}"
+    return textwrap.dedent(match.group(1)).strip()
+
+
+def _run_restore_script(script, journal_dir, restore_dir):
+    import subprocess
+
+    adapted = (
+        script.replace("/journal", str(journal_dir))
+        .replace("/restore", str(restore_dir))
+    )
+    return subprocess.run(
+        ["/bin/sh", "-c", adapted],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _spawn_mail_actions_server(journal_path):
+    import socket
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    worker_dir = str(Path(__file__).resolve().parent)
+    code = (
+        "import os, mail_actions\n"
+        "os.umask(0o077)\n"
+        f"mail_actions.JOURNAL = {str(journal_path)!r}\n"
+        f"mail_actions.run_server(host='127.0.0.1', port={port})\n"
+    )
+    env = dict(os.environ, PYTHONPATH=worker_dir)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        cwd=worker_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=2)
+            raise AssertionError(
+                f"mail_actions exited early rc={proc.returncode} stdout={out!r} stderr={err!r}"
+            )
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return proc, port
+        except OSError:
+            time.sleep(0.05)
+    proc.kill()
+    out, err = proc.communicate(timeout=2)
+    raise AssertionError(
+        f"mail_actions did not bind port {port} in time stdout={out!r} stderr={err!r}"
+    )
+
+
+def test_sigterm_graceful_shutdown_checkpoints_wal_and_allows_inplace_restore(client, tmp_path):
+    import signal
+    import stat
+
+    # Create a backup snapshot to restore into the stopped journal directory.
+    client.flag.return_value = {"identity": ID, "undo": {"flag": "seen", "enabled": False}}
+    call("flag", request_id="flag-restore-1", memory_id="4", flag="seen", enabled=True)
+    snap = mail.backup_journal()
+    restore_dir = tmp_path / "restore"
+    restore_dir.mkdir()
+    backup_target = restore_dir / "actions.sqlite"
+    try:
+        shutil.copyfile(snap, backup_target)
+    finally:
+        os.unlink(snap)
+    expected_bytes = backup_target.read_bytes()
+
+    journal_dir = tmp_path / "journal-vol"
+    journal_dir.mkdir()
+    journal_path = journal_dir / "actions.sqlite"
+    wal_path = journal_dir / "actions.sqlite-wal"
+    shm_path = journal_dir / "actions.sqlite-shm"
+
+    proc, _ = _spawn_mail_actions_server(journal_path)
+    try:
+        assert journal_path.exists()
+        assert wal_path.exists() and shm_path.exists()
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=5)
+        assert proc.returncode == 0, f"stdout={stdout!r} stderr={stderr!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=2)
+
+    assert not wal_path.exists()
+    assert not shm_path.exists()
+
+    script = _extract_restore_script("README.md")
+    result = _run_restore_script(script, journal_dir, restore_dir)
+    assert result.returncode == 0, f"stderr={result.stderr!r}"
+    assert result.stderr == ""
+    assert stat.S_IMODE(journal_path.stat().st_mode) == 0o600
+    assert journal_path.read_bytes() == expected_bytes
+
+
+@pytest.mark.parametrize("sig_name", ["SIGTERM", "SIGINT"])
+def test_repeated_shutdown_signals_are_idempotent_and_remove_wal_sidecars(tmp_path, sig_name):
+    import signal
+
+    sig = getattr(signal, sig_name)
+    journal_dir = tmp_path / f"journal-{sig_name.lower()}"
+    journal_dir.mkdir()
+    journal_path = journal_dir / "actions.sqlite"
+    wal_path = journal_dir / "actions.sqlite-wal"
+    shm_path = journal_dir / "actions.sqlite-shm"
+
+    proc, _ = _spawn_mail_actions_server(journal_path)
+    try:
+        assert wal_path.exists() and shm_path.exists()
+        proc.send_signal(sig)
+        # Send a second signal immediately to confirm handler idempotency.
+        try:
+            proc.send_signal(sig)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate(timeout=5)
+        assert proc.returncode == 0, f"stdout={stdout!r} stderr={stderr!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=2)
+
+    assert not wal_path.exists()
+    assert not shm_path.exists()
+
+
+@pytest.mark.parametrize(
+    "stale_sidecars",
+    [
+        ("actions.sqlite-wal",),
+        ("actions.sqlite-shm",),
+        ("actions.sqlite-wal", "actions.sqlite-shm"),
+    ],
+)
+def test_restore_command_reports_actionable_stderr_when_wal_sidecars_remain(tmp_path, stale_sidecars):
+    readme_script = _extract_restore_script("README.md")
+    docs_script = _extract_restore_script("docs/mail.md")
+    assert readme_script == docs_script
+
+    journal_dir = tmp_path / "journal-vol"
+    restore_dir = tmp_path / "restore"
+    journal_dir.mkdir()
+    restore_dir.mkdir()
+    journal_path = journal_dir / "actions.sqlite"
+    journal_path.write_bytes(b"existing-journal")
+    (restore_dir / "actions.sqlite").write_bytes(b"backup-journal")
+    for sidecar in stale_sidecars:
+        (journal_dir / sidecar).write_bytes(b"stale")
+
+    result = _run_restore_script(readme_script, journal_dir, restore_dir)
+    assert result.returncode == 1
+    assert "Refusing to overwrite" in result.stderr
+    assert "mail-actions" in result.stderr
+    assert "-wal" in result.stderr and "-shm" in result.stderr
+    assert journal_path.read_bytes() == b"existing-journal"
+
+
 def test_history_is_readonly_and_wakes_background_reconciler(client, monkeypatch):
     moved = dict(ID, uid=9, folder="Archive")
     client.archive.return_value = {"identity": moved, "undo": {"folder": "INBOX"}}

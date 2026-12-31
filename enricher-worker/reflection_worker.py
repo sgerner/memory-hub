@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.cookiejar import DefaultCookiePolicy
 import asyncio
+import json
 import os
 import logging
 import time
@@ -10,7 +11,8 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from connection import ProviderError
-from prune_notes import HOOK_SOURCES, is_status_report, is_status_report_candidate
+import prune_notes
+from prune_notes import HOOK_SOURCES, MIN_AGE_SECONDS, is_status_report, is_status_report_candidate
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -27,6 +29,7 @@ REFLECTION_BATCH_SIZE = 20
 MAX_SYNTHESIS_BATCHES_PER_PASS = 5
 DEFAULT_UPDATE_CONCURRENCY = 8
 PRUNE_INTERVAL_SECONDS = 86400
+PRUNE_STATE_PATH = os.getenv("PRUNE_STATE_PATH", "/app/status/prune-state.json")
 
 candidate_before_id = None
 
@@ -427,13 +430,120 @@ def archive_status_note(memory_id, session=None):
         return False
 
 
-def prune_status_notes(concurrency=None, session=None):
+def _empty_prune_state(rule_version):
+    return {"rule_version": str(rule_version), "sources": {}}
+
+
+def _read_prune_state(state_path=None, rule_version=None):
+    path = PRUNE_STATE_PATH if state_path is None else str(state_path)
+    expected_version = str(prune_notes.RULE_VERSION if rule_version is None else rule_version)
+    empty = _empty_prune_state(expected_version)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        logger.warning("Prune state file %s not found; running full scan", path)
+        return empty, False
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("Could not load prune state from %s (%s); running full scan", path, type(exc).__name__)
+        return empty, False
+
+    if not isinstance(data, dict):
+        logger.warning("Invalid prune state format in %s; running full scan", path)
+        return empty, False
+
+    stored_version = data.get("rule_version")
+    if stored_version != expected_version:
+        logger.info(
+            "Prune rule_version changed (%r -> %r); resetting watermarks for full scan",
+            stored_version,
+            expected_version,
+        )
+        return empty, True
+
+    raw_sources = data.get("sources")
+    if not isinstance(raw_sources, dict):
+        logger.warning("Invalid prune state sources in %s; running full scan", path)
+        return empty, False
+
+    valid_sources = {}
+    for source, entry in raw_sources.items():
+        if not isinstance(source, str) or not isinstance(entry, dict):
+            continue
+        last_pruned_id = entry.get("last_pruned_id")
+        if isinstance(last_pruned_id, bool) or not isinstance(last_pruned_id, int) or last_pruned_id < 0:
+            continue
+        valid_sources[source] = {"last_pruned_id": last_pruned_id}
+
+    return {"rule_version": expected_version, "sources": valid_sources}, False
+
+
+def load_prune_state(state_path=None, rule_version=None):
+    state, _ = _read_prune_state(state_path=state_path, rule_version=rule_version)
+    return state
+
+
+def save_prune_state(state, state_path=None):
+    path = PRUNE_STATE_PATH if state_path is None else str(state_path)
+    temp_path = f"{path}.tmp"
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        os.replace(temp_path, path)
+        return True
+    except OSError as exc:
+        logger.warning("Could not save prune state to %s: %s", path, type(exc).__name__)
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        return False
+
+
+def _parse_memory_id(memory):
+    raw_id = memory.get("id") if isinstance(memory, dict) else None
+    if isinstance(raw_id, bool):
+        return None
+    try:
+        return int(raw_id)
+    except (TypeError, ValueError):
+        return None
+
+
+def _note_age_status(memory, now):
+    meta = memory.get("metadata") or {}
+    try:
+        created_at = float(meta["created_at"])
+    except (KeyError, TypeError, ValueError):
+        return "unknown"
+    if created_at > now - MIN_AGE_SECONDS:
+        return "young"
+    return "old"
+
+
+def prune_status_notes(concurrency=None, session=None, state_path=None):
     now = time.time()
     active_session = session or get_http_session()
     limit = _resolve_update_concurrency(concurrency)
+    rule_version = str(prune_notes.RULE_VERSION)
+    state, rule_version_reset = _read_prune_state(state_path=state_path, rule_version=rule_version)
+    sources_state = state["sources"]
+    state_persisted = False
     archived = 0
+
     for source in HOOK_SOURCES:
+        source_entry = sources_state.get(source) or {}
+        last_pruned_id = source_entry.get("last_pruned_id")
         cursor = None
+        reached_watermark = False
+        completed_source = False
+        evaluated_old_ids = []
+        blocker_ids = set()
+
         # One page at a time: screen on metadata, then load only the candidates' documents.
         for _ in range(MAX_MEMORY_PAGES):
             page, cursor = get_memories(
@@ -445,7 +555,32 @@ def prune_status_notes(concurrency=None, session=None):
                 include_document=False,
                 session=active_session,
             )
-            candidate_ids = [memory["id"] for memory in page if is_status_report_candidate(memory, now)]
+            if last_pruned_id is not None:
+                filtered_page = []
+                for memory in page:
+                    memory_id = _parse_memory_id(memory)
+                    if memory_id is not None and memory_id <= last_pruned_id:
+                        reached_watermark = True
+                        continue
+                    filtered_page.append(memory)
+            else:
+                filtered_page = page
+
+            for memory in filtered_page:
+                memory_id = _parse_memory_id(memory)
+                if memory_id is None:
+                    continue
+                age_status = _note_age_status(memory, now)
+                if age_status == "young":
+                    blocker_ids.add(memory_id)
+                elif age_status == "old":
+                    evaluated_old_ids.append(memory_id)
+
+            candidate_ids = [
+                memory["id"]
+                for memory in filtered_page
+                if is_status_report_candidate(memory, now)
+            ]
             if candidate_ids:
                 # At most one page of IDs, so a single request returns all of them.
                 full_memories, _ = get_memories(
@@ -464,9 +599,36 @@ def prune_status_notes(concurrency=None, session=None):
                                 to_archive,
                             )
                         )
-                    archived += sum(1 for ok in results if ok)
-            if cursor is None:
+                    for memory_id, ok in zip(to_archive, results):
+                        if ok:
+                            archived += 1
+                        else:
+                            parsed_id = _parse_memory_id({"id": memory_id})
+                            if parsed_id is not None:
+                                blocker_ids.add(parsed_id)
+
+            if reached_watermark or cursor is None:
+                completed_source = True
                 break
+
+        if completed_source:
+            min_blocker = min(blocker_ids) if blocker_ids else None
+            safe_old_ids = [
+                memory_id
+                for memory_id in evaluated_old_ids
+                if min_blocker is None or memory_id < min_blocker
+            ]
+            candidate_watermark = max(safe_old_ids) if safe_old_ids else None
+            if candidate_watermark is not None and (
+                last_pruned_id is None or candidate_watermark > last_pruned_id
+            ):
+                sources_state[source] = {"last_pruned_id": candidate_watermark}
+                save_prune_state(state, state_path=state_path)
+                state_persisted = True
+
+    if rule_version_reset and not state_persisted:
+        save_prune_state(state, state_path=state_path)
+
     logger.info("Archived %d automatic status notes", archived)
     return archived
 

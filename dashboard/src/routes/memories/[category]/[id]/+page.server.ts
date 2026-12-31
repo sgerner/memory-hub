@@ -1,4 +1,3 @@
-import { env } from '$env/dynamic/private';
 import { error, fail, isHttpError, redirect } from '@sveltejs/kit';
 import {
 	MAX_SUPERSEDE_CONTENT_CHARS,
@@ -8,26 +7,36 @@ import {
 } from '$lib/memory-reader';
 import { NO_WRITE_CATEGORY_MESSAGE, supersedeTargetCategory } from '$lib/categories';
 import { gateway, isValidMemoryCategory, isValidMemoryId } from '$lib/server/gateway';
-import { loadMemoryReader } from '$lib/server/memory-reader';
+import { loadMemoryReaderControls } from '$lib/server/memory-reader';
 import type { Actions, PageServerLoad } from './$types';
 
-export const load: PageServerLoad = async ({ params, url, request }) => {
+export const load: PageServerLoad = async ({ params, url, request, parent, isDataRequest }) => {
 	const get = async <T>(path: string): Promise<T> => gateway<T>(path);
 	try {
-		const originals = (env.MEMORY_ORIGINAL_CATEGORIES ?? '').split(',').includes(params.category);
 		const method = request?.method ?? 'GET';
 		const isRead = method === 'GET' || method === 'HEAD';
+		// On full HTML SSR (!isDataRequest), await parent() before starting streamed
+		// control promises so a layout 404/502 propagates its HTTP status instead of
+		// flushing a 200 streaming response. On client-side __data.json navigations,
+		// resolve parent() lazily only when ?compare=previous needs the loaded memory
+		// so query-only navigations never re-run +layout.server.ts.
+		const parentMemory = isDataRequest ? async () => (await parent()).memory : (await parent()).memory;
 		// Form posts cannot stream, so skip the optional related lookup rather than wait for it.
-		const reader = await loadMemoryReader(get, params.category, params.id, url.searchParams, originals, isRead);
+		const controls = await loadMemoryReaderControls(
+			get,
+			params.category,
+			params.id,
+			url.searchParams,
+			{
+				related: isRead,
+				memory: parentMemory
+			}
+		);
 		if (isRead) {
-			return { ...reader, originals };
+			return controls;
 		}
-		const [historyStream, threadStream, attachmentsStream] = await Promise.all([
-			reader.historyStream,
-			reader.threadStream,
-			reader.attachmentsStream
-		]);
-		return { ...reader, historyStream, threadStream, attachmentsStream, originals };
+		const threadStream = await controls.threadStream;
+		return { ...controls, threadStream };
 	} catch (cause) {
 		// Gateway errors (e.g. 404 for an unknown memory) keep their status.
 		if (isHttpError(cause)) throw cause;

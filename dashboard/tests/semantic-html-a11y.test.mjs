@@ -13,6 +13,7 @@ const dashboardDir = path.resolve(__dirname, '..');
 const serverEntry = path.join(dashboardDir, 'build', 'index.js');
 
 const GATEWAY_TOKEN = 'dashboard-gateway-semantic-test-token';
+const MAIL_TOKEN = 'dashboard-mail-semantic-test-token';
 const HUB_TOKEN = 'test-hub-semantic-token';
 const PASSWORD = 'semantic-test-password-123';
 const authHeader = 'Basic ' + Buffer.from(`memory:${PASSWORD}`).toString('base64');
@@ -88,8 +89,26 @@ function startFakeGateway(port) {
 			if (pathname === '/v1/memories/agent') {
 				return send(200, { memories: [activeMemory] });
 			}
+			if (pathname === '/v1/memories' && req.method === 'POST') {
+				return send(200, { id: 'mem-new-1' });
+			}
+			if (pathname === '/v1/recall' && req.method === 'POST') {
+				return send(200, { results: [activeMemory] });
+			}
 			if (pathname.startsWith('/v1/memories/')) {
 				return send(200, { memories: [] });
+			}
+			if (pathname === '/v1/mail/accounts') {
+				return send(200, { accounts: ['work'] });
+			}
+			if (pathname === '/v1/mail/list') {
+				return send(200, { messages: [], next_before_uid: null });
+			}
+			if (pathname === '/v1/mail/history') {
+				return send(200, { actions: [] });
+			}
+			if (pathname === '/v1/mail/draft') {
+				return send(200, { status: 'completed', action_id: 'act-draft-1', draft_id: 'draft-1', version: 'v1' });
 			}
 			return send(404, { detail: `Unexpected: ${pathname}` });
 		});
@@ -191,6 +210,7 @@ test('WCAG 2.2 SC 1.3.1 semantic HTML and ARIA associations across /, /memories/
 			MEMORY_HUB_DATA_DIR: dataDir,
 			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
 			MEMORY_GATEWAY_TOKEN: GATEWAY_TOKEN,
+			MEMORY_MAIL_ADMIN_TOKEN: MAIL_TOKEN,
 			MEMORY_DASHBOARD_PASSWORD: PASSWORD,
 			HUB_DASHBOARD_TOKEN: HUB_TOKEN
 		},
@@ -341,6 +361,210 @@ test('WCAG 2.2 SC 1.3.1 semantic HTML and ARIA associations across /, /memories/
 			!/<p\b[^>]*>\s*Vault Explorer\s*<\/p>/i.test(settingsHtml),
 			'/settings must not render Vault Explorer as <p>'
 		);
+
+		// 5. Home (/) and Mail (/mail) form error banners expose stable IDs linked via aria-invalid and aria-describedby.
+		const postForm = (route, fields) =>
+			fetch(`${baseUrl}${route}`, {
+				method: 'POST',
+				headers: {
+					accept: 'text/html',
+					'content-type': 'application/x-www-form-urlencoded',
+					origin: baseUrl,
+					authorization: authHeader
+				},
+				body: new URLSearchParams(fields).toString()
+			});
+
+		// 5a. Initial GET / renders no aria-invalid="true" and no dangling home-form-error reference.
+		assert.ok(!/\baria-invalid="true"/.test(homeHtml), 'initial GET / must not render aria-invalid="true"');
+		assert.ok(!/\bhome-form-error\b/.test(homeHtml), 'initial GET / must not reference home-form-error');
+
+		// 5b. Invalid ?/recall (blank query) -> #home-form-error + #query-input linked.
+		const blankRecallRes = await postForm('/?/recall', { query: '   ', project: '' });
+		assert.equal(blankRecallRes.status, 400, `POST blank ?/recall failed; stderr=${stderr}`);
+		const blankRecallHtml = await blankRecallRes.text();
+		assert.match(
+			blankRecallHtml,
+			/<p\b[^>]*\brole="alert"[^>]*\bid="home-form-error"[^>]*>Enter a search query\.<\/p>/,
+			'blank ?/recall must render <p role="alert" id="home-form-error">'
+		);
+		const queryInputMatch = blankRecallHtml.match(/<textarea\b[^>]*\bid="query-input"[^>]*>/);
+		assert.ok(queryInputMatch, 'blank ?/recall must render #query-input');
+		assert.match(queryInputMatch[0], /\baria-invalid="true"/, '#query-input must set aria-invalid="true" on blank query');
+		assert.match(
+			queryInputMatch[0],
+			/\baria-describedby="home-form-error"/,
+			'#query-input must reference home-form-error on blank query'
+		);
+
+		// 5c. Invalid ?/recall (overlong project) -> #home-form-error + #query-project linked.
+		const overlongRecallRes = await postForm('/?/recall', { query: 'tokens', project: 'p'.repeat(201) });
+		assert.equal(overlongRecallRes.status, 400, `POST overlong project ?/recall failed; stderr=${stderr}`);
+		const overlongRecallHtml = await overlongRecallRes.text();
+		assert.match(
+			overlongRecallHtml,
+			/<p\b[^>]*\brole="alert"[^>]*\bid="home-form-error"[^>]*>Project filter must be 200 characters or fewer\.<\/p>/,
+			'overlong project ?/recall must render <p role="alert" id="home-form-error">'
+		);
+		const queryProjectMatch = overlongRecallHtml.match(/<input\b[^>]*\bid="query-project"[^>]*>/);
+		assert.ok(queryProjectMatch, 'overlong project ?/recall must render #query-project');
+		assert.match(queryProjectMatch[0], /\baria-invalid="true"/, '#query-project must set aria-invalid="true" on error');
+		assert.match(
+			queryProjectMatch[0],
+			/\baria-describedby="home-form-error"/,
+			'#query-project must reference home-form-error on error'
+		);
+
+		// 5d. Invalid ?/store (blank content) -> #home-form-error + #record-content linked, #record-project keeps record-project-help only.
+		const blankStoreRes = await postForm('/?/store', { content: '   ', project: 'alpha' });
+		assert.equal(blankStoreRes.status, 400, `POST blank ?/store failed; stderr=${stderr}`);
+		const blankStoreHtml = await blankStoreRes.text();
+		assert.match(
+			blankStoreHtml,
+			/<p\b[^>]*\brole="alert"[^>]*\bid="home-form-error"[^>]*>Memory content is required\.<\/p>/,
+			'blank ?/store must render <p role="alert" id="home-form-error">'
+		);
+		const recordContentMatch = blankStoreHtml.match(/<textarea\b[^>]*\bid="record-content"[^>]*>/);
+		assert.ok(recordContentMatch, 'blank ?/store must render #record-content');
+		assert.match(recordContentMatch[0], /\baria-invalid="true"/, '#record-content must set aria-invalid="true" on blank content');
+		assert.match(
+			recordContentMatch[0],
+			/\baria-describedby="home-form-error"/,
+			'#record-content must reference home-form-error on blank content'
+		);
+		const recordProjectCleanMatch = blankStoreHtml.match(/<input\b[^>]*\bid="record-project"[^>]*>/);
+		assert.ok(recordProjectCleanMatch, 'blank ?/store must render #record-project');
+		assert.ok(!/\baria-invalid="true"/.test(recordProjectCleanMatch[0]), '#record-project must not set aria-invalid="true" on content error');
+		assert.match(
+			recordProjectCleanMatch[0],
+			/\baria-describedby="record-project-help"/,
+			'#record-project must keep aria-describedby="record-project-help" when project is valid'
+		);
+
+		// 5e. Invalid ?/store (overlong project) -> #home-form-error + #record-project preserves record-project-help.
+		const overlongStoreRes = await postForm('/?/store', { content: 'Valid memory content', project: 'p'.repeat(201) });
+		assert.equal(overlongStoreRes.status, 400, `POST overlong project ?/store failed; stderr=${stderr}`);
+		const overlongStoreHtml = await overlongStoreRes.text();
+		assert.match(
+			overlongStoreHtml,
+			/<p\b[^>]*\brole="alert"[^>]*\bid="home-form-error"[^>]*>Project filter must be 200 characters or fewer\.<\/p>/,
+			'overlong project ?/store must render <p role="alert" id="home-form-error">'
+		);
+		const recordProjectErrorMatch = overlongStoreHtml.match(/<input\b[^>]*\bid="record-project"[^>]*>/);
+		assert.ok(recordProjectErrorMatch, 'overlong project ?/store must render #record-project');
+		assert.match(recordProjectErrorMatch[0], /\baria-invalid="true"/, '#record-project must set aria-invalid="true" on overlong project');
+		assert.match(
+			recordProjectErrorMatch[0],
+			/\baria-describedby="record-project-help home-form-error"/,
+			'#record-project must preserve record-project-help alongside home-form-error'
+		);
+
+		// 5f. Successful ?/store renders no aria-invalid="true", no home-form-error, and preserves record-project-help.
+		const okStoreRes = await postForm('/?/store', { content: 'Valid memory content', project: 'alpha' });
+		assert.equal(okStoreRes.status, 200, `POST valid ?/store failed; stderr=${stderr}`);
+		const okStoreHtml = await okStoreRes.text();
+		assert.ok(!/\baria-invalid="true"/.test(okStoreHtml), 'successful ?/store must not render aria-invalid="true"');
+		assert.ok(!/\bhome-form-error\b/.test(okStoreHtml), 'successful ?/store must not render or reference home-form-error');
+		assert.match(
+			okStoreHtml,
+			/<input\b[^>]*\bid="record-project"[^>]*\baria-describedby="record-project-help"/,
+			'successful ?/store must preserve record-project-help on #record-project'
+		);
+
+		// 5g. Initial GET /mail renders no aria-invalid="true" and no dangling mail-form-error reference.
+		const mailRes = await fetch(`${baseUrl}/mail`, { headers: { authorization: authHeader } });
+		assert.equal(mailRes.status, 200, `GET /mail failed; stderr=${stderr}`);
+		const mailHtml = await mailRes.text();
+		assert.ok(!/\baria-invalid="true"/.test(mailHtml), 'initial GET /mail must not render aria-invalid="true"');
+		assert.ok(!/\bmail-form-error\b/.test(mailHtml), 'initial GET /mail must not reference mail-form-error');
+
+		// 5h. Invalid /mail?/draft cases -> #mail-form-error + failing control linked.
+		const draftCases = [
+			{
+				label: 'missing account',
+				fields: { account: '', to: 'alice@example.com', subject: 'Hello', body: 'World' },
+				tag: 'select',
+				controlId: 'draft-account'
+			},
+			{
+				label: 'invalid to',
+				fields: { account: 'work', to: 'not-an-email', subject: 'Hello', body: 'World' },
+				tag: 'input',
+				controlId: 'draft-to'
+			},
+			{
+				label: 'blank subject',
+				fields: { account: 'work', to: 'alice@example.com', subject: '   ', body: 'World' },
+				tag: 'input',
+				controlId: 'draft-subject'
+			},
+			{
+				label: 'blank body',
+				fields: { account: 'work', to: 'alice@example.com', subject: 'Hello', body: '   ' },
+				tag: 'textarea',
+				controlId: 'draft-body'
+			}
+		];
+		for (const draftCase of draftCases) {
+			const res = await postForm('/mail?/draft', draftCase.fields);
+			assert.equal(res.status, 400, `POST invalid /mail?/draft (${draftCase.label}) failed; stderr=${stderr}`);
+			const html = await res.text();
+			assert.match(
+				html,
+				/<div\b[^>]*\bid="mail-form-error"[^>]*\brole="alert"[^>]*>/,
+				`invalid /mail?/draft (${draftCase.label}) must render <div id="mail-form-error" role="alert">`
+			);
+			const controlMatch = html.match(new RegExp(`<${draftCase.tag}\\b[^>]*\\bid="${draftCase.controlId}"[^>]*>`));
+			assert.ok(controlMatch, `invalid /mail?/draft (${draftCase.label}) must render #${draftCase.controlId}`);
+			assert.match(
+				controlMatch[0],
+				/\baria-invalid="true"/,
+				`#${draftCase.controlId} must set aria-invalid="true" on ${draftCase.label}`
+			);
+			assert.match(
+				controlMatch[0],
+				/\baria-describedby="mail-form-error"/,
+				`#${draftCase.controlId} must set aria-describedby="mail-form-error" on ${draftCase.label}`
+			);
+		}
+
+		// 5i. Invalid /mail?/preview (missing draft_id) -> #mail-form-error + #preview-account and #preview-draft-id linked.
+		const invalidPreviewRes = await postForm('/mail?/preview', { account: 'work', draft_id: '   ' });
+		assert.equal(invalidPreviewRes.status, 400, `POST invalid /mail?/preview failed; stderr=${stderr}`);
+		const invalidPreviewHtml = await invalidPreviewRes.text();
+		assert.match(
+			invalidPreviewHtml,
+			/<div\b[^>]*\bid="mail-form-error"[^>]*\brole="alert"[^>]*>/,
+			'invalid /mail?/preview must render <div id="mail-form-error" role="alert">'
+		);
+		const previewAccountMatch = invalidPreviewHtml.match(/<select\b[^>]*\bid="preview-account"[^>]*>/);
+		assert.ok(previewAccountMatch, 'invalid /mail?/preview must render #preview-account');
+		assert.match(previewAccountMatch[0], /\baria-invalid="true"/, '#preview-account must set aria-invalid="true" on preview error');
+		assert.match(
+			previewAccountMatch[0],
+			/\baria-describedby="mail-form-error"/,
+			'#preview-account must set aria-describedby="mail-form-error" on preview error'
+		);
+		const previewDraftIdMatch = invalidPreviewHtml.match(/<input\b[^>]*\bid="preview-draft-id"[^>]*>/);
+		assert.ok(previewDraftIdMatch, 'invalid /mail?/preview must render #preview-draft-id');
+		assert.match(previewDraftIdMatch[0], /\baria-invalid="true"/, '#preview-draft-id must set aria-invalid="true" on preview error');
+		assert.match(
+			previewDraftIdMatch[0],
+			/\baria-describedby="mail-form-error"/,
+			'#preview-draft-id must set aria-describedby="mail-form-error" on preview error'
+		);
+
+		// 5j. Successful /mail?/draft renders no aria-invalid="true" and no mail-form-error.
+		const okDraftRes = await postForm('/mail?/draft', {
+			account: 'work',
+			to: 'alice@example.com',
+			subject: 'Hello',
+			body: 'World'
+		});
+		assert.equal(okDraftRes.status, 200, `POST valid /mail?/draft failed; stderr=${stderr}`);
+		const okDraftHtml = await okDraftRes.text();
+		assert.ok(!/\baria-invalid="true"/.test(okDraftHtml), 'successful /mail?/draft must not render aria-invalid="true"');
+		assert.ok(!/\bmail-form-error\b/.test(okDraftHtml), 'successful /mail?/draft must not render or reference mail-form-error');
 	} finally {
 		await stop(proc);
 		await new Promise((resolve) => gateway.close(resolve));

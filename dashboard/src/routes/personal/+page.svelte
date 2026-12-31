@@ -449,9 +449,9 @@
 					<div class="flex flex-wrap items-center gap-3 text-sm" data-testid="radar-expired-controls">
 						<span class="text-surface-400 tabular-nums">{expiredCount} expired {expiredCount === 1 ? 'suggestion' : 'suggestions'}</span>
 						{#if data.includeExpired}
-							<a href="/personal?view=Inbox" class="font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Hide expired</a>
+							<a href="/personal?view=Inbox" class="font-medium text-primary-300 underline underline-offset-4 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Hide expired</a>
 						{:else}
-							<a href="/personal?view=Inbox&include_expired=true" class="font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Show expired</a>
+							<a href="/personal?view=Inbox&include_expired=true" class="font-medium text-primary-300 underline underline-offset-4 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Show expired</a>
 						{/if}
 					</div>
 				{/if}

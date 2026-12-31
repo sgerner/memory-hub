@@ -118,6 +118,27 @@ function startFakeGateway(port, calls) {
 					action_id: `act-draft-${calls.filter((c) => c.pathname === '/v1/mail/draft').length}`
 				});
 			}
+			if (url.pathname === '/v1/mail/flag') {
+				if (body.memory_id === 'conflict') {
+					return send(409, { detail: 'Request already recorded. Check history before taking further action.' });
+				}
+				return send(200, {
+					status: 'completed',
+					action_id: `act-flag-${calls.filter((c) => c.pathname === '/v1/mail/flag').length}`
+				});
+			}
+			if (url.pathname === '/v1/mail/archive') {
+				return send(200, {
+					status: 'completed',
+					action_id: `act-archive-${calls.filter((c) => c.pathname === '/v1/mail/archive').length}`
+				});
+			}
+			if (url.pathname === '/v1/mail/move') {
+				return send(200, {
+					status: 'completed',
+					action_id: `act-move-${calls.filter((c) => c.pathname === '/v1/mail/move').length}`
+				});
+			}
 			return send(404, { detail: `Unexpected: ${req.method} ${url.pathname}` });
 		});
 	});
@@ -164,7 +185,7 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	// Both makeEnhancer helpers disable invalidateAll and use targeted invalidate(...)
 	assert.match(
 		mailSource,
-		/makeEnhancer\s*=\s*\(action:\s*string,\s*options\?:\s*\{\s*invalidate\?:\s*string\s*\|\s*false\s*\|\s*\(\(\)\s*=>\s*string\s*\|\s*false\)\s*\}\)/,
+		/makeEnhancer\s*=\s*\(\s*action:\s*string,\s*options\?:\s*\{\s*invalidate\?:\s*string\s*\|\s*false\s*\|\s*\(\(formElement:\s*HTMLFormElement\)\s*=>\s*string\s*\|\s*false\);\s*\}\s*\)/,
 		'mail makeEnhancer should accept optional targeted invalidate option'
 	);
 	assert.match(
@@ -220,8 +241,29 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 		'?/recall form must disable invalidation'
 	);
 
-	// Every other mutating form in mail/+page.svelte keeps default targeted invalidation ('app:mail')
-	for (const action of ['archive', 'flag', 'move', 'send', 'undo']) {
+	// Triage actions disable invalidation (with folder-aware fallbacks for archive and move)
+	assert.match(
+		mailSource,
+		/<form[^>]*action="\?\/archive"[^>]*use:enhance=\{makeEnhancer\(`archive-\$\{key\}`,\s*\{\s*invalidate:\s*\(\)\s*=>\s*\(isArchiveFolder\(data\.folder\)\s*\?\s*'app:mail'\s*:\s*false\)\s*\}\)\}/,
+		'?/archive form must only invalidate app:mail on Archive folders'
+	);
+	const flagMatches = [...mailSource.matchAll(/<form[^>]*action="\?\/flag"[^>]*>/g)];
+	assert.equal(flagMatches.length, 2, 'expected two ?/flag forms in mail/+page.svelte');
+	for (const [tag] of flagMatches) {
+		assert.match(
+			tag,
+			/use:enhance=\{makeEnhancer\(`flag-(?:seen|flagged)-\$\{key\}`,\s*\{\s*invalidate:\s*false\s*\}\)\}/,
+			'?/flag forms must disable invalidation'
+		);
+	}
+	assert.match(
+		mailSource,
+		/<form[^>]*action="\?\/move"[^>]*use:enhance=\{makeEnhancer\(`move-\$\{key\}`,\s*\{\s*invalidate:\s*moveInvalidateTarget\s*\}\)\}/,
+		'?/move form must use moveInvalidateTarget for same-folder fallback'
+	);
+
+	// Send and undo in mail/+page.svelte keep default targeted invalidation ('app:mail')
+	for (const action of ['send', 'undo']) {
 		const matches = [...mailSource.matchAll(new RegExp(`<form[^>]*action="\\?\\/${action}"[^>]*>`, 'g'))];
 		assert.ok(matches.length >= 1, `expected at least one ?/${action} form in mail/+page.svelte`);
 		for (const [tag] of matches) {
@@ -373,6 +415,65 @@ test('POST /mail?/preview and POST /?/recall each trigger only 1 gateway call an
 			calls.map((c) => `${c.method} ${c.pathname}`),
 			['POST /v1/mail/draft'],
 			'worker error on POST /mail?/draft must only call /v1/mail/draft'
+		);
+
+		// Enhanced POST /mail?/flag, ?/archive, and ?/move each trigger only 1 gateway POST and return deltas.
+		for (const [action, fields, expectedPrefix] of [
+			['flag', { account: 'work', request_id: 'req-flag-1', memory_id: 'e1', flag: 'seen', enabled: 'true' }, 'mail-flag-'],
+			['archive', { account: 'work', request_id: 'req-arch-1', memory_id: 'e1' }, 'mail-archive-'],
+			['move', { account: 'work', request_id: 'req-move-1', memory_id: 'e1', folder: 'Archive' }, 'mail-move-']
+		]) {
+			calls.length = 0;
+			const res = await fetch(`${baseUrl}/mail?account=work&draft_id=draft-9&/${action}`, {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/x-www-form-urlencoded',
+					'x-sveltekit-action': 'true',
+					accept: 'application/json',
+					origin: baseUrl,
+					authorization: authHeader
+				},
+				body: new URLSearchParams(fields).toString()
+			});
+			assert.equal(res.status, 200, `${action} failed: ${stderr()}`);
+			const text = await res.text();
+			assert.ok(text.includes('nextRequestId'), `expected nextRequestId in ${action} response: ${text}`);
+			assert.ok(text.includes(expectedPrefix), `expected ${expectedPrefix} in ${action} response: ${text}`);
+			assert.ok(text.includes('historyEntry'), `expected historyEntry in ${action} response: ${text}`);
+			assert.deepEqual(
+				calls.map((c) => `${c.method} ${c.pathname}`),
+				[`POST /v1/mail/${action}`],
+				`POST /mail?/${action} must only call /v1/mail/${action}`
+			);
+		}
+
+		// Worker error on POST /mail?/flag also rotates nextRequestId with 0 loader calls.
+		calls.length = 0;
+		const flagErrRes = await fetch(`${baseUrl}/mail?account=work&/flag`, {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/x-www-form-urlencoded',
+				'x-sveltekit-action': 'true',
+				accept: 'application/json',
+				origin: baseUrl,
+				authorization: authHeader
+			},
+			body: new URLSearchParams({
+				account: 'work',
+				request_id: 'req-flag-conflict',
+				memory_id: 'conflict',
+				flag: 'seen',
+				enabled: 'true'
+			}).toString()
+		});
+		assert.equal(flagErrRes.status, 200, `flag error response failed: ${stderr()}`);
+		const flagErrText = await flagErrRes.text();
+		assert.ok(flagErrText.includes('nextRequestId'), `expected nextRequestId on flag error: ${flagErrText}`);
+		assert.ok(flagErrText.includes('mail-flag-'), `expected mail-flag-* nextRequestId on flag error: ${flagErrText}`);
+		assert.deepEqual(
+			calls.map((c) => `${c.method} ${c.pathname}`),
+			['POST /v1/mail/flag'],
+			'worker error on POST /mail?/flag must only call /v1/mail/flag'
 		);
 
 		// Enhanced POST /?/recall triggers only POST /v1/recall (no /v1/memories/*, /v1/queue-status, or observability)

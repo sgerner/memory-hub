@@ -1449,3 +1449,184 @@ test('reader SSR renders Superseded revision banner for redacted superseded memo
 		'expired redacted memory suppresses duplicate linkless Superseded revision banner'
 	);
 });
+
+test('query-parameter navigations skip +layout.server.ts and issue 0 primary, attachments, or history gateway calls', async () => {
+	const dataDir = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-layout-split-test-'));
+	const gatewayPort = await getFreePort();
+	const dashboardPort = await getFreePort();
+	const gatewayCalls = [];
+	const largeBody = 'Large email line for layout-loader reuse benchmark. '.repeat(5000);
+	const largeEmail = {
+		category: 'emails',
+		id: 'e-large',
+		document: largeBody,
+		metadata: {
+			subject: 'Quarterly review thread',
+			sender: 'Alice <alice@example.com>',
+			recorded_at: '2026-12-10T09:00:00Z',
+			lifecycle_status: 'active',
+			supersedes_category: 'emails',
+			supersedes_id: 'e-prev'
+		}
+	};
+
+	const gateway = createServer((req, res) => {
+		const url = new URL(req.url ?? '/', 'http://gateway.test');
+		gatewayCalls.push(`${req.method} ${url.pathname}${url.search}`);
+		const send = (status, body) => {
+			res.writeHead(status, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify(body));
+		};
+		if (url.pathname === '/v1/queue-status') {
+			return send(200, { totals: { embedding_pending: 0, enrichment_pending: 0 }, categories: {}, generated_at: '2026-12-12T00:00:00Z' });
+		}
+		if (url.pathname === '/v1/memories/emails/e-large') {
+			return send(200, largeEmail);
+		}
+		if (url.pathname === '/v1/memories/emails/e-prev') {
+			return send(200, {
+				category: 'emails',
+				id: 'e-prev',
+				document: 'Previous version of email.',
+				metadata: { lifecycle_status: 'archived' }
+			});
+		}
+		if (url.pathname === '/v1/memories/emails/e-large/attachments') {
+			return send(200, { attachments: [{ index: 0, name: 'deck.pdf', size: 4096 }] });
+		}
+		if (url.pathname === '/v1/memories/emails/e-large/history') {
+			return send(200, {
+				items: [{ category: 'emails', id: 'e-prev', lifecycle_status: 'archived', summary: 'Prev' }],
+				requested_index: 1,
+				head: { category: 'emails', id: 'e-large', lifecycle_status: 'active' },
+				truncated: false,
+				broken_link: false
+			});
+		}
+		if (url.pathname === '/v1/memories/emails/e-large/thread') {
+			const offset = Number(url.searchParams.get('offset') ?? '0');
+			return send(200, {
+				total: 25,
+				partial: false,
+				messages: [
+					{
+						id: `e-msg-${offset}`,
+						document: `Thread page at offset ${offset}`,
+						metadata: { subject: `Re: Quarterly review (${offset})`, sender: 'Bob <bob@example.com>' }
+					}
+				]
+			});
+		}
+		if (url.pathname === '/v1/memories/emails/e-large/related') {
+			const includeInactive = url.searchParams.get('include_inactive') === 'true';
+			return send(200, {
+				related_to: includeInactive
+					? [{ category: 'agent', id: 'a-old', document: 'Archived related note', lifecycle_status: 'archived' }]
+					: [],
+				referenced_by: [],
+				truncated: false
+			});
+		}
+		return send(404, { detail: `Unexpected: ${url.pathname}` });
+	});
+	await new Promise((resolve, reject) => {
+		gateway.on('error', reject);
+		gateway.listen(gatewayPort, '127.0.0.1', resolve);
+	});
+
+	const baseUrl = `http://127.0.0.1:${dashboardPort}`;
+	const proc = spawn(process.execPath, [serverEntry], {
+		cwd: dashboardDir,
+		env: {
+			...process.env,
+			HOST: '127.0.0.1',
+			PORT: String(dashboardPort),
+			ORIGIN: baseUrl,
+			MEMORY_HUB_DATA_DIR: dataDir,
+			MEMORY_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}`,
+			MEMORY_GATEWAY_TOKEN: 'test-gateway-token',
+			MEMORY_ORIGINAL_CATEGORIES: 'emails',
+			MEMORY_READER_TRUST_PROXY: 'true'
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
+	let stderr = '';
+	proc.stderr.on('data', (chunk) => {
+		stderr += String(chunk);
+	});
+
+	try {
+		await waitForServer(baseUrl, proc);
+
+		// 1. Initial full SSR load fetches primary memory, attachments, history, thread, and related.
+		gatewayCalls.length = 0;
+		const initialRes = await fetch(`${baseUrl}/memories/emails/e-large?thread_offset=0`);
+		assert.equal(initialRes.status, 200, stderr);
+		const initialHtml = await initialRes.text();
+		assert.ok(initialHtml.includes('Quarterly review thread'), 'initial SSR renders email subject');
+		assert.ok(
+			initialHtml.includes('uses:{params:["category","id"]}'),
+			'layout server loader must only track params (category, id) and never url or search_params'
+		);
+		assert.ok(gatewayCalls.some((c) => c === 'GET /v1/memories/emails/e-large'));
+		assert.ok(gatewayCalls.some((c) => c === 'GET /v1/memories/emails/e-large/attachments'));
+		assert.ok(gatewayCalls.some((c) => c.startsWith('GET /v1/memories/emails/e-large/history')));
+
+		// 2. Client-side thread pagination (?thread_offset=10) invalidates only +page.server.ts (001).
+		gatewayCalls.length = 0;
+		const paginateRes = await fetch(
+			`${baseUrl}/memories/emails/e-large/__data.json?thread_offset=10&x-sveltekit-invalidated=001`
+		);
+		assert.equal(paginateRes.status, 200, stderr);
+		const paginatePayload = await paginateRes.text();
+		assert.ok(paginatePayload.includes('Thread page at offset 10'), 'paginated thread payload delivered');
+		assert.ok(
+			Buffer.byteLength(paginatePayload, 'utf8') < 10_000,
+			`expected compact __data.json payload without 250 KB document, got ${Buffer.byteLength(paginatePayload, 'utf8')} bytes`
+		);
+		assert.deepEqual(
+			gatewayCalls.sort(),
+			[
+				'GET /v1/memories/emails/e-large/related',
+				'GET /v1/memories/emails/e-large/thread?limit=10&offset=10'
+			],
+			'thread pagination must issue 0 calls to primary memory, /attachments, or /history'
+		);
+
+		// 3. Toggling #related-include-inactive (?include_inactive=true) invalidates only +page.server.ts (001).
+		gatewayCalls.length = 0;
+		const toggleRes = await fetch(
+			`${baseUrl}/memories/emails/e-large/__data.json?include_inactive=true&x-sveltekit-invalidated=001`
+		);
+		assert.equal(toggleRes.status, 200, stderr);
+		const togglePayload = await toggleRes.text();
+		assert.ok(togglePayload.includes('Archived related note'), 'inactive related payload delivered');
+		assert.ok(
+			Buffer.byteLength(togglePayload, 'utf8') < 10_000,
+			`expected compact __data.json payload on related toggle, got ${Buffer.byteLength(togglePayload, 'utf8')} bytes`
+		);
+		assert.deepEqual(
+			gatewayCalls.sort(),
+			[
+				'GET /v1/memories/emails/e-large/related?include_inactive=true',
+				'GET /v1/memories/emails/e-large/thread?limit=10&offset=0'
+			],
+			'toggling inactive related memories must issue 0 calls to primary memory, /attachments, or /history'
+		);
+
+		// 4. Opt-in ?compare=previous resolves parent() lazily to compute predecessor diff.
+		gatewayCalls.length = 0;
+		const compareRes = await fetch(
+			`${baseUrl}/memories/emails/e-large/__data.json?compare=previous&x-sveltekit-invalidated=001`
+		);
+		assert.equal(compareRes.status, 200, stderr);
+		const comparePayload = await compareRes.text();
+		assert.ok(comparePayload.includes('Previous version of email.'), 'compare=previous resolves predecessor diff');
+		assert.ok(gatewayCalls.includes('GET /v1/memories/emails/e-prev'), 'compare=previous fetches predecessor');
+	} finally {
+		proc.kill('SIGTERM');
+		await new Promise((resolve) => proc.once('exit', resolve));
+		await new Promise((resolve) => gateway.close(resolve));
+		await rm(dataDir, { recursive: true, force: true });
+	}
+});

@@ -424,8 +424,14 @@ Restore order:
    install -m 0600 /path/to/restored/mail-actions.json "$MEMORY_MAIL_CONFIG"
    docker compose stop mail-actions
    docker compose run --rm --no-deps --entrypoint /bin/sh \
-     -v "$MEMORY_DATA_DIR/backups/mail-journal:/restore:ro" mail-actions -c \
-     'umask 077 && test ! -e /journal/actions.sqlite-wal && test ! -e /journal/actions.sqlite-shm && install -m 0600 /restore/actions.sqlite /journal/actions.sqlite'
+     -v "$MEMORY_DATA_DIR/backups/mail-journal:/restore:ro" mail-actions -c '
+       umask 077
+       if [ -e /journal/actions.sqlite-wal ] || [ -e /journal/actions.sqlite-shm ]; then
+         echo "Refusing to overwrite /journal/actions.sqlite while WAL sidecars (-wal/-shm) exist; ensure mail-actions is stopped, then back up or remove stale /journal/actions.sqlite-wal and /journal/actions.sqlite-shm (or use a fresh mail-journal volume) before retrying." >&2
+         exit 1
+       fi
+       install -m 0600 /restore/actions.sqlite /journal/actions.sqlite
+     '
    ```
 7. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
 8. Confirm the backend, gateway, dashboard, and workers are healthy.
@@ -562,6 +568,12 @@ To enforce a category boundary, set `MEMORY_GATEWAY_CATEGORIES=agent,code` on a 
 ### Agent configuration
 
 The [CLI and Node MCP clients](memorex-cli/README.md) return compact results by default. OpenCode exposes recall as an explicit tool and avoids idle queue polling. For coding, use `MEMORY_HUB_PROJECT=owner/repo` when a directory basename is ambiguous. Use an email-only gateway and `MEMORY_HUB_PROFILE=email` for a mail agent. Clear any inherited coding project when switching contexts. Update the gateway before clients, then reinstall clients from the merged source.
+
+Automatic hooks for Claude, Codex, and Antigravity support per-session and per-repository opt-out controls:
+
+- `MEMORY_HUB_HOOK_MODE`: controls automatic hook behavior for the session. Valid values are `auto` (default when unset or empty: recall on prompt submission and auto-save durable turns on stop), `off` (skip `agent.env` reload, skip `/v1/recall`, skip turn-state writes, and skip `/v1/memories`), `recall-only` (inject recall hits without writing turn state or posting to `/v1/memories`), and `save-only` (skip `/v1/recall` while still saving eligible durable turns on stop under the `coding` profile). Any unrecognized non-empty value fails closed to `off`.
+- `.memory-hub-ignore`: place an empty `.memory-hub-ignore` file at a repository root or subdirectory to opt that directory tree out of automatic recall, turn-state writes, and `/v1/memories` saves. Hooks check for the file starting at the hook working directory and walk up to the git repository root (or filesystem root outside a git repository) without reading its contents.
+- Claude `agent.env` note: `scripts/install-agent-plugins.sh` registers Claude hooks to source `~/.config/memory-hub/agent.env` before invoking `memory-hub-hook.mjs`. If you set a default `MEMORY_HUB_HOOK_MODE` in `agent.env`, use shell default assignment (`MEMORY_HUB_HOOK_MODE="${MEMORY_HUB_HOOK_MODE:-recall-only}"`) so per-session overrides such as `MEMORY_HUB_HOOK_MODE=off` are preserved.
 
 ### Host configuration and updater recovery
 

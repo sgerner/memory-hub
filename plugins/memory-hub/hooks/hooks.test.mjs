@@ -64,6 +64,7 @@ function runHook(harness, script, event, input, extraEnv = {}, args = []) {
         MEMORY_PLUGIN_STATE_DIR: harness.stateDir,
         MEMORY_HUB_PROFILE: '',
         MEMORY_HUB_PROJECT: undefined,
+        MEMORY_HUB_HOOK_MODE: undefined,
         TEST_GIT_ROOT: harness.projectRoot,
         PATH: `${harness.bin}${path.delimiter}${process.env.PATH || ''}`,
         ...extraEnv,
@@ -1196,4 +1197,416 @@ test('both hooks omit project for personal, email, and all profiles even when ME
       assert.match(antigravityOut.output.injectSteps[0].ephemeralMessage, /Flight confirmation email/);
     });
   }
+});
+
+test('hookMode and hasIgnoreMarker unit behavior matches specification in both hooks', async (t) => {
+  const codexMod = await import('./memory-hub-hook.mjs');
+  const agMod = await import('../../antigravity-memory-hub/hooks/memory-hub-hooks.mjs');
+
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'memory-hub-ignore-unit-'));
+  t.after(async () => {
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  // Repo with .memory-hub-ignore at root and nested subdir
+  const ignoredRepo = path.join(tmpRoot, 'ignored-repo');
+  const ignoredNested = path.join(ignoredRepo, 'a', 'b', 'c');
+  await mkdir(path.join(ignoredRepo, '.git'), { recursive: true });
+  await mkdir(ignoredNested, { recursive: true });
+  await writeFile(path.join(ignoredRepo, '.memory-hub-ignore'), '$(exit 1)\n', 'utf8');
+
+  // Repo with .git boundary should NOT inherit .memory-hub-ignore from an ancestor above .git
+  const outerWithIgnore = path.join(tmpRoot, 'outer-ignored');
+  const innerRepo = path.join(outerWithIgnore, 'inner-repo');
+  const innerSub = path.join(innerRepo, 'src');
+  await mkdir(path.join(innerRepo, '.git'), { recursive: true });
+  await mkdir(innerSub, { recursive: true });
+  await writeFile(path.join(outerWithIgnore, '.memory-hub-ignore'), '', 'utf8');
+
+  // Linked worktree with a .git file boundary
+  const worktreeRepo = path.join(outerWithIgnore, 'worktree-repo');
+  const worktreeSub = path.join(worktreeRepo, 'pkg');
+  await mkdir(worktreeSub, { recursive: true });
+  await writeFile(path.join(worktreeRepo, '.git'), 'gitdir: /nonexistent\n', 'utf8');
+
+  // Directory named .memory-hub-ignore (not a regular file) should not count
+  const dirMarkerRepo = path.join(tmpRoot, 'dir-marker-repo');
+  await mkdir(path.join(dirMarkerRepo, '.git'), { recursive: true });
+  await mkdir(path.join(dirMarkerRepo, '.memory-hub-ignore'), { recursive: true });
+
+  // Non-git directory tree inherits parent .memory-hub-ignore
+  const plainChild = path.join(outerWithIgnore, 'plain-child', 'deep');
+  await mkdir(plainChild, { recursive: true });
+
+  for (const [name, mod] of [['Codex', codexMod], ['Antigravity', agMod]]) {
+    assert.equal(mod.hookMode(undefined), 'auto', `${name}: undefined`);
+    assert.equal(mod.hookMode(''), 'auto', `${name}: empty`);
+    assert.equal(mod.hookMode('   '), 'auto', `${name}: whitespace`);
+    assert.equal(mod.hookMode('auto'), 'auto', `${name}: auto`);
+    assert.equal(mod.hookMode('OFF'), 'off', `${name}: OFF`);
+    assert.equal(mod.hookMode('  Recall-Only  '), 'recall-only', `${name}: recall-only`);
+    assert.equal(mod.hookMode('save-only'), 'save-only', `${name}: save-only`);
+    assert.equal(mod.hookMode('invalid-mode'), 'off', `${name}: invalid fails closed`);
+    assert.equal(mod.hookMode('disabled'), 'off', `${name}: unrecognized fails closed`);
+
+    assert.equal(mod.hasIgnoreMarker(ignoredRepo), true, `${name}: repo root marker`);
+    assert.equal(mod.hasIgnoreMarker(ignoredNested), true, `${name}: nested subdir marker`);
+    assert.equal(mod.hasIgnoreMarker(innerSub), false, `${name}: stops at .git dir boundary`);
+    assert.equal(mod.hasIgnoreMarker(worktreeSub), false, `${name}: stops at .git file boundary`);
+    assert.equal(mod.hasIgnoreMarker(dirMarkerRepo), false, `${name}: directory marker ignored`);
+    assert.equal(mod.hasIgnoreMarker(plainChild), true, `${name}: non-git inherits parent marker`);
+  }
+
+  // Permission error on a directory during walk does not throw
+  const lockedParent = path.join(tmpRoot, 'locked-parent');
+  const lockedChild = path.join(lockedParent, 'child');
+  await mkdir(lockedChild, { recursive: true });
+  await chmod(lockedParent, 0o000);
+  try {
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      assert.equal(codexMod.hasIgnoreMarker(lockedChild), false);
+      assert.equal(agMod.hasIgnoreMarker(lockedChild), false);
+    }
+  } finally {
+    await chmod(lockedParent, 0o700);
+  }
+});
+
+test('both hooks enforce MEMORY_HUB_HOOK_MODE across off, invalid, recall-only, and save-only', async (t) => {
+  const recallPrompt = 'Recall prior deployment workaround and project policy for staging proxy certificates.';
+  const durableOutcome =
+    'The workaround is to use the staging proxy with its pinned certificate chain while the legacy proxy certificate is repaired. This restores deployments and keeps production validation enabled.';
+
+  for (const mode of ['off', 'bogus-mode']) {
+    await t.test(`mode=${mode} skips recall, turn writes, and saves while cleaning stale turn state`, async (t) => {
+      const harness = await makeHarness(t, () => ({
+        results: [{ category: 'agent', id: 301, summary: 'Should never be recalled.' }],
+      }));
+      const transcriptPath = path.join(harness.root, `${mode}.jsonl`);
+      await writeTranscript(transcriptPath, [
+        { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+        { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+      ]);
+      const env = { MEMORY_HUB_HOOK_MODE: mode };
+
+      // Codex prompt submit: no recall, no turn file
+      const codexPrompt = await runHook(harness, codexHook, 'UserPromptSubmit', {
+        hook_event_name: 'UserPromptSubmit',
+        prompt: recallPrompt,
+        cwd: harness.root,
+        turn_id: `turn-${mode}`,
+      }, env);
+      assert.deepEqual(codexPrompt.output, { continue: true });
+      const codexTurnPath = path.join(harness.pluginData, 'turns', `turn-${mode}.json`);
+      assert.equal(fs.existsSync(codexTurnPath), false);
+
+      // Plant a stale turn file and verify Stop cleans it up without posting
+      await mkdir(path.dirname(codexTurnPath), { recursive: true });
+      await writeFile(codexTurnPath, JSON.stringify({ prompt: recallPrompt, cwd: harness.root }), 'utf8');
+      const codexStop = await runHook(harness, codexHook, 'Stop', {
+        hook_event_name: 'Stop',
+        turn_id: `turn-${mode}`,
+        last_assistant_message: durableOutcome,
+      }, env);
+      assert.deepEqual(codexStop.output, { continue: true });
+      assert.equal(fs.existsSync(codexTurnPath), false);
+
+      // Antigravity pre-invocation: no recall, no turn state file
+      const agPre = await runHook(harness, antigravityHook, 'pre-invocation', {
+        conversationId: `conv-${mode}`,
+        transcriptPath,
+        cwd: harness.root,
+      }, env);
+      assert.deepEqual(agPre.output, { injectSteps: [] });
+      const agTurnPath = path.join(harness.stateDir, 'turns', `conv-${mode}.json`);
+      assert.equal(fs.existsSync(agTurnPath), false);
+
+      // Antigravity stop with fullyIdle=false still preserves continue contract
+      const agBusy = await runHook(harness, antigravityHook, 'stop', {
+        fullyIdle: false,
+        conversationId: `conv-${mode}`,
+        transcriptPath,
+      }, env);
+      assert.equal(agBusy.output.decision, 'continue');
+
+      // Plant stale turn state and verify fullyIdle stop cleans it up without posting
+      await mkdir(path.dirname(agTurnPath), { recursive: true });
+      await writeFile(agTurnPath, JSON.stringify({ prompt: recallPrompt, cwd: harness.root, profile: 'coding' }), 'utf8');
+      const agStop = await runHook(harness, antigravityHook, 'stop', {
+        fullyIdle: true,
+        conversationId: `conv-${mode}`,
+        transcriptPath,
+      }, env);
+      assert.deepEqual(agStop.output, { decision: 'terminate' });
+      assert.equal(fs.existsSync(agTurnPath), false);
+
+      assert.equal(harness.requests.length, 0);
+    });
+  }
+
+  await t.test('mode=recall-only returns recall hits and skips turn-state writes and /v1/memories', async (t) => {
+    const harness = await makeHarness(t, () => ({
+      results: [{ category: 'agent', id: 302, summary: 'Use pinned staging proxy certificate.' }],
+    }));
+    const transcriptPath = path.join(harness.root, 'recall-only.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+    ]);
+    const env = { MEMORY_HUB_HOOK_MODE: 'recall-only' };
+
+    const codexPrompt = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: recallPrompt,
+      cwd: harness.root,
+      turn_id: 'turn-recall-only',
+    }, env);
+    assert.match(codexPrompt.output.hookSpecificOutput.additionalContext, /Use pinned staging proxy certificate/);
+    const codexTurnPath = path.join(harness.pluginData, 'turns', 'turn-recall-only.json');
+    assert.equal(fs.existsSync(codexTurnPath), false);
+
+    // Plant stale turn file and verify Stop cleans it up without posting
+    await mkdir(path.dirname(codexTurnPath), { recursive: true });
+    await writeFile(codexTurnPath, JSON.stringify({ prompt: recallPrompt, cwd: harness.root }), 'utf8');
+    const codexStop = await runHook(harness, codexHook, 'Stop', {
+      hook_event_name: 'Stop',
+      turn_id: 'turn-recall-only',
+      last_assistant_message: durableOutcome,
+    }, env);
+    assert.deepEqual(codexStop.output, { continue: true });
+    assert.equal(fs.existsSync(codexTurnPath), false);
+
+    const agPre = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-recall-only',
+      transcriptPath,
+      cwd: harness.root,
+    }, env);
+    assert.equal(agPre.output.injectSteps.length, 1);
+    assert.match(agPre.output.injectSteps[0].ephemeralMessage, /Use pinned staging proxy certificate/);
+    const agTurnPath = path.join(harness.stateDir, 'turns', 'conv-recall-only.json');
+    assert.equal(fs.existsSync(agTurnPath), false);
+
+    await mkdir(path.dirname(agTurnPath), { recursive: true });
+    await writeFile(agTurnPath, JSON.stringify({ prompt: recallPrompt, cwd: harness.root, profile: 'coding' }), 'utf8');
+    const agStop = await runHook(harness, antigravityHook, 'stop', {
+      fullyIdle: true,
+      conversationId: 'conv-recall-only',
+      transcriptPath,
+    }, env);
+    assert.deepEqual(agStop.output, { decision: 'terminate' });
+    assert.equal(fs.existsSync(agTurnPath), false);
+
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 2);
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/memories').length, 0);
+  });
+
+  await t.test('mode=save-only skips /v1/recall and still saves durable turns on stop', async (t) => {
+    const harness = await makeHarness(t, () => ({
+      results: [{ category: 'agent', id: 303, summary: 'Should not be recalled in save-only.' }],
+    }));
+    const transcriptPath = path.join(harness.root, 'save-only.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+    ]);
+    const env = { MEMORY_HUB_HOOK_MODE: 'save-only' };
+
+    const codexPrompt = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: recallPrompt,
+      cwd: harness.root,
+      turn_id: 'turn-save-only',
+    }, env);
+    assert.deepEqual(codexPrompt.output, { continue: true });
+    assert.equal(fs.existsSync(path.join(harness.pluginData, 'turns', 'turn-save-only.json')), true);
+
+    const codexStop = await runHook(harness, codexHook, 'Stop', {
+      hook_event_name: 'Stop',
+      turn_id: 'turn-save-only',
+      last_assistant_message: durableOutcome,
+    }, env);
+    assert.deepEqual(codexStop.output, { continue: true });
+
+    const agPre = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-save-only',
+      transcriptPath,
+      cwd: harness.root,
+    }, env);
+    assert.deepEqual(agPre.output, { injectSteps: [] });
+    assert.equal(fs.existsSync(path.join(harness.stateDir, 'turns', 'conv-save-only.json')), true);
+
+    const agStop = await runHook(harness, antigravityHook, 'stop', {
+      fullyIdle: true,
+      conversationId: 'conv-save-only',
+      transcriptPath,
+    }, env);
+    assert.deepEqual(agStop.output, { decision: 'terminate' });
+
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 0);
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/memories').length, 2);
+  });
+});
+
+test('both hooks skip recall and saves when .memory-hub-ignore exists at repo root or nested subdir', async (t) => {
+  const recallPrompt = 'Recall prior deployment workaround and project policy for staging proxy certificates.';
+  const durableOutcome =
+    'The workaround is to use the staging proxy with its pinned certificate chain while the legacy proxy certificate is repaired. This restores deployments and keeps production validation enabled.';
+
+  const harness = await makeHarness(t, () => ({
+    results: [{ category: 'agent', id: 401, summary: 'Must not be recalled inside ignored repo.' }],
+  }));
+  const repoRoot = path.join(harness.root, 'sensitive-repo');
+  const nestedDir = path.join(repoRoot, 'services', 'billing');
+  await mkdir(path.join(repoRoot, '.git'), { recursive: true });
+  await mkdir(nestedDir, { recursive: true });
+  await writeFile(path.join(repoRoot, '.memory-hub-ignore'), '$(exit 1)\n', 'utf8');
+
+  const transcriptPath = path.join(harness.root, 'ignored.jsonl');
+  await writeTranscript(transcriptPath, [
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+    { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+  ]);
+
+  for (const [label, cwd] of [['root', repoRoot], ['nested', nestedDir]]) {
+    const codexTurnId = `ignored-codex-${label}`;
+    const codexOut = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: recallPrompt,
+      cwd,
+      turn_id: codexTurnId,
+    });
+    assert.deepEqual(codexOut.output, { continue: true });
+    const codexTurnPath = path.join(harness.pluginData, 'turns', `${codexTurnId}.json`);
+    assert.equal(fs.existsSync(codexTurnPath), false);
+
+    // Stale turn state whose saved cwd is inside the ignored repo is cleaned up on Stop without posting
+    await mkdir(path.dirname(codexTurnPath), { recursive: true });
+    await writeFile(codexTurnPath, JSON.stringify({ prompt: recallPrompt, cwd }), 'utf8');
+    const codexStop = await runHook(harness, codexHook, 'Stop', {
+      hook_event_name: 'Stop',
+      turn_id: codexTurnId,
+      last_assistant_message: durableOutcome,
+    });
+    assert.deepEqual(codexStop.output, { continue: true });
+    assert.equal(fs.existsSync(codexTurnPath), false);
+
+    const agConvId = `ignored-ag-${label}`;
+    const agPre = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: agConvId,
+      transcriptPath,
+      cwd,
+    });
+    assert.deepEqual(agPre.output, { injectSteps: [] });
+    const agTurnPath = path.join(harness.stateDir, 'turns', `${agConvId}.json`);
+    assert.equal(fs.existsSync(agTurnPath), false);
+
+    await mkdir(path.dirname(agTurnPath), { recursive: true });
+    await writeFile(agTurnPath, JSON.stringify({ prompt: recallPrompt, cwd, profile: 'coding' }), 'utf8');
+    const agStop = await runHook(harness, antigravityHook, 'stop', {
+      fullyIdle: true,
+      conversationId: agConvId,
+      transcriptPath,
+    });
+    assert.deepEqual(agStop.output, { decision: 'terminate' });
+    assert.equal(fs.existsSync(agTurnPath), false);
+  }
+
+  assert.equal(harness.requests.length, 0);
+});
+
+test('both hooks short-circuit agent.env in off/invalid mode and honor agent.env precedence otherwise', async (t) => {
+  const harness = await makeHarness(t, () => ({
+    results: [{ category: 'agent', id: 501, summary: 'Env precedence recall hit.' }],
+  }));
+  const configDir = path.join(harness.root, 'config');
+  await mkdir(path.join(configDir, 'memory-hub'), { recursive: true });
+  const envFile = path.join(configDir, 'memory-hub', 'agent.env');
+  const canaryFile = path.join(harness.root, 'agent-env-sourced');
+  const prompt = 'Recall the earlier decisions about ports in this project';
+  const durableOutcome =
+    'The workaround is to use the staging proxy with its pinned certificate chain while the legacy proxy certificate is repaired. This restores deployments and keeps production validation enabled.';
+  const transcriptPath = path.join(harness.root, 'env-precedence.jsonl');
+  await writeTranscript(transcriptPath, [
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${prompt}</USER_REQUEST>` },
+    { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+  ]);
+
+  // 1. off / invalid in process.env short-circuits loadEnvFile() completely (canary never created)
+  await writeFile(
+    envFile,
+    [
+      `touch "${canaryFile}"`,
+      `export MEMORY_GATEWAY_URL=${harness.gatewayUrl}`,
+      `export MEMORY_GATEWAY_TOKEN='file token'`,
+      `export MEMORY_HUB_HOOK_MODE=auto`,
+      '',
+    ].join('\n'),
+  );
+  for (const mode of ['off', 'unrecognized-mode']) {
+    const env = {
+      XDG_CONFIG_HOME: configDir,
+      MEMORY_GATEWAY_URL: undefined,
+      MEMORY_GATEWAY_TOKEN: undefined,
+      MEMORY_HUB_HOOK_MODE: mode,
+    };
+    await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: `sc-${mode}`, cwd: harness.root }, env);
+    await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: `sc-${mode}`, cwd: harness.root }, env);
+  }
+  assert.equal(fs.existsSync(canaryFile), false, 'agent.env must not be sourced when session mode is off or invalid');
+  assert.equal(harness.requests.length, 0);
+
+  // 2. Unset session MEMORY_HUB_HOOK_MODE inherits default from agent.env (recall-only)
+  await writeFile(
+    envFile,
+    [
+      `export MEMORY_GATEWAY_URL=${harness.gatewayUrl}`,
+      `export MEMORY_GATEWAY_TOKEN='env-default-token'`,
+      `export MEMORY_HUB_HOOK_MODE=recall-only`,
+      '',
+    ].join('\n'),
+  );
+  const unsetModeEnv = {
+    XDG_CONFIG_HOME: configDir,
+    MEMORY_GATEWAY_URL: undefined,
+    MEMORY_GATEWAY_TOKEN: undefined,
+    MEMORY_HUB_HOOK_MODE: undefined,
+  };
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 'env-default', cwd: harness.root }, unsetModeEnv);
+  await runHook(harness, codexHook, 'stop', { session_id: 'env-default', last_assistant_message: durableOutcome }, unsetModeEnv);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 'env-default', cwd: harness.root }, unsetModeEnv);
+  await runHook(harness, antigravityHook, 'stop', { fullyIdle: true, conversationId: 'env-default', transcriptPath }, unsetModeEnv);
+  assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 2);
+  assert.equal(harness.requests.filter((r) => r.path === '/v1/memories').length, 0);
+  assert.deepEqual(
+    harness.requests.map((r) => r.authorization),
+    ['Bearer env-default-token', 'Bearer env-default-token'],
+  );
+
+  // 3. Explicit session MEMORY_HUB_HOOK_MODE overrides agent.env default while still loading token
+  harness.requests.length = 0;
+  await writeFile(
+    envFile,
+    [
+      `export MEMORY_GATEWAY_URL=${harness.gatewayUrl}`,
+      `export MEMORY_GATEWAY_TOKEN='session-override-token'`,
+      `export MEMORY_HUB_HOOK_MODE=off`,
+      '',
+    ].join('\n'),
+  );
+  const overrideModeEnv = {
+    XDG_CONFIG_HOME: configDir,
+    MEMORY_GATEWAY_URL: undefined,
+    MEMORY_GATEWAY_TOKEN: undefined,
+    MEMORY_HUB_HOOK_MODE: 'save-only',
+  };
+  await runHook(harness, codexHook, 'user-prompt-submit', { prompt, session_id: 'env-override', cwd: harness.root }, overrideModeEnv);
+  await runHook(harness, codexHook, 'stop', { session_id: 'env-override', last_assistant_message: durableOutcome }, overrideModeEnv);
+  await runHook(harness, antigravityHook, 'pre-invocation', { transcriptPath, conversationId: 'env-override', cwd: harness.root }, overrideModeEnv);
+  await runHook(harness, antigravityHook, 'stop', { fullyIdle: true, conversationId: 'env-override', transcriptPath }, overrideModeEnv);
+  assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 0);
+  assert.equal(harness.requests.filter((r) => r.path === '/v1/memories').length, 2);
+  assert.deepEqual(
+    harness.requests.map((r) => r.authorization),
+    ['Bearer session-override-token', 'Bearer session-override-token'],
+  );
 });

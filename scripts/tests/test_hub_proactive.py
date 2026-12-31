@@ -335,3 +335,202 @@ def test_earlier_feeds_publish_before_replies_runs_on_the_main_thread(
     every = {feed for feeds in runner["INTERVALS"] for feed in feeds}
     assert seen["published"] >= every - {"replies"}
     assert seen["thread"] is threading.main_thread()
+
+
+def _setup_full_tick_home(home):
+    import sqlite3
+
+    (home / "state").mkdir(exist_ok=True)
+    (home / "mail").mkdir(exist_ok=True)
+    (home / "mail/policy.json").write_text(
+        json.dumps(
+            {
+                "accounts": {"me@example.org": {}},
+                "agents": {
+                    "hermes-replies": {
+                        "accounts": {"me@example.org": ["accounts", "list", "draft"]}
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Create an empty Atlas DB so calendar falls back to memory_emails invitations.
+    db = sqlite3.connect(home / "state/atlas.sqlite")
+    db.execute("CREATE TABLE sources(category,id,title,text,occurred_at)")
+    db.execute(
+        "CREATE TABLE records(id,kind,title,source_category,source_id,occurred_at)"
+    )
+    db.commit()
+    db.close()
+
+    # Add an active code-scoped watch so hub_signals queries both obsidian and code.
+    path = home / "state/outcomes.sqlite"
+    watch = runner["outcomes"].run(
+        path,
+        "test",
+        "propose",
+        dict(
+            title="Code watch",
+            query="Export API",
+            kind="change",
+            scope="code",
+            request_id="req-code",
+        ),
+        now=NOW.timestamp(),
+    )
+    runner["outcomes"].run(
+        path,
+        "test",
+        "decide",
+        dict(id=watch["id"], version=watch["version"], state="active"),
+        now=NOW.timestamp(),
+    )
+
+
+def _write_fake_psql(path, log_path, *, fail_on=None):
+    path.write_text(
+        "import json, sys\n"
+        f"LOG = {str(log_path)!r}\n"
+        f"FAIL_ON = {fail_on!r}\n"
+        "buf = []\n"
+        "for line in sys.stdin:\n"
+        "    if line.startswith('\\\\echo '):\n"
+        "        sql_text = ''.join(buf).strip()\n"
+        "        buf.clear()\n"
+        "        with open(LOG, 'a', encoding='utf-8') as f:\n"
+        "            f.write(json.dumps(sql_text) + '\\n')\n"
+        "        if FAIL_ON and FAIL_ON in sql_text:\n"
+        "            sys.stderr.write('ERROR: canceling statement due to statement timeout\\n')\n"
+        "            sys.stderr.flush()\n"
+        "            sys.exit(3)\n"
+        "        if 'pg_attribute' in sql_text:\n"
+        "            for row in (\n"
+        "                'obsidian|id', 'obsidian|document', 'obsidian|mtime', 'obsidian|title', 'obsidian|lifecycle_status',\n"
+        "                'code|id', 'code|document', 'code|created_at', 'code|title', 'code|type', 'code|lifecycle_status',\n"
+        "                'emails|calendar_invite', 'emails|lifecycle_status',\n"
+        "            ):\n"
+        "                sys.stdout.write(row + '\\n')\n"
+        "        elif 'FROM hub_pending' in sql_text:\n"
+        "            sys.stdout.write('[0, 0]\\n')\n"
+        "        elif 'calendar_invite' in sql_text:\n"
+        "            sys.stdout.write(json.dumps([11, json.dumps({'uid': 'u1', 'dtstart': '20261210T180000Z', 'summary': 'Sync'})]) + '\\n')\n"
+        "        sys.stdout.write(line[6:])\n"
+        "        sys.stdout.flush()\n"
+        "    else:\n"
+        "        buf.append(line)\n",
+        encoding="utf-8",
+    )
+
+
+def test_full_tick_reuses_single_psql_session_and_batches_schema_check(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    _setup_full_tick_home(tmp_path)
+    fake_psql = tmp_path / "fake_psql.py"
+    log_path = tmp_path / "queries.jsonl"
+    _write_fake_psql(fake_psql, log_path)
+
+    real_popen = subprocess.Popen
+    popen_calls = []
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append(cmd)
+        return real_popen([sys.executable, "-u", str(fake_psql)], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: pytest.fail("unpooled subprocess.run fallback must not be used"),
+    )
+
+    report = runner["tick"](tmp_path, now=NOW, force=True, drafts=True)
+    assert not report["errors"]
+    assert len(popen_calls) == 1
+    assert runner["pump"]["sql"].__globals__["_SQL_SESSION"] is None
+
+    queries = [json.loads(line) for line in log_path.read_text().splitlines()]
+    for stmt in queries:
+        assert "BEGIN READ ONLY; SET LOCAL statement_timeout='20s';" in stmt
+        assert stmt.endswith("COMMIT;")
+    schema_queries = [q for q in queries if "pg_attribute" in q]
+    data_queries = [q for q in queries if "pg_attribute" not in q]
+    assert len(schema_queries) == 1
+    assert all(
+        f"to_regclass('memory_{cat}')" in schema_queries[0]
+        for cat in ("obsidian", "code", "emails")
+    )
+    assert len(data_queries) == 6
+    assert report["checked"]["calendar"][0] == "ok"
+
+
+def test_lazy_session_spawns_zero_processes_when_no_sql_collector_runs(
+    harness, tmp_path, monkeypatch
+):
+    _, _, _ = harness
+    popen_calls = []
+    session_entries = []
+
+    real_session = runner["pump"]["sql_session"]
+
+    def spy_session():
+        session_entries.append(True)
+        return real_session()
+
+    monkeypatch.setitem(runner["pump"], "sql_session", spy_session)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *a, **kw: (popen_calls.append(a), pytest.fail("unexpected Popen")),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: pytest.fail("unexpected subprocess.run"),
+    )
+
+    # Custom sql= dependency injection must never enter pump['sql_session']().
+    report = runner["tick"](tmp_path, now=NOW, sql=lambda q: [])
+    assert not report["errors"]
+    assert len(session_entries) == 0
+    assert len(popen_calls) == 0
+
+    # Default sql=query enters sql_session lazily, spawning 0 processes when no SQL runs.
+    quiet = runner["tick"](tmp_path, now=NOW + timedelta(seconds=10))
+    assert not quiet["checked"]
+    assert len(session_entries) == 1
+    assert len(popen_calls) == 0
+    assert runner["pump"]["sql"].__globals__["_SQL_SESSION"] is None
+
+
+def test_parallel_sql_error_isolated_and_session_recovers(tmp_path, monkeypatch):
+    import sys
+
+    _setup_full_tick_home(tmp_path)
+    fake_psql = tmp_path / "fake_psql_fail.py"
+    log_path = tmp_path / "queries_fail.jsonl"
+    _write_fake_psql(fake_psql, log_path, fail_on="FROM hub_pending")
+
+    real_popen = subprocess.Popen
+    popen_calls = []
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append(cmd)
+        return real_popen([sys.executable, "-u", str(fake_psql)], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    report = runner["tick"](tmp_path, now=NOW, force=True, drafts=True)
+    assert report["errors"] == {"operations": "CalledProcessError"}
+    assert "statement timeout" not in json.dumps(report)
+    assert report["checked"]["operations"] == ["offline", 0]
+    assert report["checked"]["calendar"][0] == "ok"
+    assert report["checked"]["decisions"][0] == "ok"
+    assert report["checked"]["replies"][0] == "ok"
+    # Initial session failed on operations and recovered cleanly for remaining queries.
+    assert len(popen_calls) == 2
+    assert runner["pump"]["sql"].__globals__["_SQL_SESSION"] is None
+

@@ -1,5 +1,7 @@
 import asyncio
+import json
 import logging
+import os
 import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -7,11 +9,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import requests
 
+import prune_notes
 import reflection_worker as worker
-from prune_notes import HOOK_SOURCES, is_status_report, is_status_report_candidate
+from prune_notes import HOOK_SOURCES, MIN_AGE_SECONDS, is_status_report, is_status_report_candidate
 
 NOW = 1_800_000_000
 STATUS_NOTE = "User goal: merge it\nOutcome: Merged PR 12 and deleted the local branch.\nFuture agent value: Preserves a decision."
+
+
+@pytest.fixture(autouse=True)
+def _isolate_prune_state_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "PRUNE_STATE_PATH", str(tmp_path / "prune-state.json"))
 
 
 def _mock_response(status_code=200, payload=None):
@@ -430,3 +438,296 @@ def test_prune_status_notes_isolates_concurrent_failures_and_logs_warnings(caplo
         assert meta["archive_reason"] == "Automatic note that only reports finished work"
         assert meta["archived_by"] == "memory-pruner"
         assert meta["modified_by"] == "memory-pruner"
+
+
+def test_prune_watermark_benchmark_skips_kept_notes_on_second_pass(tmp_path):
+    """Regression benchmark: 5,000 kept notes take 1 list call/source and 0 batch calls on Pass 2."""
+    state_path = tmp_path / "prune-state.json"
+    old = str(time.time() - 30 * 86400)
+    # Body matches LESSON while metadata does not, so is_status_report_candidate is True but is_status_report is False.
+    kept_body = "Outcome: Merged PR 99 because the proxy dropped long requests."
+    store = [note(kept_body, id=i, source="codex-hook", created_at=old) for i in range(1, 5001)]
+
+    pass1_calls = []
+    session1 = MagicMock()
+    session1.get.side_effect = _fake_memorex_get(store, pass1_calls)
+    session1.post.return_value = _mock_response(200, {"success": True})
+
+    with patch.object(worker, "http_session", session1):
+        assert worker.prune_status_notes(state_path=state_path) == 0
+
+    pass1_list_calls = [params for params in pass1_calls if "ids" not in params]
+    pass1_batch_calls = [params for params in pass1_calls if "ids" in params]
+    # 5,000 is an exact multiple of MEMORY_PAGE_SIZE (250): 20 full pages + 1 empty EOF page for codex-hook.
+    assert len(pass1_list_calls) == 21 + (len(HOOK_SOURCES) - 1)
+    assert len(pass1_batch_calls) == 20
+    session1.post.assert_not_called()
+
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["rule_version"] == str(prune_notes.RULE_VERSION)
+    assert saved["sources"]["codex-hook"]["last_pruned_id"] == 5000
+
+    pass2_calls = []
+    session2 = MagicMock()
+    session2.get.side_effect = _fake_memorex_get(store, pass2_calls)
+    session2.post.return_value = _mock_response(200, {"success": True})
+
+    with patch.object(worker, "http_session", session2):
+        assert worker.prune_status_notes(state_path=state_path) == 0
+
+    pass2_list_calls = [params for params in pass2_calls if "ids" not in params]
+    pass2_batch_calls = [params for params in pass2_calls if "ids" in params]
+    assert len(pass2_list_calls) == len(HOOK_SOURCES)
+    assert pass2_batch_calls == []
+    assert len(pass2_calls) < len(pass1_calls)
+    session2.post.assert_not_called()
+
+
+def test_prune_young_note_skipped_on_pass_1_and_archived_after_aging(tmp_path):
+    state_path = tmp_path / "prune-state.json"
+    t1 = float(NOW)
+    old_ts = str(t1 - 30 * 86400)
+    young_ts = str(t1 - 2 * 86400)
+    store = [
+        note("Outcome: Kept because of policy.", id=10, source="codex-hook", created_at=old_ts),
+        note(STATUS_NOTE, id=11, source="codex-hook", created_at=young_ts),
+        # Out-of-order older note above the young note must not pull watermark past id=11.
+        note("Outcome: Kept because of policy.", id=12, source="codex-hook", created_at=old_ts),
+    ]
+    archived_ids = []
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        row_id = int(json["id"])
+        archived_ids.append(row_id)
+        for row in store:
+            if row["id"] == row_id:
+                row["metadata"].update(json["metadata"])
+        return _mock_response(200, {"success": True})
+
+    pass1_calls = []
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, pass1_calls)
+    session.post.side_effect = fake_post
+
+    with (
+        patch.object(worker, "http_session", session),
+        patch.object(worker.time, "time", return_value=t1),
+    ):
+        assert worker.prune_status_notes(state_path=state_path) == 0
+
+    assert archived_ids == []
+    saved_after_pass1 = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved_after_pass1["sources"]["codex-hook"]["last_pruned_id"] == 10
+
+    # Advance clock by 6 days so id=11 (originally 2 days old) is now 8 days old (> MIN_AGE_SECONDS).
+    t2 = t1 + 6 * 86400
+    pass2_calls = []
+    session.get.side_effect = _fake_memorex_get(store, pass2_calls)
+
+    with (
+        patch.object(worker, "http_session", session),
+        patch.object(worker.time, "time", return_value=t2),
+    ):
+        assert worker.prune_status_notes(state_path=state_path) == 1
+
+    assert archived_ids == [11]
+    saved_after_pass2 = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved_after_pass2["sources"]["codex-hook"]["last_pruned_id"] == 12
+    # id=10 was at the watermark and must not have been re-fetched in the batch call on Pass 2.
+    batch_calls = [params["ids"] for params in pass2_calls if "ids" in params]
+    assert batch_calls == ["12,11"]
+
+
+def test_prune_failed_archive_retries_on_next_pass_without_advancing_past_failed_id(tmp_path):
+    state_path = tmp_path / "prune-state.json"
+    old = str(time.time() - 30 * 86400)
+    store = [
+        note("Outcome: Kept because of policy.", id=1, source="codex-hook", created_at=old),
+        note(STATUS_NOTE, id=2, source="codex-hook", created_at=old),
+        note(STATUS_NOTE, id=3, source="codex-hook", created_at=old),
+    ]
+    fail_id_2 = True
+    archived_ids = []
+
+    def fake_post(url, json=None, headers=None, timeout=30):
+        row_id = int(json["id"])
+        if row_id == 2 and fail_id_2:
+            return _mock_response(503, {"detail": "temporary outage"})
+        archived_ids.append(row_id)
+        for row in store:
+            if row["id"] == row_id:
+                row["metadata"].update(json["metadata"])
+        return _mock_response(200, {"success": True})
+
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, [])
+    session.post.side_effect = fake_post
+
+    with patch.object(worker, "http_session", session):
+        assert worker.prune_status_notes(state_path=state_path) == 1
+
+    assert archived_ids == [3]
+    saved_after_pass1 = json.loads(state_path.read_text(encoding="utf-8"))
+    # Watermark may advance to id=1 (strictly below failed id=2), never past id=2.
+    assert saved_after_pass1["sources"]["codex-hook"]["last_pruned_id"] == 1
+
+    fail_id_2 = False
+    pass2_calls = []
+    session.get.side_effect = _fake_memorex_get(store, pass2_calls)
+    with patch.object(worker, "http_session", session):
+        assert worker.prune_status_notes(state_path=state_path) == 1
+
+    assert archived_ids == [3, 2]
+    saved_after_pass2 = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved_after_pass2["sources"]["codex-hook"]["last_pruned_id"] == 2
+
+
+def test_prune_worker_restart_preserves_watermarks_from_state_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "MEMORY_PAGE_SIZE", 2)
+    state_path = tmp_path / "prune-state.json"
+    old = str(time.time() - 30 * 86400)
+    kept_body = "Outcome: Merged PR 10 because of a production policy."
+    store = [
+        note(kept_body, id=1, source="codex-hook", created_at=old),
+        note(kept_body, id=2, source="codex-hook", created_at=old),
+        note(kept_body, id=3, source="codex-hook", created_at=old),
+        note(kept_body, id=4, source="codex-hook", created_at=old),
+        note(kept_body, id=10, source="claude-hook", created_at=old),
+    ]
+
+    # Pre-populate persisted state as if written before a worker restart.
+    state_path.write_text(
+        json.dumps(
+            {
+                "rule_version": str(prune_notes.RULE_VERSION),
+                "sources": {
+                    "codex-hook": {"last_pruned_id": 4},
+                    "claude-hook": {"last_pruned_id": 10},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Add one newly aged status note above codex-hook's watermark.
+    store.append(note(STATUS_NOTE, id=5, source="codex-hook", created_at=old))
+
+    get_calls = []
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, get_calls)
+    session.post.return_value = _mock_response(200, {"success": True})
+
+    with patch.object(worker, "http_session", session):
+        assert worker.prune_status_notes(state_path=state_path) == 1
+
+    # Stopped at boundary page without fetching pages 2..3 for codex-hook.
+    codex_list_calls = [p for p in get_calls if "ids" not in p and p.get("source") == "codex-hook"]
+    assert len(codex_list_calls) == 1
+    batch_calls = [p for p in get_calls if "ids" in p]
+    assert [p["ids"] for p in batch_calls] == ["5"]
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["sources"]["codex-hook"]["last_pruned_id"] == 5
+    assert saved["sources"]["claude-hook"]["last_pruned_id"] == 10
+
+
+def test_prune_rule_version_change_resets_watermarks_and_rescans_once(tmp_path, monkeypatch):
+    state_path = tmp_path / "prune-state.json"
+    old = str(time.time() - 30 * 86400)
+    kept_body = "Outcome: Merged PR 55 because of a convention."
+    store = [note(kept_body, id=i, source="codex-hook", created_at=old) for i in range(1, 6)]
+
+    # Seed state with an older rule_version and watermark already at 5.
+    state_path.write_text(
+        json.dumps(
+            {
+                "rule_version": "0",
+                "sources": {"codex-hook": {"last_pruned_id": 5}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pass1_calls = []
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, pass1_calls)
+    session.post.return_value = _mock_response(200, {"success": True})
+
+    with patch.object(worker, "http_session", session):
+        assert worker.prune_status_notes(state_path=state_path) == 0
+
+    # Full rescan happened on Pass 1 because rule_version changed.
+    assert [p["ids"] for p in pass1_calls if "ids" in p] == ["5,4,3,2,1"]
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["rule_version"] == str(prune_notes.RULE_VERSION)
+    assert saved["sources"]["codex-hook"]["last_pruned_id"] == 5
+
+    # Pass 2 with same rule_version skips historical notes.
+    pass2_calls = []
+    session.get.side_effect = _fake_memorex_get(store, pass2_calls)
+    with patch.object(worker, "http_session", session):
+        assert worker.prune_status_notes(state_path=state_path) == 0
+    assert [p for p in pass2_calls if "ids" in p] == []
+
+    # Bumping RULE_VERSION triggers another one-time full rescan.
+    monkeypatch.setattr(prune_notes, "RULE_VERSION", "2")
+    pass3_calls = []
+    session.get.side_effect = _fake_memorex_get(store, pass3_calls)
+    with patch.object(worker, "http_session", session):
+        assert worker.prune_status_notes(state_path=state_path) == 0
+    assert [p["ids"] for p in pass3_calls if "ids" in p] == ["5,4,3,2,1"]
+    assert json.loads(state_path.read_text(encoding="utf-8"))["rule_version"] == "2"
+
+
+def test_prune_handles_missing_corrupt_and_unwritable_state_gracefully(tmp_path, caplog):
+    old = str(time.time() - 30 * 86400)
+    store = [note(STATUS_NOTE, id=1, source="codex-hook", created_at=old)]
+
+    # 1. Corrupt JSON file falls back to full scan and rebuilds state.
+    corrupt_path = tmp_path / "corrupt-state.json"
+    corrupt_path.write_text("{not valid json", encoding="utf-8")
+
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, [])
+    session.post.return_value = _mock_response(200, {"success": True})
+
+    with (
+        patch.object(worker, "http_session", session),
+        caplog.at_level(logging.WARNING, logger=worker.logger.name),
+    ):
+        assert worker.prune_status_notes(state_path=corrupt_path) == 1
+
+    assert any("Could not load prune state" in rec.getMessage() for rec in caplog.records)
+    rebuilt = json.loads(corrupt_path.read_text(encoding="utf-8"))
+    assert rebuilt["sources"]["codex-hook"]["last_pruned_id"] == 1
+
+    # 2. Unwritable path (target is an existing directory) logs warning without crashing.
+    caplog.clear()
+    unwritable_dir = tmp_path / "dir-as-file"
+    unwritable_dir.mkdir()
+    with (
+        patch.object(worker, "http_session", session),
+        caplog.at_level(logging.WARNING, logger=worker.logger.name),
+    ):
+        assert worker.prune_status_notes(state_path=unwritable_dir) == 1
+
+    assert any("Could not save prune state" in rec.getMessage() for rec in caplog.records)
+    assert not os.path.exists(f"{unwritable_dir}.tmp")
+
+
+def test_prune_does_not_advance_watermark_when_page_cap_is_hit(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "MEMORY_PAGE_SIZE", 2)
+    monkeypatch.setattr(worker, "MAX_MEMORY_PAGES", 1)
+    state_path = tmp_path / "prune-state.json"
+    old = str(time.time() - 30 * 86400)
+    kept_body = "Outcome: Kept because of policy."
+    # 3 notes with page size 2 and page cap 1 leaves id=1 unscanned on page 2.
+    store = [note(kept_body, id=i, source="codex-hook", created_at=old) for i in range(1, 4)]
+
+    session = MagicMock()
+    session.get.side_effect = _fake_memorex_get(store, [])
+    session.post.return_value = _mock_response(200, {"success": True})
+
+    with patch.object(worker, "http_session", session):
+        assert worker.prune_status_notes(state_path=state_path) == 0
+
+    assert not state_path.exists()
+

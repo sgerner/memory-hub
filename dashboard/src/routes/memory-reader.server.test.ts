@@ -2,6 +2,19 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { createServer, type ViteDevServer } from 'vite';
 
+type LayoutLoadFn = (event: {
+	params: { category: string; id: string };
+	request?: Request;
+}) => Promise<Record<string, unknown>>;
+
+type PageLoadFn = (event: {
+	params: { category: string; id: string };
+	url: URL;
+	request?: Request;
+	isDataRequest?: boolean;
+	parent: () => Promise<Record<string, unknown>>;
+}) => Promise<Record<string, unknown>>;
+
 type LoadFn = (event: {
 	params: { category: string; id: string };
 	url: URL;
@@ -13,8 +26,10 @@ type ActionFn = (event: {
 	request: Request;
 }) => Promise<Record<string, unknown>>;
 
-describe('memory reader route +page.server.ts load', () => {
+describe('memory reader route +layout.server.ts and +page.server.ts load', () => {
 	let vite: ViteDevServer;
+	let layoutLoad: LayoutLoadFn;
+	let pageLoad: PageLoadFn;
 	let load: LoadFn;
 	let actions: Record<'archive' | 'forget' | 'restore' | 'supersede', ActionFn>;
 	const priorSources = process.env.MEMORY_ORIGINAL_CATEGORIES;
@@ -32,12 +47,27 @@ describe('memory reader route +page.server.ts load', () => {
 			appType: 'custom',
 			logLevel: 'silent'
 		});
-		const mod = (await vite.ssrLoadModule('/src/routes/memories/[category]/[id]/+page.server.ts')) as {
-			load: LoadFn;
+		const layoutMod = (await vite.ssrLoadModule('/src/routes/memories/[category]/[id]/+layout.server.ts')) as {
+			load: LayoutLoadFn;
+		};
+		const pageMod = (await vite.ssrLoadModule('/src/routes/memories/[category]/[id]/+page.server.ts')) as {
+			load: PageLoadFn;
 			actions: Record<'archive' | 'forget' | 'restore' | 'supersede', ActionFn>;
 		};
-		load = mod.load;
-		actions = mod.actions;
+		layoutLoad = layoutMod.load;
+		pageLoad = pageMod.load;
+		load = async ({ params, url, request }) => {
+			const layoutData = await layoutLoad({ params, request });
+			const pageData = await pageLoad({
+				params,
+				url,
+				request,
+				isDataRequest: false,
+				parent: async () => layoutData
+			});
+			return { ...layoutData, ...pageData };
+		};
+		actions = pageMod.actions;
 	});
 
 	after(async () => {
@@ -634,5 +664,72 @@ describe('memory reader route +page.server.ts load', () => {
 		assert.equal(relatedResult.relatedUnavailable, false);
 		assert.equal(relatedResult.related?.relatedTo[0].document, 'Archived outgoing preview.');
 		assert.equal(relatedResult.related?.referencedBy[0].document, 'Superseded incoming backlink.');
+	});
+
+	it('isolates +layout.server.ts from query params and skips parent() on client-side data navigations', async () => {
+		const requested: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			requested.push(urlStr);
+			if (urlStr.includes('/thread')) {
+				return json({ total: 20, partial: false, messages: [] });
+			}
+			if (urlStr.includes('/related')) {
+				return json({ related_to: [], referenced_by: [], truncated: false });
+			}
+			if (urlStr.includes('/attachments')) {
+				return json({ attachments: [{ index: 0, name: 'file.txt', size: 5 }] });
+			}
+			if (urlStr.endsWith('/v1/memories/emails/e-prev')) {
+				return json({ category: 'emails', id: 'e-prev', document: 'Old body', metadata: { lifecycle_status: 'archived' } });
+			}
+			return json({
+				category: 'emails',
+				id: 'e-nav',
+				document: 'Current body',
+				metadata: { subject: 'Nav test', lifecycle_status: 'active', supersedes_id: 'e-prev', supersedes_category: 'emails' }
+			});
+		}) as typeof fetch;
+
+		// +layout.server.ts operates without any `url` argument at all.
+		const layoutData = await layoutLoad({ params: { category: 'emails', id: 'e-nav' } });
+		assert.equal(layoutData.title, 'Nav test');
+		assert.ok(requested.includes('http://gateway.test/v1/memories/emails/e-nav'));
+		assert.ok(requested.includes('http://gateway.test/v1/memories/emails/e-nav/attachments'));
+		assert.equal(requested.some((u) => u.includes('/thread') || u.includes('/related')), false);
+
+		// Client-side data navigation (?thread_offset=10&include_inactive=true) must NOT invoke parent().
+		requested.length = 0;
+		let parentCalls = 0;
+		const navData = await pageLoad({
+			params: { category: 'emails', id: 'e-nav' },
+			url: new URL('http://localhost/memories/emails/e-nav?thread_offset=10&include_inactive=true'),
+			isDataRequest: true,
+			parent: async () => {
+				parentCalls += 1;
+				return layoutData;
+			}
+		});
+		assert.equal(parentCalls, 0, '+page.server.ts must not call parent() on query-only data navigations');
+		assert.equal(navData.includeInactiveRelated, true);
+		assert.deepEqual(requested.sort(), [
+			'http://gateway.test/v1/memories/emails/e-nav/related?include_inactive=true',
+			'http://gateway.test/v1/memories/emails/e-nav/thread?limit=10&offset=10'
+		]);
+
+		// Opt-in ?compare=previous invokes parent() lazily to compute diff.
+		requested.length = 0;
+		const compareData = await pageLoad({
+			params: { category: 'emails', id: 'e-nav' },
+			url: new URL('http://localhost/memories/emails/e-nav?compare=previous'),
+			isDataRequest: true,
+			parent: async () => {
+				parentCalls += 1;
+				return layoutData;
+			}
+		});
+		assert.equal(parentCalls, 1, '?compare=previous should resolve parent() lazily');
+		assert.equal(compareData.comparePrevious, true);
+		assert.ok(requested.includes('http://gateway.test/v1/memories/emails/e-prev'));
 	});
 });
