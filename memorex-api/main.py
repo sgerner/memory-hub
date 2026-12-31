@@ -191,6 +191,14 @@ INTERNAL_METADATA_KEYS = [
     "embedding_attempts",
     "embedding_error",
 ]
+SUPERSESSION_LINK_METADATA_KEYS = frozenset(
+    {
+        "supersedes_id",
+        "supersedes_category",
+        "superseded_by_id",
+        "superseded_by_category",
+    }
+)
 EMBEDDING_QUEUE_INDEX_PREDICATE_SQL = (
     "(embedding IS NULL OR embedding_status IS NULL OR LOWER(embedding_status) <> 'done')"
 )
@@ -6160,12 +6168,35 @@ def _blocked_superseded_mutation(
     return None
 
 
+def _blocked_supersession_link_keys(metadata: Optional[Dict[str, Any]]) -> list[str]:
+    blocked: set[str] = set()
+    for key in metadata or {}:
+        safe_key = safe_metadata_key(key)
+        if safe_key in SUPERSESSION_LINK_METADATA_KEYS:
+            blocked.add(safe_key)
+            continue
+        punct_normalized = re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
+        if punct_normalized in SUPERSESSION_LINK_METADATA_KEYS:
+            blocked.add(punct_normalized)
+    return sorted(blocked)
+
+
 @app.post("/update")
 @app.post("/cascade-update")
 def update(data: MemoryUpdate, token: str = Depends(verify_token)):
     try:
         table_name = table_for(data.category)
         memory_id = parse_memory_id(data.id)
+        blocked_link_keys = _blocked_supersession_link_keys(data.metadata)
+        if blocked_link_keys:
+            keys_list = ", ".join(blocked_link_keys)
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Supersession link metadata cannot be modified directly via /update ({keys_list}); "
+                    "use /supersede or /delete instead."
+                ),
+            )
         with get_db_connection() as conn:
             with schema_cache_lock:
                 known_table = table_name in schema_cache
