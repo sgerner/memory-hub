@@ -7,6 +7,20 @@ export const MAIL_HISTORY_LIMIT = 20;
 
 export type MailFlagName = 'seen' | 'flagged';
 
+export type MailMessageDelta =
+	| {
+			kind: 'remove';
+			account: string;
+			memory_id: string;
+	  }
+	| {
+			kind: 'flag';
+			account: string;
+			memory_id: string;
+			flag: MailFlagName;
+			enabled: boolean;
+	  };
+
 export type MailMessage = {
 	memory_id: string | null;
 	uid: number | null;
@@ -126,6 +140,60 @@ export function isDraftsFolder(folder: unknown): boolean {
 	);
 }
 
+export function isAllMailFolder(folder: unknown): boolean {
+	const normalized = clean(folder, 200).toLowerCase();
+	return (
+		normalized === 'all mail' ||
+		normalized.endsWith('/all mail') ||
+		normalized.endsWith('.all mail')
+	);
+}
+
+export function isArchiveFolder(folder: unknown): boolean {
+	const normalized = clean(folder, 200).toLowerCase();
+	return (
+		normalized === 'archive' ||
+		normalized === 'archives' ||
+		normalized.endsWith('/archive') ||
+		normalized.endsWith('.archive') ||
+		normalized.endsWith('/archives') ||
+		normalized.endsWith('.archives') ||
+		isAllMailFolder(normalized)
+	);
+}
+
+export function isSameMailFolder(a: unknown, b: unknown): boolean {
+	const left = clean(a, 200).toLowerCase();
+	const right = clean(b, 200).toLowerCase();
+	return Boolean(left && right && left === right);
+}
+
+export function applyMailMessageDeltas(
+	messages: MailMessage[],
+	deltas: MailMessageDelta[],
+	account: string | null
+): MailMessage[] {
+	if (!deltas.length) return messages;
+	let current = messages;
+	for (const delta of deltas) {
+		if (account && delta.account && delta.account !== account) continue;
+		if (delta.kind === 'remove') {
+			current = current.filter((message) => message.memory_id !== delta.memory_id);
+		} else if (delta.kind === 'flag') {
+			current = current.map((message) => {
+				if (message.memory_id !== delta.memory_id) return message;
+				const nextFlags = delta.enabled
+					? message.flags.includes(delta.flag)
+						? message.flags
+						: [...message.flags, delta.flag]
+					: message.flags.filter((f) => f !== delta.flag);
+				return { ...message, flags: nextFlags };
+			});
+		}
+	}
+	return current;
+}
+
 export function normalizeFlag(flag: unknown): string {
 	return asString(flag).trim().toLowerCase().replace(/^\\+/, '');
 }
@@ -214,13 +282,26 @@ export function normalizeHistoryEntry(raw: unknown): MailHistoryAction | null {
 	return normalizeHistory([raw])[0] ?? null;
 }
 
+const TRIAGE_HISTORY_ACTIONS = new Set(['archive', 'move', 'flag']);
+
 export function prependHistoryAction(
 	history: MailHistoryAction[],
 	entry: MailHistoryAction | null | undefined,
 	limit = MAIL_HISTORY_LIMIT
 ): MailHistoryAction[] {
 	if (!entry || !entry.action_id) return history.slice(0, limit);
-	const deduped = history.filter((item) => item.action_id !== entry.action_id);
+	const supersedesTarget =
+		TRIAGE_HISTORY_ACTIONS.has(entry.action) && Boolean(entry.account) && Boolean(entry.memory_id);
+	const deduped = history
+		.filter((item) => item.action_id !== entry.action_id)
+		.map((item) =>
+			supersedesTarget &&
+			item.undoable &&
+			item.account === entry.account &&
+			item.memory_id === entry.memory_id
+				? { ...item, undoable: false }
+				: item
+		);
 	return [entry, ...deduped].slice(0, limit);
 }
 

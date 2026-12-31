@@ -269,4 +269,111 @@ describe('loadCatalog', () => {
 			Date.now = originalDateNow;
 		}
 	});
+
+	it('invalidates memoized provider and model lists when loadCatalog refreshes with a new Catalog object', async () => {
+		const beforeRefresh = await loadCatalog();
+		assert.deepEqual(listProviders(beforeRefresh), [{ id: 'openai', name: 'OpenAI Refreshed' }]);
+		assert.deepEqual(
+			listModels(beforeRefresh, 'openai').map((entry) => entry.id),
+			['latest']
+		);
+
+		const nextExpiredNow = originalDateNow() + 2 * 24 * 60 * 60 * 1000 + 5_000;
+		Date.now = () => nextExpiredNow;
+		const updatedCatalog = {
+			openai: {
+				name: 'OpenAI v2',
+				npm: '@ai-sdk/openai',
+				models: {
+					older: { ...text, release_date: '2025-05-01' },
+					newest: { ...text, release_date: '2026-06-01' }
+				}
+			},
+			anthropic: {
+				name: 'Anthropic',
+				npm: '@ai-sdk/anthropic',
+				models: { claude: text }
+			}
+		};
+		globalThis.fetch = (async () => Response.json(updatedCatalog)) as typeof fetch;
+
+		try {
+			const afterRefresh = await loadCatalog();
+			assert.notEqual(afterRefresh, beforeRefresh);
+			assert.deepEqual(listProviders(afterRefresh), [
+				{ id: 'anthropic', name: 'Anthropic' },
+				{ id: 'openai', name: 'OpenAI v2' }
+			]);
+			assert.deepEqual(
+				listModels(afterRefresh, 'openai').map((entry) => entry.id),
+				['newest', 'older']
+			);
+			assert.deepEqual(
+				listModels(afterRefresh, 'anthropic').map((entry) => entry.id),
+				['claude']
+			);
+		} finally {
+			globalThis.fetch = originalFetch;
+			Date.now = originalDateNow;
+		}
+	});
+});
+
+describe('catalog lookup memoization', () => {
+	it('reuses memoized provider and model lists without re-scanning on repeated calls', () => {
+		let modelReads = 0;
+		const trackedCatalog = {
+			openai: {
+				name: 'OpenAI',
+				npm: '@ai-sdk/openai',
+				get models() {
+					modelReads += 1;
+					return {
+						old: { ...text, release_date: '2025-01-01' },
+						new: { ...text, release_date: '2026-01-01' }
+					};
+				}
+			}
+		};
+
+		const providersFirst = listProviders(trackedCatalog);
+		assert.equal(modelReads, 1);
+		const providersSecond = listProviders(trackedCatalog);
+		assert.equal(modelReads, 1, 'Repeated listProviders call should hit WeakMap cache');
+		assert.deepEqual(providersSecond, providersFirst);
+
+		const modelsFirst = listModels(trackedCatalog, 'openai');
+		assert.equal(modelReads, 2);
+		const modelsSecond = listModels(trackedCatalog, 'openai');
+		assert.equal(modelReads, 2, 'Repeated listModels call should hit WeakMap cache');
+		assert.deepEqual(modelsSecond, modelsFirst);
+		assert.deepEqual(
+			modelsSecond.map((entry) => entry.id),
+			['new', 'old']
+		);
+	});
+
+	it('returns fresh array copies so caller mutations do not corrupt cached lookups', () => {
+		const providersFirst = listProviders(catalog);
+		providersFirst.push({ id: 'mutated', name: 'Mutated' });
+		providersFirst.reverse();
+
+		const providersSecond = listProviders(catalog);
+		assert.notEqual(providersSecond, providersFirst);
+		assert.deepEqual(
+			providersSecond.map((entry) => entry.id),
+			['groq', 'mixed', 'openai']
+		);
+
+		const modelsFirst = listModels(catalog, 'openai');
+		modelsFirst.pop();
+		modelsFirst.push({ id: 'mutated', name: 'Mutated', input_cost: 0, output_cost: 0 });
+
+		const modelsSecond = listModels(catalog, 'openai');
+		assert.notEqual(modelsSecond, modelsFirst);
+		assert.deepEqual(
+			modelsSecond.map((entry) => entry.id),
+			['new', 'old']
+		);
+	});
 });

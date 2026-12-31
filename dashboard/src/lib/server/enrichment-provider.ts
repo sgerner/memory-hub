@@ -146,24 +146,58 @@ export async function loadCatalog(): Promise<Catalog> {
 	return catalogInFlight;
 }
 
-export function listProviders(catalog: Catalog) {
-	return Object.entries(catalog)
-		.filter(([id, provider]) => usableModels(id, provider).length > 0)
-		.map(([id, provider]) => ({ id, name: provider.name ?? id }))
-		.sort((left, right) => left.name.localeCompare(right.name));
+type ProviderEntry = { id: string; name: string };
+type ModelEntry = {
+	id: string;
+	name: string;
+	input_cost: number | null;
+	output_cost: number | null;
+};
+
+type CatalogDerivedCache = {
+	providers?: readonly ProviderEntry[];
+	models: Map<string, readonly ModelEntry[]>;
+};
+
+const catalogDerivedCache = new WeakMap<Catalog, CatalogDerivedCache>();
+
+function getCatalogCache(catalog: Catalog): CatalogDerivedCache {
+	let entry = catalogDerivedCache.get(catalog);
+	if (!entry) {
+		entry = { models: new Map() };
+		catalogDerivedCache.set(catalog, entry);
+	}
+	return entry;
 }
 
-export function listModels(catalog: Catalog, providerId: string) {
+export function listProviders(catalog: Catalog): ProviderEntry[] {
+	const cache = getCatalogCache(catalog);
+	if (!cache.providers) {
+		cache.providers = Object.entries(catalog)
+			.filter(([id, provider]) => usableModels(id, provider).length > 0)
+			.map(([id, provider]) => ({ id, name: provider.name ?? id }))
+			.sort((left, right) => left.name.localeCompare(right.name));
+	}
+	return cache.providers.slice();
+}
+
+export function listModels(catalog: Catalog, providerId: string): ModelEntry[] {
 	const provider = Object.hasOwn(catalog, providerId) ? catalog[providerId] : undefined;
 	if (!provider) return [];
-	return usableModels(providerId, provider)
-		.sort(([, left], [, right]) => (right.release_date ?? '').localeCompare(left.release_date ?? ''))
-		.map(([id, model]) => ({
-			id,
-			name: model.name ?? id,
-			input_cost: model.cost?.input ?? null,
-			output_cost: model.cost?.output ?? null
-		}));
+	const cache = getCatalogCache(catalog);
+	let models = cache.models.get(providerId);
+	if (!models) {
+		models = usableModels(providerId, provider)
+			.sort(([, left], [, right]) => (right.release_date ?? '').localeCompare(left.release_date ?? ''))
+			.map(([id, model]) => ({
+				id,
+				name: model.name ?? id,
+				input_cost: model.cost?.input ?? null,
+				output_cost: model.cost?.output ?? null
+			}));
+		cache.models.set(providerId, models);
+	}
+	return models.slice();
 }
 
 export async function loadConnection(): Promise<Connection> {

@@ -60,7 +60,7 @@
 	});
 	const sections = [['open','Open'], ['all','All updates'], ['watches','Watches'], ['coverage','Coverage']];
 	const heading = $derived(today ? 'Needs attention' : detail ? 'Review update' : data.section === 'all' ? 'All updates' : 'Open updates');
-	const link = 'inline-flex min-h-10 items-center gap-1 text-sm font-medium text-primary-300 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400';
+	const link = 'inline-flex min-h-10 items-center gap-1 text-sm font-medium text-primary-300 underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400';
 
 	function status(feed?: CoverageStatus) {
 		if (!feed) return 'Unknown';
@@ -128,13 +128,16 @@
 						<a class={link} href={outcomeUrl}>View outcomes <Icon name="arrow" size={16} /></a>
 					</div>
 				{:else if !detail && feeds.length}
-					<form method="GET" class="flex flex-wrap items-center gap-2">
+					<form method="GET" class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
 						<input type="hidden" name="view" value="Outcomes" />
 						<input type="hidden" name="section" value={data.section} />
-						<select class="select w-auto text-sm" name="feed" aria-label="Filter by feed" value={data.feed}>
-							<option value="">All feeds</option>
-							{#each feeds as feed}<option value={feed.feed}>{feed.feed}</option>{/each}
-						</select>
+						<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
+							<label for="outcomes-feed" class="text-xs whitespace-nowrap text-surface-300">Feed</label>
+							<select id="outcomes-feed" class="select min-h-10 w-full min-w-0 text-sm sm:w-auto" name="feed" value={data.feed}>
+								<option value="">All feeds</option>
+								{#each feeds as feed}<option value={feed.feed}>{feed.feed}</option>{/each}
+							</select>
+						</div>
 						<button class="btn preset-tonal min-h-10 text-sm">Filter</button>
 					</form>
 				{/if}

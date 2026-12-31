@@ -494,3 +494,28 @@ def test_custom_categories_are_treated_like_notes(db):
     assert renewal["evidence"] == ["notes:3"] and renewal["due_date"] == "2026-12-30"
     experiment, = collect(db, categories=("notes",))["opportunities"]["items"]
     assert experiment["evidence"] == ["notes:2", "notes:1"]
+
+
+def test_collect_uses_injected_columns_cache_without_pg_attribute_queries(db):
+    queries = []
+    column_lookups = []
+
+    def sql(query):
+        queries.append(query)
+        assert "pg_attribute" not in query
+        return []
+
+    def columns(category):
+        column_lookups.append(category)
+        return {"id", "document", "mtime", "created_at", "title", "lifecycle_status"}
+
+    signals.collect(
+        db.parents[1],
+        [watch(scope="obsidian"), watch(scope="code")],
+        now=NOW,
+        sql=sql,
+        columns=columns,
+    )
+    assert column_lookups == ["obsidian", "code"]
+    assert len(queries) == 2
+    assert not any("pg_attribute" in q for q in queries)

@@ -166,3 +166,33 @@ END:VCALENDAR"""
     assert "Rescheduled" in moved["prepared"] and "09:00 MST" in moved["title"]
     assert "Weekly" in series["prepared"] and "10:00 MST" in series["title"]
     assert collect(tmp_path, now=NOW + timedelta(days=7))["items"] == []
+
+
+def test_mail_fallback_uses_injected_columns_cache_without_pg_attribute(tmp_path):
+    queries = []
+    column_lookups = []
+
+    def sql(query):
+        queries.append(query)
+        assert "pg_attribute" not in query
+        return [
+            json.dumps(
+                [
+                    11,
+                    json.dumps(
+                        dict(uid="one", dtstart="20261102T170000Z", summary="Meet")
+                    ),
+                ]
+            )
+        ]
+
+    def columns(category):
+        column_lookups.append(category)
+        return {"calendar_invite", "lifecycle_status"}
+
+    result = collect(tmp_path, now=NOW, sql=sql, columns=columns)
+    assert result["state"] == "ok"
+    assert len(result["items"]) == 1
+    assert column_lookups == ["emails"]
+    assert len(queries) == 1
+    assert "lifecycle_status='active'" in queries[0]

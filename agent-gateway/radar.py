@@ -352,6 +352,7 @@ _DATE = re.compile(
     r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|today|tomorrow|tonight|eod|"
     r"end of (?:the )?day|(?:next |this )?(?:" + "|".join(_WEEKDAYS) + r"))\b", re.I,
 )
+_TRAILING_DATE_PREP = re.compile(r"\b(?:by|on|before|due)\s*$", re.I)
 
 
 def _due_date(sentence, timestamp):
@@ -471,7 +472,15 @@ def _intent(sentence, context):
 
 
 def _without_date(action):
-    return re.sub(r"\b(?:by|on|before|due)\s*$", "", _DATE.sub("", action), flags=re.I).strip(" ,.")
+    return _TRAILING_DATE_PREP.sub("", _DATE.sub("", action)).strip(" ,.")
+
+
+def _action_key(intent):
+    return (
+        intent["direction"],
+        intent["_counterparty"],
+        _without_date(intent["_action"]).casefold(),
+    )
 
 
 def _match_amendment(records, sentence):
@@ -539,6 +548,7 @@ def _scan_scoped(db, actor, now, source, scope, context, candidates, subscriptio
             (category, source_id, scope),
         )}
     added = extracted = evidence_added = 0
+    by_action = None
     for kind, sentence in candidates:
         if kind in ("cancelled", "completed", "updated"):
             participant = _counterparty(context)
@@ -564,16 +574,27 @@ def _scan_scoped(db, actor, now, source, scope, context, candidates, subscriptio
                 intent["next_step"] = _next_step(
                     intent["_action"], intent["direction"] == "waiting", intent["owner"]
                 )
+                if by_action is not None:
+                    old_key = _action_key(record["intent"])
+                    new_key = _action_key(intent)
+                    if new_key != old_key:
+                        bucket = by_action.get(old_key)
+                        if bucket:
+                            remaining = [r for r in bucket if r is not record]
+                            if remaining:
+                                by_action[old_key] = remaining
+                            else:
+                                del by_action[old_key]
+                        by_action.setdefault(new_key, []).append(record)
         else:
             intent = _intent(sentence, context)
             title = sentence
-            action = _without_date(intent["_action"]).casefold()
-            matches = [
-                r for r in records
-                if r["intent"]["direction"] == intent["direction"]
-                and r["intent"]["_counterparty"] == intent["_counterparty"]
-                and _without_date(r["intent"]["_action"]).casefold() == action
-            ]
+            if by_action is None:
+                by_action = {}
+                for r in records:
+                    by_action.setdefault(_action_key(r["intent"]), []).append(r)
+            key = _action_key(intent)
+            matches = by_action.get(key, ())
             record = matches[0] if len(matches) == 1 else None
             if record:
                 withdrawn.discard(record["id"])
@@ -594,6 +615,7 @@ def _scan_scoped(db, actor, now, source, scope, context, candidates, subscriptio
                 )
                 record = dict(id=item_id)
                 records.append(record)
+                by_action.setdefault(key, []).append(record)
                 added += 1
         # Distinguish source time from a scan-time fallback without changing public revisions.
         intent["_dated"] = context["_dated"]

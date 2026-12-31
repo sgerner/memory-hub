@@ -104,13 +104,14 @@ globalThis.fetch = async (input, init) => {
 	const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 	if (url === 'http://personal-hub:3122/tools/outcomes') {
 		const body = JSON.parse(init.body);
+		const coverage = [
+			{ feed: 'routines', state: 'ok', checked: Math.floor(Date.now() / 1000), verified: Math.floor(Date.now() / 1000), reason: '', metrics: {} },
+			{ feed: 'accounting', state: 'ok', checked: Math.floor(Date.now() / 1000), verified: Math.floor(Date.now() / 1000), reason: '', metrics: {} },
+			{ feed: 'work', state: 'ok', checked: Math.floor(Date.now() / 1000), verified: Math.floor(Date.now() / 1000), reason: '', metrics: {} }
+		];
 		if (body.action === 'summary') {
 			return Response.json({
-				coverage: [
-					{ feed: 'routines', state: 'ok', checked: Math.floor(Date.now() / 1000), verified: Math.floor(Date.now() / 1000), reason: '', metrics: {} },
-					{ feed: 'accounting', state: 'ok', checked: Math.floor(Date.now() / 1000), verified: Math.floor(Date.now() / 1000), reason: '', metrics: {} },
-					{ feed: 'work', state: 'ok', checked: Math.floor(Date.now() / 1000), verified: Math.floor(Date.now() / 1000), reason: '', metrics: {} }
-				],
+				coverage,
 				events: { irrelevant: 1, snooze: 1, done: 1 },
 				days: 30,
 				counts: { ready: 4 }
@@ -118,7 +119,7 @@ globalThis.fetch = async (input, init) => {
 		}
 		if (body.action === 'list') {
 			const items = body.args?.all ? findings : findings.filter((f) => !f.disposition && f.quiet_until === 0);
-			return Response.json({ items, total: items.length });
+			return Response.json({ items, total: items.length, ...(body.args?.include_status ? { coverage } : {}) });
 		}
 		if (body.action === 'get') {
 			const item = findings.find((f) => f.id === body.args?.id);
@@ -175,6 +176,29 @@ test('Outcomes All updates and detail view render Reopen controls and flash mess
 		accept: 'text/html',
 		'content-type': 'application/x-www-form-urlencoded'
 	};
+
+	// 0. Open updates renders visible Feed label for #outcomes-feed without conflicting aria-label
+	const openRes = await fetch(`${baseUrl}/personal?view=Outcomes&section=open`, {
+		headers: { authorization: authHeader }
+	});
+	assert.equal(openRes.status, 200, serverLog());
+	const openHtml = await openRes.text();
+
+	const outcomesFeedLabel = openHtml.match(/<label\b[^>]*\bfor="outcomes-feed"[^>]*>\s*Feed\s*<\/label>/);
+	assert.ok(
+		outcomesFeedLabel,
+		'Outcomes view must render visible <label for="outcomes-feed">Feed</label>'
+	);
+	assert.ok(
+		!/\bsr-only\b/.test(outcomesFeedLabel[0]),
+		'Outcomes #outcomes-feed label must not be sr-only'
+	);
+	const outcomesFeedSelect = openHtml.match(/<select\b[^>]*\bid="outcomes-feed"[^>]*\bname="feed"[^>]*>/);
+	assert.ok(outcomesFeedSelect, 'Outcomes view must render <select id="outcomes-feed" name="feed">');
+	assert.ok(
+		!/\baria-label=/i.test(outcomesFeedSelect[0]),
+		'Outcomes #outcomes-feed select must omit aria-label so its accessible name matches the visible Feed label'
+	);
 
 	// 1. All updates renders Reopen on disposed & snoozed items, but not on open items
 	const allRes = await fetch(`${baseUrl}/personal?view=Outcomes&section=all`, {

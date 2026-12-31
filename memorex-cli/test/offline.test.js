@@ -1222,3 +1222,284 @@ test("discarding an in-flight item does not resurrect it as quarantined after th
   const status = (await handleOfflineCommand(["offline", "status"], config)).result;
   assert.deepEqual(status.quarantined, []);
 });
+
+test("requeue --confirm rejects an in-flight replay without duplicating delivery", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-inflight-requeue-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-inflight-requeue" };
+
+  process.env.MEMOREX_OFFLINE = "1";
+  const { id } = await createOfflineRequest(assert.fail)("/v1/memories", "POST", { content: "in-flight note" }, config);
+  delete process.env.MEMOREX_OFFLINE;
+
+  const dir = scopedQueueDir(root, config);
+  let sendCount = 0;
+  let releaseRequest;
+  const enteredRequest = new Promise((resolve) => {
+    releaseRequest = resolve;
+  });
+  let finishRequest;
+  const requestDone = new Promise((resolve) => {
+    finishRequest = resolve;
+  });
+
+  const replayPromise = handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => {
+    sendCount += 1;
+    releaseRequest();
+    await requestDone;
+    return { id: "mem-inflight", category: "agent" };
+  });
+
+  await enteredRequest;
+  const claimedDisk = JSON.parse(await readFile(path.join(dir, `${id}.claimed.json`), "utf8"));
+  assert.equal(claimedDisk.claim_pid, process.pid);
+  assert.ok(claimedDisk.claim_token);
+  assert.equal(claimedDisk.failed_at, undefined);
+
+  await assert.rejects(
+    handleOfflineCommand(["offline", "requeue", id, "--confirm"], config),
+    /in flight/,
+  );
+
+  // Still claimed, not queued
+  assert.deepEqual((await readdir(dir)).sort(), [`${id}.claimed.json`]);
+
+  finishRequest();
+  const replay = await replayPromise;
+  assert.equal(sendCount, 1);
+  assert.equal(replay.result.outcomes[0].status, "sent");
+  const status = (await handleOfflineCommand(["offline", "status"], config)).result;
+  assert.deepEqual(status, { queued: [], quarantined: [], completed: [id] });
+});
+
+test("failing replay after concurrent discard does not resurrect .claimed.json and respects claim_token ownership", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-discard-fail-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-discard-fail" };
+  const dir = scopedQueueDir(root, config);
+
+  // Case 1: discard during in-flight failing replay does not recreate .claimed.json
+  process.env.MEMOREX_OFFLINE = "1";
+  const { id } = await createOfflineRequest(assert.fail)("/v1/memories", "POST", { content: "discarded note" }, config);
+  delete process.env.MEMOREX_OFFLINE;
+
+  await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => {
+    await handleOfflineCommand(["offline", "discard", id], config);
+    throw new Error("network timeout");
+  });
+
+  assert.deepEqual(await readdir(dir), []);
+  const status = (await handleOfflineCommand(["offline", "status"], config)).result;
+  assert.deepEqual(status, { queued: [], quarantined: [], completed: [] });
+  await assert.rejects(handleOfflineCommand(["offline", "inspect", id], config), /not found/);
+
+  // Case 2: if .claimed.json is replaced with a different claim_token, failing replay does not overwrite it
+  process.env.MEMOREX_OFFLINE = "1";
+  const second = await createOfflineRequest(assert.fail)("/v1/memories", "POST", { content: "token mismatch note" }, config);
+  delete process.env.MEMOREX_OFFLINE;
+
+  const claimedPath = path.join(dir, `${second.id}.claimed.json`);
+  const replacementToken = randomUUID();
+  await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => {
+    const current = JSON.parse(await readFile(claimedPath, "utf8"));
+    await writeFile(
+      claimedPath,
+      JSON.stringify({ ...current, claim_token: replacementToken }, null, 2),
+      { mode: 0o600 },
+    );
+    throw new Error("stale attempt failure");
+  });
+
+  const onDisk = JSON.parse(await readFile(claimedPath, "utf8"));
+  assert.equal(onDisk.claim_token, replacementToken);
+  assert.equal(onDisk.failed_at, undefined);
+  assert.equal(onDisk.last_error, undefined);
+});
+
+test("post-send crash recovery reconciles .sent.json precedence across inspect, status, requeue, and replay", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-post-send-crash-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-post-send-crash" };
+  const dir = scopedQueueDir(root, config);
+
+  process.env.MEMOREX_OFFLINE = "1";
+  const { id } = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: "crashed after receipt", category: "agent", metadata: { project: "omega" } },
+    config,
+  );
+  delete process.env.MEMOREX_OFFLINE;
+
+  const originalQueued = JSON.parse(await readFile(path.join(dir, `${id}.queued.json`), "utf8"));
+  await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => ({
+    id: "mem-777",
+    category: "agent",
+  }));
+
+  // Simulate crash leaving .claimed.json alongside .sent.json
+  const claimedPath = path.join(dir, `${id}.claimed.json`);
+  await writeFile(
+    claimedPath,
+    JSON.stringify({ ...originalQueued, claimed_at: new Date().toISOString(), failed_at: new Date().toISOString() }, null, 2),
+    { mode: 0o600 },
+  );
+
+  const inspected = await handleOfflineCommand(["offline", "inspect", id], config);
+  assert.equal(inspected.result.state, "completed");
+  assert.equal(inspected.result.memory_id, "mem-777");
+
+  const status = (await handleOfflineCommand(["offline", "status"], config)).result;
+  assert.deepEqual(status, { queued: [], quarantined: [], completed: [id] });
+
+  const verboseStatus = (await handleOfflineCommand(["offline", "status", "--verbose"], config)).result;
+  assert.equal(verboseStatus.queued.length, 0);
+  assert.equal(verboseStatus.quarantined.length, 0);
+  assert.equal(verboseStatus.completed.length, 1);
+  assert.equal(verboseStatus.completed[0].id, id);
+
+  // Requeue rejects and cleans up stale .claimed.json
+  await assert.rejects(
+    handleOfflineCommand(["offline", "requeue", id, "--confirm"], config),
+    /already completed/,
+  );
+  assert.deepEqual(await readdir(dir), [`${id}.sent.json`]);
+
+  // Simulate stale .queued.json existing alongside .sent.json
+  await writeFile(path.join(dir, `${id}.queued.json`), JSON.stringify(originalQueued, null, 2), { mode: 0o600 });
+  const statusWithStaleQueued = (await handleOfflineCommand(["offline", "status"], config)).result;
+  assert.deepEqual(statusWithStaleQueued, { queued: [], quarantined: [], completed: [id] });
+
+  let sendCount = 0;
+  const replay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => {
+    sendCount += 1;
+    return { id: "duplicate" };
+  });
+  assert.equal(sendCount, 0);
+  assert.equal(replay.result.outcomes[0].status, "sent");
+  assert.equal(replay.result.outcomes[0].already_sent, true);
+  assert.deepEqual(await readdir(dir), [`${id}.sent.json`]);
+
+  // Simulate .sent.json appearing while request is in-flight (EEXIST in catch reconciles to sent)
+  process.env.MEMOREX_OFFLINE = "1";
+  const second = await createOfflineRequest(assert.fail)("/v1/memories", "POST", { content: "racing receipt" }, config);
+  delete process.env.MEMOREX_OFFLINE;
+  const secondSentPath = path.join(dir, `${second.id}.sent.json`);
+  const raceReplay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => {
+    await writeFile(
+      secondSentPath,
+      JSON.stringify({ id: second.id, completed_at: new Date().toISOString(), memory_id: "mem-raced" }, null, 2),
+      { mode: 0o600 },
+    );
+    return { id: "mem-raced" };
+  });
+  assert.equal(raceReplay.result.outcomes[0].status, "sent");
+  assert.equal(raceReplay.result.outcomes[0].already_sent, true);
+  assert.deepEqual((await readdir(dir)).sort(), [`${id}.sent.json`, `${second.id}.sent.json`].sort());
+});
+
+test("requeue recovers claims left by a dead PID (ESRCH) and rejects claims when process.kill returns EPERM", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-dead-pid-requeue-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-dead-pid" };
+  const dir = scopedQueueDir(root, config);
+
+  process.env.MEMOREX_OFFLINE = "1";
+  const { id } = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: "killed mid-replay", category: "agent", metadata: { project: "zeta" } },
+    config,
+  );
+  delete process.env.MEMOREX_OFFLINE;
+
+  // Spawn and await a short-lived child process to obtain a guaranteed dead PID (ESRCH)
+  const child = execFile(process.execPath, ["-e", ""]);
+  const deadPid = child.pid;
+  await new Promise((resolve) => child.once("exit", resolve));
+
+  const queuedPath = path.join(dir, `${id}.queued.json`);
+  const claimedPath = path.join(dir, `${id}.claimed.json`);
+  const queuedItem = JSON.parse(await readFile(queuedPath, "utf8"));
+  await rm(queuedPath);
+
+  // Write a claim without failed_at simulating SIGKILL after claiming
+  await writeFile(
+    claimedPath,
+    JSON.stringify({
+      ...queuedItem,
+      claimed_at: new Date().toISOString(),
+      claim_token: randomUUID(),
+      claim_pid: deadPid,
+    }, null, 2),
+    { mode: 0o600 },
+  );
+
+  // On EPERM from process.kill, treat PID as alive and reject requeue
+  const originalKill = process.kill;
+  process.kill = (pid, signal) => {
+    if (pid === deadPid && signal === 0) {
+      const err = new Error("operation not permitted");
+      err.code = "EPERM";
+      throw err;
+    }
+    return originalKill.call(process, pid, signal);
+  };
+  try {
+    await assert.rejects(
+      handleOfflineCommand(["offline", "requeue", id, "--confirm"], config),
+      /in flight/,
+    );
+  } finally {
+    process.kill = originalKill;
+  }
+
+  // With real process.kill returning ESRCH for deadPid, requeue succeeds and strips claim metadata
+  const requeued = await handleOfflineCommand(["offline", "requeue", id, "--confirm"], config);
+  assert.deepEqual(requeued.result, { requeued: id });
+  assert.deepEqual(await readdir(dir), [`${id}.queued.json`]);
+
+  const requeuedInfo = await stat(queuedPath);
+  assert.equal(requeuedInfo.mode & 0o777, 0o600);
+  const requeuedDisk = JSON.parse(await readFile(queuedPath, "utf8"));
+  assert.equal(requeuedDisk.claimed_at, undefined);
+  assert.equal(requeuedDisk.claim_token, undefined);
+  assert.equal(requeuedDisk.claim_pid, undefined);
+  assert.equal(requeuedDisk.last_error, undefined);
+  assert.equal(requeuedDisk.failed_at, undefined);
+  assert.ok(requeuedDisk.requeued_at);
+
+  const replay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => ({
+    id: "mem-recovered",
+    category: "agent",
+  }));
+  assert.equal(replay.result.outcomes[0].status, "sent");
+});

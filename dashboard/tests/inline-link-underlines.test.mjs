@@ -129,3 +129,129 @@ test('memories/[category]/[id]/+page.svelte applies persistent underline to clic
 		'Non-linked current revision #id must remain un-underlined'
 	);
 });
+
+test('mail/+page.svelte applies persistent underline to Review draft and View message history links without hover:underline or .anchor', async () => {
+	const source = await readFile(
+		path.join(dashboardDir, 'src', 'routes', 'mail', '+page.svelte'),
+		'utf8'
+	);
+
+	const reviewDraftMatch = source.match(/<a\b(?:(?!<a\b)[\s\S])*?>Review draft<\/a\s*>/);
+	assert.ok(reviewDraftMatch, 'Expected Review draft <a> element in mail/+page.svelte');
+	const reviewDraftClasses = classTokens(reviewDraftMatch[0]);
+	assert.ok(reviewDraftClasses.includes('underline'), 'Review draft link must include persistent underline class');
+	assert.ok(reviewDraftClasses.includes('underline-offset-4'), 'Review draft link must include underline-offset-4');
+	assert.ok(!reviewDraftClasses.includes('hover:underline'), 'Review draft link must not rely on hover:underline');
+	assert.ok(!reviewDraftClasses.includes('anchor'), 'Review draft link must not use .anchor');
+	assert.ok(reviewDraftClasses.includes('focus-visible:outline-2'), 'Review draft link must include focus-visible:outline-2');
+	assert.ok(
+		reviewDraftClasses.includes('focus-visible:outline-offset-2'),
+		'Review draft link must include focus-visible:outline-offset-2'
+	);
+	assert.ok(
+		reviewDraftClasses.includes('focus-visible:outline-primary-400'),
+		'Review draft link must include focus-visible:outline-primary-400'
+	);
+
+	const viewMessageMatch = source.match(/<a\b(?:(?!<a\b)[\s\S])*?>View message<\/a\s*>/);
+	assert.ok(viewMessageMatch, 'Expected View message <a> element in mail/+page.svelte');
+	const viewMessageClasses = classTokens(viewMessageMatch[0]);
+	assert.ok(viewMessageClasses.includes('underline'), 'View message link must include persistent underline class');
+	assert.ok(viewMessageClasses.includes('underline-offset-4'), 'View message link must include underline-offset-4');
+	assert.ok(!viewMessageClasses.includes('hover:underline'), 'View message link must not rely on hover:underline');
+	assert.ok(!viewMessageClasses.includes('anchor'), 'View message link must not use .anchor');
+	assert.ok(viewMessageClasses.includes('focus-visible:outline-2'), 'View message link must include focus-visible:outline-2');
+	assert.ok(
+		viewMessageClasses.includes('focus-visible:outline-offset-2'),
+		'View message link must include focus-visible:outline-offset-2'
+	);
+	assert.ok(
+		viewMessageClasses.includes('focus-visible:outline-primary-400'),
+		'View message link must include focus-visible:outline-primary-400'
+	);
+});
+
+test('personal/Outcomes.svelte link constant applies persistent underline and focus-visible outline offset without hover:underline or .anchor', async () => {
+	const source = await readFile(
+		path.join(dashboardDir, 'src', 'routes', 'personal', 'Outcomes.svelte'),
+		'utf8'
+	);
+
+	const linkConstMatch = source.match(/const\s+link\s*=\s*'([^']+)';/);
+	assert.ok(linkConstMatch, 'Expected shared link constant in personal/Outcomes.svelte');
+	const linkClasses = linkConstMatch[1].trim().split(/\s+/).filter(Boolean);
+	assert.ok(linkClasses.includes('underline'), 'Outcomes link constant must include persistent underline class');
+	assert.ok(linkClasses.includes('underline-offset-4'), 'Outcomes link constant must include underline-offset-4');
+	assert.ok(!linkClasses.includes('hover:underline'), 'Outcomes link constant must not rely on hover:underline');
+	assert.ok(!linkClasses.includes('anchor'), 'Outcomes link constant must not use .anchor');
+	assert.ok(linkClasses.includes('inline-flex'), 'Outcomes link constant must preserve inline-flex');
+	assert.ok(linkClasses.includes('min-h-10'), 'Outcomes link constant must preserve min-h-10');
+	assert.ok(linkClasses.includes('focus-visible:outline-2'), 'Outcomes link constant must include focus-visible:outline-2');
+	assert.ok(
+		linkClasses.includes('focus-visible:outline-offset-2'),
+		'Outcomes link constant must include focus-visible:outline-offset-2'
+	);
+	assert.ok(
+		linkClasses.includes('focus-visible:outline-primary-400'),
+		'Outcomes link constant must include focus-visible:outline-primary-400'
+	);
+
+	assert.match(
+		source,
+		/<a\b[^>]*class=\{link\}[^>]*>Show all<\/a>/,
+		'Show all link must use the shared link constant'
+	);
+	assert.match(
+		source,
+		/<button\b[^>]*class=\{link\}[^>]*>Details and history<\/button>/,
+		'Details and history button must use the shared link constant'
+	);
+	assert.match(
+		source,
+		/<a\b[^>]*class=\{link\}[^>]*>Check coverage<\/a>/,
+		'Check coverage link must use the shared link constant'
+	);
+});
+
+test('personal/+page.svelte applies persistent underline to Hide expired and Show expired links without hover:underline or .anchor', async () => {
+	const source = await readFile(
+		path.join(dashboardDir, 'src', 'routes', 'personal', '+page.svelte'),
+		'utf8'
+	);
+
+	const hideExpiredMatch = source.match(/<a\b[^>]*href="\/personal\?view=Inbox"[^>]*>Hide expired<\/a>/);
+	assert.ok(hideExpiredMatch, 'Expected Hide expired <a> element in personal/+page.svelte');
+	const hideExpiredClasses = classTokens(hideExpiredMatch[0]);
+	assert.ok(hideExpiredClasses.includes('underline'), 'Hide expired link must include persistent underline class');
+	assert.ok(hideExpiredClasses.includes('underline-offset-4'), 'Hide expired link must include underline-offset-4');
+	assert.ok(!hideExpiredClasses.includes('hover:underline'), 'Hide expired link must not rely on hover:underline');
+	assert.ok(!hideExpiredClasses.includes('anchor'), 'Hide expired link must not use .anchor');
+	assert.ok(hideExpiredClasses.includes('focus-visible:outline-2'), 'Hide expired link must include focus-visible:outline-2');
+	assert.ok(
+		hideExpiredClasses.includes('focus-visible:outline-offset-2'),
+		'Hide expired link must include focus-visible:outline-offset-2'
+	);
+	assert.ok(
+		hideExpiredClasses.includes('focus-visible:outline-primary-400'),
+		'Hide expired link must include focus-visible:outline-primary-400'
+	);
+
+	const showExpiredMatch = source.match(
+		/<a\b[^>]*href="\/personal\?view=Inbox&include_expired=true"[^>]*>Show expired<\/a>/
+	);
+	assert.ok(showExpiredMatch, 'Expected Show expired <a> element in personal/+page.svelte');
+	const showExpiredClasses = classTokens(showExpiredMatch[0]);
+	assert.ok(showExpiredClasses.includes('underline'), 'Show expired link must include persistent underline class');
+	assert.ok(showExpiredClasses.includes('underline-offset-4'), 'Show expired link must include underline-offset-4');
+	assert.ok(!showExpiredClasses.includes('hover:underline'), 'Show expired link must not rely on hover:underline');
+	assert.ok(!showExpiredClasses.includes('anchor'), 'Show expired link must not use .anchor');
+	assert.ok(showExpiredClasses.includes('focus-visible:outline-2'), 'Show expired link must include focus-visible:outline-2');
+	assert.ok(
+		showExpiredClasses.includes('focus-visible:outline-offset-2'),
+		'Show expired link must include focus-visible:outline-offset-2'
+	);
+	assert.ok(
+		showExpiredClasses.includes('focus-visible:outline-primary-400'),
+		'Show expired link must include focus-visible:outline-primary-400'
+	);
+});

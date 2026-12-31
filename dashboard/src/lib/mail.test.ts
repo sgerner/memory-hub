@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
 	accountsPayload,
+	applyMailMessageDeltas,
 	archivePayload,
 	draftPayload,
 	extractEmailAddress,
 	flagPayload,
 	firstPageHref,
 	historyPayload,
+	isAllMailFolder,
+	isArchiveFolder,
 	isDraftsFolder,
+	isSameMailFolder,
 	isSingleEmailAddress,
 	listPayload,
 	MAIL_HISTORY_LIMIT,
@@ -303,4 +307,150 @@ test('prependHistoryAction deduplicates by action_id and caps length at MAIL_HIS
 	// Ignores null/invalid entries while preserving limit.
 	assert.equal(prependHistoryAction(existing, null).length, MAIL_HISTORY_LIMIT);
 	assert.equal(normalizeHistoryEntry({ action_id: '', action: 'draft' }), null);
+});
+
+test('isAllMailFolder, isArchiveFolder, and isSameMailFolder normalize case and separators', () => {
+	for (const folder of [
+		'All Mail',
+		'all mail',
+		'  ALL MAIL  ',
+		'[Gmail]/All Mail',
+		'[Gmail]/all mail',
+		'INBOX/All Mail',
+		'INBOX.All Mail',
+		'INBOX.ALL MAIL'
+	]) {
+		assert.equal(isAllMailFolder(folder), true, `expected ${folder} to match all mail folder`);
+	}
+	for (const folder of [
+		'INBOX',
+		'Archive',
+		'Drafts',
+		'My All Mail',
+		'All Mail/Sub',
+		'AllMail',
+		'',
+		null,
+		undefined
+	]) {
+		assert.equal(isAllMailFolder(folder), false, `expected ${String(folder)} not to match all mail folder`);
+	}
+
+	for (const folder of [
+		'Archive',
+		'archive',
+		'ARCHIVE',
+		'  Archives  ',
+		'All Mail',
+		'[Gmail]/All Mail',
+		'[Gmail]/Archive',
+		'INBOX/Archive',
+		'INBOX.Archive',
+		'INBOX.Archives'
+	]) {
+		assert.equal(isArchiveFolder(folder), true, `expected ${folder} to match archive folder`);
+	}
+	for (const folder of ['INBOX', 'Drafts', 'Sent', 'Trash', 'MyArchive', 'Archive/2026', '', null, undefined]) {
+		assert.equal(isArchiveFolder(folder), false, `expected ${String(folder)} not to match archive folder`);
+	}
+
+	assert.equal(isSameMailFolder('INBOX', 'inbox'), true);
+	assert.equal(isSameMailFolder('  Archive ', 'archive'), true);
+	assert.equal(isSameMailFolder('INBOX', 'Archive'), false);
+	assert.equal(isSameMailFolder('', ''), false);
+});
+
+test('applyMailMessageDeltas toggles flags in place and removes archived or moved rows', () => {
+	const base = normalizeList({
+		messages: [
+			{ memory_id: 'e1', uid: 10, subject: 'One', sender: 'a@example.com', date: null, flags: ['\\Seen'] },
+			{ memory_id: 'e2', uid: 9, subject: 'Two', sender: 'b@example.com', date: null, flags: [] }
+		],
+		next_before_uid: null
+	}).messages;
+
+	const afterToggles = applyMailMessageDeltas(
+		base,
+		[
+			{ kind: 'flag', account: 'work', memory_id: 'e1', flag: 'seen', enabled: false },
+			{ kind: 'flag', account: 'work', memory_id: 'e1', flag: 'flagged', enabled: true },
+			{ kind: 'flag', account: 'work', memory_id: 'e1', flag: 'seen', enabled: true },
+			{ kind: 'flag', account: 'other', memory_id: 'e2', flag: 'seen', enabled: true }
+		],
+		'work'
+	);
+	assert.deepEqual(afterToggles[0].flags, ['flagged', 'seen']);
+	assert.deepEqual(afterToggles[1].flags, [], 'deltas for another account must be ignored');
+	assert.deepEqual(base[0].flags, ['seen'], 'base messages array must remain immutable');
+
+	const afterRemove = applyMailMessageDeltas(
+		afterToggles,
+		[{ kind: 'remove', account: 'work', memory_id: 'e1' }],
+		'work'
+	);
+	assert.deepEqual(
+		afterRemove.map((m) => m.memory_id),
+		['e2']
+	);
+});
+
+test('prependHistoryAction marks older entries for the same (account, memory_id) not undoable on triage actions', () => {
+	const olderSame = normalizeHistoryEntry({
+		action_id: 'act-1',
+		action: 'flag',
+		account: 'work',
+		memory_id: 'e1',
+		status: 'completed',
+		created_at: '2026-12-12T10:00:00Z',
+		undoable: true
+	})!;
+	const olderOtherMessage = normalizeHistoryEntry({
+		action_id: 'act-2',
+		action: 'archive',
+		account: 'work',
+		memory_id: 'e2',
+		status: 'completed',
+		created_at: '2026-12-12T10:01:00Z',
+		undoable: true
+	})!;
+	const olderOtherAccount = normalizeHistoryEntry({
+		action_id: 'act-3',
+		action: 'flag',
+		account: 'personal',
+		memory_id: 'e1',
+		status: 'completed',
+		created_at: '2026-12-12T10:02:00Z',
+		undoable: true
+	})!;
+
+	const newerTriage = normalizeHistoryEntry({
+		action_id: 'act-4',
+		action: 'archive',
+		account: 'work',
+		memory_id: 'e1',
+		status: 'completed',
+		created_at: '2026-12-12T10:03:00Z',
+		undoable: true
+	})!;
+
+	const merged = prependHistoryAction([olderSame, olderOtherMessage, olderOtherAccount], newerTriage);
+	assert.equal(merged[0].action_id, 'act-4');
+	assert.equal(merged[0].undoable, true);
+	assert.equal(merged.find((item) => item.action_id === 'act-1')?.undoable, false);
+	assert.equal(merged.find((item) => item.action_id === 'act-2')?.undoable, true);
+	assert.equal(merged.find((item) => item.action_id === 'act-3')?.undoable, true);
+
+	// A draft reply targeting memory_id e2 does not clear undoable on triage actions.
+	const draftEntry = normalizeHistoryEntry({
+		action_id: 'act-5',
+		action: 'draft',
+		account: 'work',
+		memory_id: 'e2',
+		draft_id: 'd1',
+		status: 'completed',
+		created_at: '2026-12-12T10:04:00Z',
+		undoable: false
+	})!;
+	const afterDraft = prependHistoryAction(merged, draftEntry);
+	assert.equal(afterDraft.find((item) => item.action_id === 'act-2')?.undoable, true);
 });

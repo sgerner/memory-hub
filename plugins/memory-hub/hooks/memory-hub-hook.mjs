@@ -12,6 +12,8 @@ const PROFILE_CATEGORIES = {
   email: ['emails'],
   all: null,
 };
+const HOOK_MODES = new Set(['auto', 'off', 'recall-only', 'save-only']);
+const IGNORE_MARKER = '.memory-hub-ignore';
 const MAX_RECALL_RESULTS = 3;
 const STRONG_MATCH_SCORE = 0.5;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
@@ -214,6 +216,77 @@ function recallSummaryText(result) {
 function memoryProfile() {
   const profile = String(process.env.MEMORY_HUB_PROFILE || '').trim().toLowerCase();
   return !profile ? 'coding' : Object.hasOwn(PROFILE_CATEGORIES, profile) ? profile : null;
+}
+
+export function hookMode(value = process.env.MEMORY_HUB_HOOK_MODE) {
+  const mode = String(value ?? '').trim().toLowerCase();
+  if (!mode) return 'auto';
+  return HOOK_MODES.has(mode) ? mode : 'off';
+}
+
+function shouldRecall(mode) {
+  return mode === 'auto' || mode === 'recall-only';
+}
+
+function shouldSave(mode) {
+  return mode === 'auto' || mode === 'save-only';
+}
+
+function pathExists(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isRegularFile(targetPath) {
+  try {
+    return fs.statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function walkForIgnoreMarker(startDir) {
+  let dir = startDir;
+  while (true) {
+    if (isRegularFile(path.join(dir, IGNORE_MARKER))) {
+      return true;
+    }
+    if (pathExists(path.join(dir, '.git'))) {
+      return false;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return false;
+    }
+    dir = parent;
+  }
+}
+
+export function hasIgnoreMarker(cwd) {
+  const start = String(cwd || '').trim() || process.cwd();
+  const resolved = path.resolve(start);
+  if (walkForIgnoreMarker(resolved)) {
+    return true;
+  }
+  try {
+    const real = fs.realpathSync(start);
+    if (real !== resolved) {
+      return walkForIgnoreMarker(real);
+    }
+  } catch {
+    // ignore broken symlinks or inaccessible paths
+  }
+  return false;
+}
+
+function effectiveHookMode(cwd) {
+  const mode = hookMode();
+  if (mode === 'off') return 'off';
+  return hasIgnoreMarker(cwd) ? 'off' : mode;
 }
 
 function boundedRecallQuery(value) {
@@ -441,12 +514,17 @@ async function recallForPrompt(prompt, cwd) {
 }
 
 async function userPromptSubmit(input) {
+  const mode = effectiveHookMode(input?.cwd);
+  if (mode === 'off') {
+    return { continue: true };
+  }
+
   const { pluginData } = config();
   const prompt = String(input?.prompt || '').trim();
   const turnId = String(input?.turn_id || input?.session_id || '');
   if (isBackgroundNotification(prompt)) return { continue: true };
 
-  if (turnId && memoryProfile() === 'coding') {
+  if (shouldSave(mode) && turnId && memoryProfile() === 'coding') {
     await saveTurn(pluginData, turnId, {
       prompt,
       session_id: input?.session_id || null,
@@ -455,7 +533,7 @@ async function userPromptSubmit(input) {
     });
   }
 
-  if (!prompt) {
+  if (!shouldRecall(mode) || !prompt) {
     return { continue: true };
   }
 
@@ -501,7 +579,16 @@ async function stop(input) {
   const lastAssistantMessage = String(input?.last_assistant_message || '').trim();
 
   try {
+    const mode = hookMode();
+    if (!shouldSave(mode)) {
+      return { continue: true };
+    }
+
     const saved = turnId ? await loadTurn(pluginData, turnId) : null;
+    if ((input?.cwd && hasIgnoreMarker(input.cwd)) || hasIgnoreMarker(saved?.cwd || input?.cwd)) {
+      return { continue: true };
+    }
+
     const prompt = String(saved?.prompt || '').trim();
 
     const memory = durableTurnMemory(prompt, lastAssistantMessage);
@@ -534,6 +621,7 @@ async function stop(input) {
 
 // Agents started outside a login shell do not inherit the gateway settings.
 function loadEnvFile() {
+  if (hookMode() === 'off') return;
   if (process.env.MEMORY_GATEWAY_TOKEN) return;
   const configDir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
   const file = path.join(configDir, 'memory-hub', 'agent.env');

@@ -14,6 +14,8 @@ const PROFILE_CATEGORIES = {
   email: ['emails'],
   all: null,
 };
+const HOOK_MODES = new Set(['auto', 'off', 'recall-only', 'save-only']);
+const IGNORE_MARKER = '.memory-hub-ignore';
 const MAX_RECALL_RESULTS = 3;
 const STRONG_MATCH_SCORE = 0.5;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
@@ -363,6 +365,77 @@ function memoryProfile() {
   return !profile ? 'coding' : Object.hasOwn(PROFILE_CATEGORIES, profile) ? profile : null;
 }
 
+export function hookMode(value = process.env.MEMORY_HUB_HOOK_MODE) {
+  const mode = String(value ?? '').trim().toLowerCase();
+  if (!mode) return 'auto';
+  return HOOK_MODES.has(mode) ? mode : 'off';
+}
+
+function shouldRecall(mode) {
+  return mode === 'auto' || mode === 'recall-only';
+}
+
+function shouldSave(mode) {
+  return mode === 'auto' || mode === 'save-only';
+}
+
+function pathExists(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isRegularFile(targetPath) {
+  try {
+    return fs.statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function walkForIgnoreMarker(startDir) {
+  let dir = startDir;
+  while (true) {
+    if (isRegularFile(path.join(dir, IGNORE_MARKER))) {
+      return true;
+    }
+    if (pathExists(path.join(dir, '.git'))) {
+      return false;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return false;
+    }
+    dir = parent;
+  }
+}
+
+export function hasIgnoreMarker(cwd) {
+  const start = String(cwd || '').trim() || process.cwd();
+  const resolved = path.resolve(start);
+  if (walkForIgnoreMarker(resolved)) {
+    return true;
+  }
+  try {
+    const real = fs.realpathSync(start);
+    if (real !== resolved) {
+      return walkForIgnoreMarker(real);
+    }
+  } catch {
+    // ignore broken symlinks or inaccessible paths
+  }
+  return false;
+}
+
+function effectiveHookMode(cwd) {
+  const mode = hookMode();
+  if (mode === 'off') return 'off';
+  return hasIgnoreMarker(cwd) ? 'off' : mode;
+}
+
 function boundedRecallQuery(value) {
   return Array.from(String(value || '').trim()).slice(0, MAX_RECALL_QUERY_CODEPOINTS).join('');
 }
@@ -588,6 +661,11 @@ async function recallForPrompt(prompt, cwd) {
 }
 
 async function preInvocation(input) {
+  const mode = effectiveHookMode(input?.cwd);
+  if (mode === 'off') {
+    return { injectSteps: [] };
+  }
+
   const { stateDir } = config();
   const transcriptPath = String(input?.transcriptPath || '');
   const prompt = findLatestUserPrompt(transcriptPath);
@@ -597,7 +675,7 @@ async function preInvocation(input) {
     conversationId: input?.conversationId || null,
     invocationNum: input?.invocationNum ?? null,
     promptHash: createHash('sha256').update(prompt).digest('hex'),
-    prompt: memoryProfile() === 'coding' ? prompt : '',
+    prompt: shouldSave(mode) && memoryProfile() === 'coding' ? prompt : '',
     cwd: input?.cwd || null,
     createdAt: new Date().toISOString(),
   };
@@ -612,7 +690,7 @@ async function preInvocation(input) {
   }
 
   let recallText = '';
-  if (prompt) {
+  if (shouldRecall(mode) && prompt) {
     try {
       const results = await recallForPrompt(prompt, input?.cwd || process.cwd());
       if (results.length) {
@@ -651,7 +729,26 @@ async function stop(input) {
     };
   }
 
+  const mode = hookMode();
+  if (!shouldSave(mode)) {
+    if (input?.conversationId) {
+      await deleteTurnState(stateDir, input.conversationId);
+    }
+    return {
+      decision: 'terminate',
+    };
+  }
+
   const state = input?.conversationId ? await readTurnState(stateDir, input.conversationId) : null;
+  if ((input?.cwd && hasIgnoreMarker(input.cwd)) || hasIgnoreMarker(state?.cwd || input?.cwd)) {
+    if (input?.conversationId) {
+      await deleteTurnState(stateDir, input.conversationId);
+    }
+    return {
+      decision: 'terminate',
+    };
+  }
+
   const transcriptPath = String(input?.transcriptPath || '');
   const assistantSummary = findLatestPlannerResponse(transcriptPath);
   const prompt = String(state?.prompt || '').trim();
@@ -689,6 +786,7 @@ async function stop(input) {
 
 // Agents started outside a login shell do not inherit the gateway settings.
 function loadEnvFile() {
+  if (hookMode() === 'off') return;
   if (process.env.MEMORY_GATEWAY_TOKEN) return;
   const configDir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
   const file = path.join(configDir, 'memory-hub', 'agent.env');
