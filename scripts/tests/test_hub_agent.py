@@ -353,8 +353,10 @@ def test_subprocess_capabilities(bridge):
 
 # -- MCP stdio proxy ----------------------------------------------------------
 
-def mcp_lines(server, base_url, lines):
-    out, err = io.StringIO(), io.StringIO()
+def mcp_lines(server, base_url, lines, *, out=None):
+    if out is None:
+        out = io.StringIO()
+    err = io.StringIO()
     code = hub.main(
         ["mcp"],
         stdin=io.StringIO("\n".join(lines) + "\n"),
@@ -461,14 +463,19 @@ def test_mcp_alias_stdio(bridge):
 
 def test_mcp_stdio_concurrent_out_of_order_completion_and_no_interleaving(bridge):
     server, base_url = bridge
-    fast_finished = threading.Event()
+    fast_written = threading.Event()
+
+    class RecordingOutput(io.StringIO):
+        def write(self, chunk):
+            count = super().write(chunk)
+            if json.loads(chunk).get("id") == "fast":
+                fast_written.set()
+            return count
 
     def hook(payload):
         if payload.get("id") == "slow":
-            # Wait for the fast call to complete first; fails deterministically if serial.
-            assert fast_finished.wait(timeout=2.0), "run_mcp_stdio executed serially"
-        elif payload.get("id") == "fast":
-            fast_finished.set()
+            # Receiving the fast request does not guarantee its response has reached stdout.
+            assert fast_written.wait(timeout=5.0), "run_mcp_stdio executed serially"
 
     server.mcp_hook = hook
     lines = [
@@ -480,7 +487,8 @@ def test_mcp_stdio_concurrent_out_of_order_completion_and_no_interleaving(bridge
         lines.append(
             json.dumps({"jsonrpc": "2.0", "id": f"extra-{i}", "method": "tools/call", "params": {"name": "echo", "arguments": {"n": i}}})
         )
-    responses = mcp_lines(server, base_url, lines)
+    responses = mcp_lines(server, base_url, lines, out=RecordingOutput())
+    assert all("result" in response for response in responses)
     assert len(responses) == 8
     ids = [r["id"] for r in responses]
     assert ids.index("fast") < ids.index("slow")
