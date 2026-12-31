@@ -13,9 +13,9 @@ Usage:
 
   hub-agent.py mcp
       Stdio MCP proxy: newline-delimited JSON-RPC on stdin/stdout is
-      forwarded, one request at a time, to the stateless streamable-HTTP
-      endpoint  POST {HUB_AGENT_URL}/mcp  (JSON responses; SSE responses
-      are also understood).  No session id / cookies are kept.
+      forwarded concurrently (after synchronous handshake) to the stateless
+      streamable-HTTP endpoint  POST {HUB_AGENT_URL}/mcp  (JSON responses;
+      SSE responses are also understood).  No session id / cookies are kept.
 
 Environment:
   HUB_AGENT_URL    Base URL. Default: http://127.0.0.1:3122
@@ -34,6 +34,7 @@ go to stderr and per-message failures become JSON-RPC errors, not crashes.
 
 from __future__ import annotations
 
+import concurrent.futures
 import http.client
 import ipaddress
 import json
@@ -43,6 +44,7 @@ import re
 import select
 import ssl
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -589,19 +591,30 @@ def parse_sse_messages(body: bytes) -> list[Any]:
     return messages
 
 
-def process_mcp_line(line: str, client: HubClient) -> list[Any]:
-    """Handle one stdio line; return the JSON-RPC messages to write back."""
-    token = client.token
+_HANDSHAKE_METHODS = frozenset({"initialize", "notifications/initialized"})
+
+
+def _parse_mcp_line(
+    line: str, token: str | None
+) -> tuple[dict[str, Any] | None, list[Any] | None]:
+    """Validate one stdio JSON-RPC line locally without touching the network."""
     try:
         payload = json.loads(line)
     except ValueError:
-        return [_rpc_error(None, -32700, "Parse error", token)]
+        return None, [_rpc_error(None, -32700, "Parse error", token)]
     if not isinstance(payload, dict):
-        return [_rpc_error(None, -32600, "Invalid Request", token)]
+        return None, [_rpc_error(None, -32600, "Invalid Request", token)]
     req_id = _rpc_id(payload)
     method = payload.get("method")
     if not isinstance(method, str) or not method:
-        return [_rpc_error(req_id, -32600, "Invalid Request", token)]
+        return None, [_rpc_error(req_id, -32600, "Invalid Request", token)]
+    return payload, None
+
+
+def _process_mcp_payload(payload: dict[str, Any], client: HubClient) -> list[Any]:
+    """Forward a validated JSON-RPC payload to /mcp and return response messages."""
+    token = client.token
+    req_id = _rpc_id(payload)
     is_notification = "id" not in payload
 
     try:
@@ -648,22 +661,137 @@ def process_mcp_line(line: str, client: HubClient) -> list[Any]:
         return [_rpc_error(req_id, -32603, "Upstream returned invalid JSON", token)]
 
 
-def run_mcp_stdio(client: HubClient, stdin: Any, stdout: Any, stderr: Any = None) -> int:
+def process_mcp_line(line: str, client: HubClient) -> list[Any]:
+    """Handle one stdio line; return the JSON-RPC messages to write back."""
+    payload, error_messages = _parse_mcp_line(line, client.token)
+    if error_messages is not None:
+        return error_messages
+    assert payload is not None
+    return _process_mcp_payload(payload, client)
+
+
+def run_mcp_stdio(
+    client: HubClient,
+    stdin: Any,
+    stdout: Any,
+    stderr: Any = None,
+    *,
+    max_workers: int = DEFAULT_POOL_SIZE,
+) -> int:
+    workers = max(1, int(max_workers))
+    stdout_lock = threading.Lock()
+    in_flight_lock = threading.Lock()
+    error_lock = threading.Lock()
+    broken_pipe = threading.Event()
+    stop_event = threading.Event()
+    semaphore = threading.Semaphore(workers)
+    in_flight: set[concurrent.futures.Future[None]] = set()
+    fatal_error: str | None = None
+
+    def record_fatal_error(exc: Exception) -> None:
+        nonlocal fatal_error
+        with error_lock:
+            if fatal_error is None:
+                fatal_error = scrub(str(exc), client.token)
+        stop_event.set()
+
+    def write_messages(messages: list[Any]) -> None:
+        if not messages or stop_event.is_set():
+            return
+        serialized = [
+            json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
+            for message in messages
+        ]
+        with stdout_lock:
+            if stop_event.is_set():
+                return
+            try:
+                for chunk in serialized:
+                    stdout.write(chunk)
+                    stdout.flush()
+            except BrokenPipeError:
+                broken_pipe.set()
+                stop_event.set()
+            except Exception as exc:
+                record_fatal_error(exc)
+
+    def drain_in_flight() -> None:
+        with in_flight_lock:
+            pending = list(in_flight)
+        if pending:
+            concurrent.futures.wait(pending)
+
+    def on_done(fut: concurrent.futures.Future[None]) -> None:
+        with in_flight_lock:
+            in_flight.discard(fut)
+        semaphore.release()
+
+    def worker(payload: dict[str, Any]) -> None:
+        if stop_event.is_set():
+            return
+        try:
+            messages = _process_mcp_payload(payload, client)
+            write_messages(messages)
+        except BrokenPipeError:
+            broken_pipe.set()
+            stop_event.set()
+        except Exception as exc:
+            record_fatal_error(exc)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
-        for raw_line in stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            for message in process_mcp_line(line, client):
-                stdout.write(
-                    json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
-                )
-                stdout.flush()
-    except BrokenPipeError:
+        try:
+            for raw_line in stdin:
+                if stop_event.is_set():
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                payload, error_messages = _parse_mcp_line(line, client.token)
+                if error_messages is not None:
+                    write_messages(error_messages)
+                    if stop_event.is_set():
+                        break
+                    continue
+                assert payload is not None
+                if payload["method"] in _HANDSHAKE_METHODS:
+                    drain_in_flight()
+                    if stop_event.is_set():
+                        break
+                    write_messages(_process_mcp_payload(payload, client))
+                    if stop_event.is_set():
+                        break
+                    continue
+                semaphore.acquire()
+                if stop_event.is_set():
+                    semaphore.release()
+                    break
+                try:
+                    fut = executor.submit(worker, payload)
+                except Exception:
+                    semaphore.release()
+                    raise
+                with in_flight_lock:
+                    in_flight.add(fut)
+                fut.add_done_callback(on_done)
+        except BrokenPipeError:
+            broken_pipe.set()
+            stop_event.set()
+        except Exception as exc:  # never leak a traceback (or token) to stdout
+            record_fatal_error(exc)
+        finally:
+            if stop_event.is_set():
+                executor.shutdown(wait=True, cancel_futures=True)
+            else:
+                executor.shutdown(wait=True)
+    finally:
+        client.close()
+
+    if broken_pipe.is_set():
         return 1
-    except Exception as exc:  # never leak a traceback (or token) to stdout
+    if fatal_error is not None:
         if stderr is not None:
-            stderr.write(f"error: {scrub(str(exc), client.token)}\n")
+            stderr.write(f"error: {fatal_error}\n")
         return 1
     return 0
 

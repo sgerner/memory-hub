@@ -152,12 +152,12 @@ def test_doctor_runs_real_handshake_through_hub_agent(mcp_server):
     assert result["ok"] is True
     assert result["protocolVersion"] == "2025-03-26"
     assert result["tools"] == ["knowledge", "work"]
-    assert mcp_server.methods == [
+    assert mcp_server.methods[:2] == [
         "initialize",
         "notifications/initialized",
-        "tools/list",
-        "ping",
     ]
+    assert set(mcp_server.methods[2:]) == {"tools/list", "ping"}
+    assert len(mcp_server.methods) == 4
     assert all(value == f"Bearer {token}" for value in mcp_server.auth_headers)
     assert token not in json.dumps(result)
 
