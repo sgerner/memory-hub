@@ -405,10 +405,13 @@
 				</button>
 			</div>
 			<div class="flex flex-wrap items-center gap-3 border-t border-surface-800/70 pt-3">
-				<select bind:value={searchCategory} id="query-category" class="select min-h-11 w-full min-w-0 text-sm sm:w-auto" aria-label="Search category" name="category">
-					<option value="" selected={searchCategory === ''}>All categories</option>
-					{#each data.categories as cat}<option value={cat} selected={searchCategory === cat}>{categoryInfo(cat).title}</option>{/each}
-				</select>
+				<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
+					<label for="query-category" class="text-xs whitespace-nowrap text-surface-300">Category</label>
+					<select bind:value={searchCategory} id="query-category" class="select min-h-11 w-full min-w-0 text-sm sm:w-auto" name="category">
+						<option value="" selected={searchCategory === ''}>All categories</option>
+						{#each data.categories as cat}<option value={cat} selected={searchCategory === cat}>{categoryInfo(cat).title}</option>{/each}
+					</select>
+				</div>
 				<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
 					<label for="query-project" class="text-xs whitespace-nowrap text-surface-300">Project</label>
 					<input bind:this={projectInput} bind:value={searchProject} id="query-project" type="text" class="input min-h-11 w-full min-w-0 text-sm sm:w-48" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Filter by project…"/>
