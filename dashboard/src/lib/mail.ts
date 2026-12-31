@@ -140,18 +140,25 @@ export function isDraftsFolder(folder: unknown): boolean {
 	);
 }
 
+export function isAllMailFolder(folder: unknown): boolean {
+	const normalized = clean(folder, 200).toLowerCase();
+	return (
+		normalized === 'all mail' ||
+		normalized.endsWith('/all mail') ||
+		normalized.endsWith('.all mail')
+	);
+}
+
 export function isArchiveFolder(folder: unknown): boolean {
 	const normalized = clean(folder, 200).toLowerCase();
 	return (
 		normalized === 'archive' ||
 		normalized === 'archives' ||
-		normalized === 'all mail' ||
 		normalized.endsWith('/archive') ||
 		normalized.endsWith('.archive') ||
 		normalized.endsWith('/archives') ||
 		normalized.endsWith('.archives') ||
-		normalized.endsWith('/all mail') ||
-		normalized.endsWith('.all mail')
+		isAllMailFolder(normalized)
 	);
 }
 

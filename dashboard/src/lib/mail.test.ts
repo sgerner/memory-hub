@@ -9,6 +9,7 @@ import {
 	flagPayload,
 	firstPageHref,
 	historyPayload,
+	isAllMailFolder,
 	isArchiveFolder,
 	isDraftsFolder,
 	isSameMailFolder,
@@ -308,7 +309,33 @@ test('prependHistoryAction deduplicates by action_id and caps length at MAIL_HIS
 	assert.equal(normalizeHistoryEntry({ action_id: '', action: 'draft' }), null);
 });
 
-test('isArchiveFolder and isSameMailFolder normalize case and separators', () => {
+test('isAllMailFolder, isArchiveFolder, and isSameMailFolder normalize case and separators', () => {
+	for (const folder of [
+		'All Mail',
+		'all mail',
+		'  ALL MAIL  ',
+		'[Gmail]/All Mail',
+		'[Gmail]/all mail',
+		'INBOX/All Mail',
+		'INBOX.All Mail',
+		'INBOX.ALL MAIL'
+	]) {
+		assert.equal(isAllMailFolder(folder), true, `expected ${folder} to match all mail folder`);
+	}
+	for (const folder of [
+		'INBOX',
+		'Archive',
+		'Drafts',
+		'My All Mail',
+		'All Mail/Sub',
+		'AllMail',
+		'',
+		null,
+		undefined
+	]) {
+		assert.equal(isAllMailFolder(folder), false, `expected ${String(folder)} not to match all mail folder`);
+	}
+
 	for (const folder of [
 		'Archive',
 		'archive',
