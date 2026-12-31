@@ -10483,3 +10483,248 @@ def test_supersede_treats_blank_category_as_omitted(monkeypatch):
             )
 
 
+def test_forget_agent_returns_active_derived_syntheses_and_keeps_them_active_by_default(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    updates: list[dict] = []
+    related_calls: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/update":
+            payload = module.json.loads(request.content)
+            updates.append(payload)
+            return httpx.Response(200, json={"success": True})
+        if request.method == "GET" and request.url.path == "/memories/agent/42/related":
+            related_calls.append((request.url.path, dict(request.url.params)))
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "requested": {"category": "agent", "id": "42"},
+                    "related_to": [],
+                    "referenced_by": [
+                        {
+                            "category": "agent",
+                            "id": "99",
+                            "document": "Weekly synthesis covering note 42 and deployment rules.",
+                            "metadata": {
+                                "source": "reflection_worker",
+                                "kind": "synthesis",
+                                "lifecycle_status": "active",
+                                "recorded_at": "2026-08-01T10:00:00Z",
+                            },
+                        },
+                        {
+                            "category": "agent",
+                            "id": "100",
+                            "document": "Archived reflection synthesis should be excluded.",
+                            "metadata": {
+                                "source": "reflection_worker",
+                                "kind": "synthesis",
+                                "lifecycle_status": "archived",
+                            },
+                        },
+                        {
+                            "category": "agent",
+                            "id": "101",
+                            "document": "Manual agent note referencing 42 should be excluded.",
+                            "metadata": {
+                                "source": "agent",
+                                "lifecycle_status": "active",
+                            },
+                        },
+                        {
+                            "category": "agent",
+                            "id": "99",
+                            "document": "Duplicate entry should be deduplicated.",
+                            "metadata": {
+                                "source": "reflection_worker",
+                                "lifecycle_status": "active",
+                            },
+                        },
+                    ],
+                    "truncated": True,
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test", transport=httpx.MockTransport(handler)
+    )
+    module.service.backend = module.backend
+    with TestClient(module.app) as client:
+        res = client.post(
+            "/v1/memories/agent/42/forget",
+            headers=headers,
+            json={"reason": "Contains stale secret", "source_agent": "alice"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "forgotten"
+        assert body["derived_syntheses_truncated"] is True
+        assert len(body["derived_syntheses"]) == 1
+        synth = body["derived_syntheses"][0]
+        assert synth["category"] == "agent"
+        assert synth["id"] == "99"
+        assert synth["lifecycle_status"] == "active"
+        assert "Weekly synthesis" in synth["document"]
+        assert "archived_derived_syntheses" not in body
+        assert "failed_derived_syntheses" not in body
+        assert "agent/99" in body["warning"]
+        assert "more may exist" in body["warning"]
+
+    # Primary forget was the only /update call; synthesis remained active.
+    assert len(updates) == 1
+    assert updates[0]["id"] == "42"
+    assert updates[0]["metadata"]["lifecycle_status"] == "forgotten"
+    assert len(related_calls) == 1
+    assert related_calls[0][1] == {
+        "categories": "agent",
+        "limit": "20",
+        "document_limit": str(module.RELATED_PREVIEW_CHARS),
+        "include_inactive": "false",
+    }
+
+
+def test_forget_agent_archives_derived_syntheses_and_reports_partial_failures(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    updates: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/update":
+            payload = module.json.loads(request.content)
+            updates.append(payload)
+            if payload["id"] == "202":
+                return httpx.Response(503, json={"detail": "Backend busy"})
+            return httpx.Response(200, json={"success": True})
+        if request.method == "GET" and request.url.path == "/memories/agent/42/related":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "requested": {"category": "agent", "id": "42"},
+                    "related_to": [],
+                    "referenced_by": [
+                        {
+                            "category": "agent",
+                            "id": "201",
+                            "document": "First derived synthesis.",
+                            "metadata": {"source": "reflection_worker", "lifecycle_status": "active"},
+                        },
+                        {
+                            "category": "agent",
+                            "id": "202",
+                            "document": "Second derived synthesis.",
+                            "metadata": {"source": "reflection_worker", "lifecycle_status": "active"},
+                        },
+                    ],
+                    "truncated": False,
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test", transport=httpx.MockTransport(handler)
+    )
+    module.service.backend = module.backend
+    with TestClient(module.app) as client:
+        res = client.post(
+            "/v1/memories/agent/42/forget",
+            headers=headers,
+            json={
+                "reason": "Sensitive credential",
+                "source_agent": "security-bot",
+                "archive_derived_syntheses": True,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "forgotten"
+        assert [item["id"] for item in body["derived_syntheses"]] == ["201", "202"]
+        assert [item["id"] for item in body["archived_derived_syntheses"]] == ["201"]
+        assert body["archived_derived_syntheses"][0]["lifecycle_status"] == "archived"
+        assert len(body["failed_derived_syntheses"]) == 1
+        assert body["failed_derived_syntheses"][0]["id"] == "202"
+        assert "agent/202" in body["warning"]
+
+    assert len(updates) == 3
+    archive_update = updates[1]
+    assert archive_update["category"] == "agent"
+    assert archive_update["id"] == "201"
+    meta = archive_update["metadata"]
+    assert meta["lifecycle_status"] == "archived"
+    assert meta["archived_by"] == "security-bot"
+    assert meta["modified_by"] == "security-bot"
+    assert "agent/42" in meta["archive_reason"]
+    assert "Sensitive credential" in meta["archive_reason"]
+    assert meta["archived_at"]
+
+
+def test_forget_non_agent_skips_related_lookup_and_preserves_shape(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    related_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal related_called
+        if request.method == "POST" and request.url.path == "/update":
+            return httpx.Response(200, json={"success": True})
+        if "/related" in request.url.path:
+            related_called = True
+            return httpx.Response(500, json={"detail": "should not be called"})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test", transport=httpx.MockTransport(handler)
+    )
+    module.service.backend = module.backend
+    with TestClient(module.app) as client:
+        res = client.post(
+            "/v1/memories/emails/e1/forget",
+            headers=headers,
+            json={"reason": "Outdated email", "source_agent": "alice", "archive_derived_syntheses": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body == {"category": "emails", "id": "e1", "status": "forgotten", "success": True}
+        assert related_called is False
+
+
+def test_forget_agent_handles_related_lookup_errors_and_timeouts_fail_open(monkeypatch):
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    for mode in ("timeout", "http_503"):
+        module = app(monkeypatch)
+
+        def handler(request: httpx.Request, current_mode: str = mode) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/update":
+                return httpx.Response(200, json={"success": True})
+            if request.method == "GET" and request.url.path == "/memories/agent/77/related":
+                if current_mode == "timeout":
+                    raise httpx.ReadTimeout("related lookup timed out")
+                return httpx.Response(503, json={"detail": "Related lookup unavailable"})
+            return httpx.Response(404, json={"detail": "Not Found"})
+
+        module.backend.client = httpx.AsyncClient(
+            base_url="http://backend.test", transport=httpx.MockTransport(handler)
+        )
+        module.service.backend = module.backend
+        with TestClient(module.app) as client:
+            res = client.post(
+                "/v1/memories/agent/77/forget",
+                headers=headers,
+                json={"reason": "Cleanup", "source_agent": "alice", "archive_derived_syntheses": True},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["status"] == "forgotten"
+            assert body["derived_syntheses"] == []
+            assert body["derived_syntheses_truncated"] is False
+            assert body["derived_syntheses_lookup_unavailable"] is True
+            assert body["archived_derived_syntheses"] == []
+            assert body["failed_derived_syntheses"] == []
+            assert "unavailable" in body["warning"].lower()
+
+
+

@@ -518,9 +518,77 @@ function textOutput(value) {
   ) {
     return formatRelatedEnvelope(value);
   }
+  if (
+    isRecord(value)
+    && value.status === "forgotten"
+    && Array.isArray(value.derived_syntheses)
+  ) {
+    return formatForgetEnvelope(value);
+  }
   if (typeof value === "string") return value;
   return Object.entries(value ?? {}).map(([key, item]) =>
     `${key}: ${typeof item === "string" ? item : JSON.stringify(item)}`).join("\n");
+}
+
+function formatForgetEnvelope(value) {
+  const category = cleanText(value.category);
+  const id = hitRowId(value);
+  const header = category && id != null
+    ? `Forgotten [${category}/${id}]`
+    : "Memory forgotten";
+  const lines = [header];
+  const derived = value.derived_syntheses.filter(isRecord);
+  const hasArchiveLists = Array.isArray(value.archived_derived_syntheses)
+    || Array.isArray(value.failed_derived_syntheses);
+  const archived = Array.isArray(value.archived_derived_syntheses)
+    ? value.archived_derived_syntheses.filter(isRecord)
+    : [];
+  const failed = Array.isArray(value.failed_derived_syntheses)
+    ? value.failed_derived_syntheses.filter(isRecord)
+    : [];
+
+  if (value.derived_syntheses_lookup_unavailable === true) {
+    lines.push("Warning: derived synthesis lookup was unavailable; review related syntheses manually.");
+    return lines.join("\n");
+  }
+
+  if (hasArchiveLists) {
+    if (archived.length > 0) {
+      const noun = archived.length === 1 ? "synthesis" : "syntheses";
+      lines.push(`Archived ${archived.length} derived ${noun}:`);
+      for (const item of archived) {
+        lines.push(`  ${formatRelatedItemLine(item)}`);
+      }
+    }
+    if (failed.length > 0) {
+      const noun = failed.length === 1 ? "synthesis" : "syntheses";
+      lines.push(`Warning: failed to archive ${failed.length} derived ${noun}:`);
+      for (const item of failed) {
+        const itemCategory = cleanText(item.category) || "agent";
+        const itemId = hitRowId(item) ?? "unknown";
+        const err = cleanText(item.error) || "archive failed";
+        lines.push(`  [${itemCategory}/${itemId}] ${err}`);
+      }
+    }
+    if (value.derived_syntheses_truncated) {
+      lines.push("Warning: derived synthesis lookup was truncated; additional active derived syntheses may still reference this note.");
+    }
+    return lines.join("\n");
+  }
+
+  if (derived.length > 0) {
+    const noun = derived.length === 1
+      ? "active derived synthesis still references"
+      : "active derived syntheses still reference";
+    lines.push(`Warning: ${derived.length} ${noun} this note:`);
+    for (const item of derived) {
+      lines.push(`  ${formatRelatedItemLine(item)}`);
+    }
+    if (value.derived_syntheses_truncated) {
+      lines.push("  [truncated: more derived syntheses may exist]");
+    }
+  }
+  return lines.join("\n");
 }
 
 function pruneNullAndZero(obj) {

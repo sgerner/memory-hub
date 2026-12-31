@@ -1369,4 +1369,91 @@ test("memorex store skips default project injection when --meta supplies a proje
   );
 });
 
+test("memorex forget supports --archive-derived-syntheses and prints derived synthesis warnings in text mode", async (t) => {
+  const requests = [];
+  let nextResponse = {
+    category: "agent",
+    id: "42",
+    status: "forgotten",
+    success: true,
+    derived_syntheses: [
+      {
+        category: "agent",
+        id: "99",
+        document: "Weekly synthesis referencing note 42.",
+        lifecycle_status: "active",
+      },
+    ],
+    derived_syntheses_truncated: false,
+  };
+  const server = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    requests.push({
+      method: req.method,
+      url: req.url,
+      body: raw ? JSON.parse(raw) : null,
+    });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(nextResponse));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const gatewayUrl = `http://127.0.0.1:${server.address().port}`;
+  const run = (args) =>
+    execFileAsync(process.execPath, [
+      cliPath,
+      ...args,
+      "--url",
+      gatewayUrl,
+      "--token",
+      "test-token",
+    ]);
+
+  // Default forget omits archive_derived_syntheses and warns in text mode.
+  const defaultOut = await run(["forget", "agent", "42", "--reason", "Stale note", "--format", "text"]);
+  assert.equal(requests.at(-1).url, "/v1/memories/agent/42/forget");
+  assert.equal("archive_derived_syntheses" in requests.at(-1).body, false);
+  assert.match(defaultOut.stdout, /Forgotten \[agent\/42\]/);
+  assert.match(defaultOut.stdout, /Warning: 1 active derived synthesis still references this note:/);
+  assert.match(defaultOut.stdout, /\[agent\/99\].*Weekly synthesis referencing note 42\./);
+
+  // --archive-derived-syntheses forwards archive_derived_syntheses: true.
+  nextResponse = {
+    category: "agent",
+    id: "42",
+    status: "forgotten",
+    success: true,
+    derived_syntheses: [{ category: "agent", id: "99", document: "Synthesis", lifecycle_status: "active" }],
+    derived_syntheses_truncated: false,
+    archived_derived_syntheses: [{ category: "agent", id: "99", document: "Synthesis", lifecycle_status: "archived" }],
+    failed_derived_syntheses: [],
+  };
+  const archiveOut = await run([
+    "forget",
+    "agent",
+    "42",
+    "--reason",
+    "Sensitive note",
+    "--archive-derived-syntheses",
+    "--format",
+    "text",
+  ]);
+  assert.equal(requests.at(-1).body.archive_derived_syntheses, true);
+  assert.match(archiveOut.stdout, /Archived 1 derived synthesis:/);
+  assert.match(archiveOut.stdout, /\[agent\/99\].*\[archived\]/);
+
+  // archive and restore reject --archive-derived-syntheses.
+  for (const cmd of ["archive", "restore"]) {
+    await assert.rejects(
+      run([cmd, "agent", "42", "--reason", "Check", "--archive-derived-syntheses"]),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, new RegExp(`${cmd} does not support --archive-derived-syntheses`));
+        return true;
+      },
+    );
+  }
+});
+
 
