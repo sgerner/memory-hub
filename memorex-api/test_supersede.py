@@ -3615,6 +3615,50 @@ class DeleteItemTests(unittest.TestCase):
         self.assertEqual(db_chain.committed_tables["memory_agent"][4]["supersedes_id"], "1")
         self.assertEqual(db_chain.committed_tables["memory_agent"][4]["supersedes_category"], "agent")
 
+        # Scenario 3 (#580 + #583): 3-node chain 1(superseded) <-> 2(superseded) <-> 3(active);
+        # concurrently deleting 2 and 3 must demote surviving root 1 from superseded to archived.
+        barrier_3 = threading.Barrier(2, timeout=5.0)
+        seen_3: set[tuple[str, int]] = set()
+        seen_3_lock = threading.Lock()
+
+        def sync_initial_3(table_name: str, row_id: int):
+            key = (table_name, row_id)
+            should_wait = False
+            with seen_3_lock:
+                if key in {("memory_agent", 2), ("memory_agent", 3)} and key not in seen_3:
+                    seen_3.add(key)
+                    should_wait = True
+            if should_wait:
+                barrier_3.wait()
+
+        row1 = make_row(1, succ_cat="agent", succ_id=2)
+        row1["lifecycle_status"] = "superseded"
+        row2 = make_row(2, pred_cat="agent", pred_id=1, succ_cat="agent", succ_id=3)
+        row2["lifecycle_status"] = "superseded"
+        row3 = make_row(3, pred_cat="agent", pred_id=2)
+        db_demote = FakeTransactionalDB(
+            tables={"memory_agent": {1: row1, 2: row2, 3: row3}},
+            on_row_locked=sync_initial_3,
+        )
+        errors.clear()
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_demote.connection),
+            patch.object(api, "invalidate_search_cache"),
+        ):
+            t1 = threading.Thread(target=run_delete, args=(db_demote, "agent", 2))
+            t2 = threading.Thread(target=run_delete, args=(db_demote, "agent", 3))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(set(db_demote.committed_tables["memory_agent"].keys()), {1})
+        self.assertEqual(db_demote.committed_tables["memory_agent"][1]["lifecycle_status"], "archived")
+        self.assertIsNone(db_demote.committed_tables["memory_agent"][1]["superseded_by_id"])
+        self.assertIsNone(db_demote.committed_tables["memory_agent"][1]["superseded_by_category"])
+
     def test_delete_concurrent_standalone_and_supersede_on_same_row(self):
         # Ordering A: delete acquires FOR UPDATE first; supersede waits and gets 404.
         delete_locked = threading.Event()

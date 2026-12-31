@@ -695,10 +695,10 @@ def _ensure_valid_index(
             """
             SELECT i.indisvalid AND i.indisready AS ready
             FROM pg_index i
-            JOIN pg_class c ON c.oid = i.indexrelid
-            WHERE c.relname = %s
+            WHERE i.indexrelid = to_regclass(%s)
+              AND i.indrelid = to_regclass(%s)
             """,
-            (index_name,),
+            (index_name, table_name),
         )
         status = cur.fetchone()
         if status and status["ready"]:

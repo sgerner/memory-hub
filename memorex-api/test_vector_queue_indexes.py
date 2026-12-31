@@ -161,7 +161,10 @@ class VectorAndOperationalIndexBootstrapTests(unittest.TestCase):
             checks = [
                 (sql, params)
                 for sql, params in executed
-                if "i.indisvalid AND i.indisready AS ready" in sql and params == (index_name,)
+                if "i.indisvalid AND i.indisready AS ready" in sql
+                and "i.indexrelid = to_regclass(%s)" in sql
+                and "i.indrelid = to_regclass(%s)" in sql
+                and params == (index_name, expected_sql.split(" ON ")[1].split()[0])
             ]
             self.assertEqual(len(checks), 1, f"expected pg_index validity check for {index_name}")
             drops = [sql for sql, _ in executed if f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}" in sql]
