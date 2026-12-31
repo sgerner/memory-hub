@@ -56,7 +56,7 @@ export type PreviousRevisionComparison = {
 	diff: RevisionDiff | null;
 };
 
-export type MemoryReaderData = {
+export type MemoryDocumentData = {
 	memory: ReaderMemory;
 	title: string;
 	dateLabel: string | null;
@@ -67,11 +67,6 @@ export type MemoryReaderData = {
 	provenanceDetails: ReturnType<typeof buildProvenanceDetails>;
 	isEmail: boolean;
 	/**
-	 * Streamed email thread promise for emails so initial SSR HTML flushes
-	 * before /thread settles; null for non-emails.
-	 */
-	threadStream: Promise<ThreadLoadResult> | null;
-	/**
 	 * Streamed email attachments promise for active emails when originals are
 	 * enabled; null for non-emails, disabled originals, or inactive emails.
 	 */
@@ -81,6 +76,14 @@ export type MemoryReaderData = {
 	 * null for unlinked memories so no /history request is issued.
 	 */
 	historyStream: Promise<HistoryLoadResult> | null;
+};
+
+export type MemoryReaderControlsData = {
+	/**
+	 * Streamed email thread promise for emails so initial SSR HTML flushes
+	 * before /thread settles; null for non-emails.
+	 */
+	threadStream: Promise<ThreadLoadResult> | null;
 	/**
 	 * Streamed related-memory previews and incoming backlinks promise so initial
 	 * memory detail rendering is never blocked by reverse lookups.
@@ -92,6 +95,18 @@ export type MemoryReaderData = {
 	comparePrevious: boolean;
 	/** Populated only when ?compare=previous is set and the memory supersedes a valid predecessor. */
 	previousComparison: PreviousRevisionComparison | null;
+};
+
+export type MemoryReaderData = MemoryDocumentData & MemoryReaderControlsData;
+
+export type MemoryReaderControlsOptions = {
+	related?: boolean;
+	/**
+	 * Loaded primary memory or lazy resolver (e.g. `() => parent().then((d) => d.memory)`).
+	 * Only invoked when `?compare=previous` is requested so query-only navigations
+	 * do not force parent layout loaders to re-run.
+	 */
+	memory?: ReaderMemory | (() => Promise<ReaderMemory>);
 };
 
 const enc = (value: string): string => encodeURIComponent(String(value));
@@ -137,20 +152,18 @@ function dateTimeOf(memory: ReaderMemory): string | null {
 }
 
 /**
- * Loads the reader page data. The primary memory request is authoritative
- * (its errors propagate); email thread/attachments requests degrade
- * gracefully to `null` / `[]` with an `*Unavailable` flag.
+ * Loads the route-parameter-only primary memory document, derived metadata,
+ * and document-scoped streams (`attachmentsStream`, `historyStream`).
+ * The primary memory request is authoritative (its errors propagate);
+ * attachments and history streams degrade gracefully.
  */
-export async function loadMemoryReader(
+export async function loadMemoryDocument(
 	get: GatewayGet,
 	category: string,
 	id: string,
-	searchParams: { get(name: string): string | null },
-	originals = true,
-	related = true
-): Promise<MemoryReaderData> {
+	originals = true
+): Promise<MemoryDocumentData> {
 	validateMemoryReference(category, id, 400);
-	const offset = parseThreadOffset(searchParams);
 	const raw = await get<unknown>(`/v1/memories/${enc(category)}/${enc(id)}`);
 
 	const memory = normalizeMemory(raw, category, id);
@@ -158,25 +171,6 @@ export async function loadMemoryReader(
 		throw error(400, 'Invalid memory reference.');
 	}
 	const isEmail = memory.category === 'emails';
-
-	let threadStream: Promise<ThreadLoadResult> | null = null;
-	if (isEmail) {
-		const threadPath = `/v1/memories/emails/${enc(memory.id)}/thread?limit=${THREAD_LIMIT}&offset=${offset}`;
-		threadStream = (async (): Promise<ThreadLoadResult> => {
-			try {
-				const rawThread = await get<unknown>(threadPath);
-				return {
-					thread: normalizeThread(rawThread, offset, THREAD_LIMIT, memory.id),
-					threadUnavailable: false
-				};
-			} catch {
-				return {
-					thread: null,
-					threadUnavailable: true
-				};
-			}
-		})();
-	}
 
 	let attachmentsStream: Promise<AttachmentsLoadResult> | null = null;
 	if (isEmail && originals && memoryLifecycleStatus(memory) === 'active') {
@@ -216,9 +210,59 @@ export async function loadMemoryReader(
 		})();
 	}
 
+	return {
+		memory,
+		title: memoryTitle(memory),
+		dateLabel: formatMemoryDate(memory),
+		dateTime: dateTimeOf(memory),
+		originalPath: originalHref(memory.category, memory.id),
+		relatedLinks: parseRelatedLinks(memory),
+		provenanceDetails: buildProvenanceDetails(memory),
+		isEmail,
+		attachmentsStream,
+		historyStream
+	};
+}
+
+/**
+ * Loads query-parameter-dependent memory reader controls (`threadStream`,
+ * `relatedStream`, and optional `?compare=previous` diff).
+ * All control fetches degrade gracefully to `null` with `*Unavailable` flags.
+ */
+export async function loadMemoryReaderControls(
+	get: GatewayGet,
+	category: string,
+	id: string,
+	searchParams: { get(name: string): string | null },
+	options: MemoryReaderControlsOptions = {}
+): Promise<MemoryReaderControlsData> {
+	validateMemoryReference(category, id, 400);
+	const related = options.related ?? true;
+	const offset = parseThreadOffset(searchParams);
+	const isEmail = category === 'emails';
+
+	let threadStream: Promise<ThreadLoadResult> | null = null;
+	if (isEmail) {
+		const threadPath = `/v1/memories/emails/${enc(id)}/thread?limit=${THREAD_LIMIT}&offset=${offset}`;
+		threadStream = (async (): Promise<ThreadLoadResult> => {
+			try {
+				const rawThread = await get<unknown>(threadPath);
+				return {
+					thread: normalizeThread(rawThread, offset, THREAD_LIMIT, id),
+					threadUnavailable: false
+				};
+			} catch {
+				return {
+					thread: null,
+					threadUnavailable: true
+				};
+			}
+		})();
+	}
+
 	const includeInactiveRelated =
 		searchParams.get('include_inactive') === 'true' || searchParams.get('related_inactive') === 'true';
-	const relatedBasePath = `/v1/memories/${enc(memory.category)}/${enc(memory.id)}/related`;
+	const relatedBasePath = `/v1/memories/${enc(category)}/${enc(id)}/related`;
 	const relatedPath = includeInactiveRelated
 		? `${relatedBasePath}?include_inactive=true`
 		: relatedBasePath;
@@ -239,54 +283,70 @@ export async function loadMemoryReader(
 	const relatedStream = related ? loadRelated() : null;
 
 	const comparePrevious = searchParams.get('compare') === 'previous';
-	const supersedes = supersessionTarget(memory, 'supersedes');
 	let previousComparison: PreviousRevisionComparison | null = null;
-	if (comparePrevious && supersedes) {
-		try {
-			const rawPrevious = await get<unknown>(
-				`/v1/memories/${enc(supersedes.category)}/${enc(supersedes.id)}`
-			);
-			const previous = normalizeMemory(rawPrevious, supersedes.category, supersedes.id);
-			if (previous.category !== supersedes.category || previous.id !== supersedes.id) {
+	if (comparePrevious && options.memory) {
+		const memory = typeof options.memory === 'function' ? await options.memory() : options.memory;
+		const supersedes = supersessionTarget(memory, 'supersedes');
+		if (supersedes) {
+			try {
+				const rawPrevious = await get<unknown>(
+					`/v1/memories/${enc(supersedes.category)}/${enc(supersedes.id)}`
+				);
+				const previous = normalizeMemory(rawPrevious, supersedes.category, supersedes.id);
+				if (previous.category !== supersedes.category || previous.id !== supersedes.id) {
+					previousComparison = {
+						target: supersedes,
+						previous: null,
+						unavailable: true,
+						diff: null
+					};
+				} else {
+					previousComparison = {
+						target: supersedes,
+						previous,
+						unavailable: false,
+						diff: computeLineDiff(previous.document, memory.document)
+					};
+				}
+			} catch {
 				previousComparison = {
 					target: supersedes,
 					previous: null,
 					unavailable: true,
 					diff: null
 				};
-			} else {
-				previousComparison = {
-					target: supersedes,
-					previous,
-					unavailable: false,
-					diff: computeLineDiff(previous.document, memory.document)
-				};
 			}
-		} catch {
-			previousComparison = {
-				target: supersedes,
-				previous: null,
-				unavailable: true,
-				diff: null
-			};
 		}
 	}
 
 	return {
-		memory,
-		title: memoryTitle(memory),
-		dateLabel: formatMemoryDate(memory),
-		dateTime: dateTimeOf(memory),
-		originalPath: originalHref(memory.category, memory.id),
-		relatedLinks: parseRelatedLinks(memory),
-		provenanceDetails: buildProvenanceDetails(memory),
-		isEmail,
 		threadStream,
-		attachmentsStream,
-		historyStream,
 		relatedStream,
 		includeInactiveRelated,
 		comparePrevious,
 		previousComparison
 	};
+}
+
+/**
+ * Loads the complete reader page data by composing `loadMemoryDocument` and
+ * `loadMemoryReaderControls`.
+ */
+export async function loadMemoryReader(
+	get: GatewayGet,
+	category: string,
+	id: string,
+	searchParams: { get(name: string): string | null },
+	originals = true,
+	related = true
+): Promise<MemoryReaderData> {
+	const document = await loadMemoryDocument(get, category, id, originals);
+	const controls = await loadMemoryReaderControls(
+		get,
+		document.memory.category,
+		document.memory.id,
+		searchParams,
+		{ related, memory: document.memory }
+	);
+	return { ...document, ...controls };
 }
