@@ -37,6 +37,8 @@
 	let pendingSubmitter: HTMLElement | null = null;
 	let providerTitleEl = $state<HTMLHeadingElement | undefined>();
 	let chatgptAccountFormEl = $state<HTMLFormElement | undefined>();
+	let apiProviderEl = $state<HTMLSelectElement | undefined>();
+	let apiModelEl = $state<HTMLInputElement | undefined>();
 
 	const chatgpt = $derived(status.chatgpt);
 	const selectedModel = $derived(models.find((model) => model.id === modelId));
@@ -86,6 +88,16 @@
 		}
 	}
 
+	function retryCatalogLoad() {
+		const target = providers.length > 0 ? apiModelEl : apiProviderEl;
+		if (providers.length > 0) {
+			void loadModels();
+		} else {
+			void loadProviders();
+		}
+		void restoreFocus(target ?? null);
+	}
+
 	async function restoreFocus(submitter: HTMLElement | null) {
 		await tick();
 		if (document.activeElement !== document.body) return;
@@ -93,7 +105,8 @@
 			submitter instanceof HTMLElement &&
 			submitter.isConnected &&
 			!(submitter instanceof HTMLButtonElement && submitter.disabled) &&
-			!(submitter instanceof HTMLInputElement && submitter.disabled)
+			!(submitter instanceof HTMLInputElement && submitter.disabled) &&
+			!(submitter instanceof HTMLSelectElement && submitter.disabled)
 		) {
 			submitter.focus();
 			return;
@@ -285,6 +298,7 @@
 							class="select"
 							name="provider"
 							required
+							bind:this={apiProviderEl}
 							bind:value={providerId}
 							onchange={() => {
 								modelId = '';
@@ -308,6 +322,7 @@
 							placeholder={providerId ? 'Type to search' : 'Choose a provider first'}
 							aria-describedby="api-model-detail"
 							required
+							bind:this={apiModelEl}
 							bind:value={modelId}
 						/>
 						<datalist id="api-models">
@@ -338,7 +353,7 @@
 				{#if loadError}
 					<p class="text-sm text-error-300" role="alert">
 						{loadError}
-						<button class="cursor-pointer text-primary-400 underline underline-offset-4 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" type="button" onclick={() => (providers.length > 0 ? loadModels() : loadProviders())}>Try again</button>
+						<button class="cursor-pointer text-primary-400 underline underline-offset-4 transition-colors hover:text-primary-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400" type="button" onclick={retryCatalogLoad}>Try again</button>
 					</p>
 				{/if}
 			{/if}

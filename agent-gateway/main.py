@@ -1496,7 +1496,7 @@ class MemoryService:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
 
-    async def store(self, item: MemoryStore, supersedes_id: str | None = None) -> dict[str, Any]:
+    async def store(self, item: MemoryStore) -> dict[str, Any]:
         protect_mail_identity(item.category, item.metadata)
         metadata = {
             **item.metadata,
@@ -1510,8 +1510,6 @@ class MemoryService:
             "created_by": item.source_agent,
             "needs_enrichment": True,
         }
-        if supersedes_id is not None:
-            metadata["supersedes_id"] = supersedes_id
         payload = {"content": item.content, "category": item.category, "metadata": metadata}
         if item.related_to:
             payload["related_to"] = item.related_to
@@ -2693,7 +2691,6 @@ class MemoryService:
             "recorded_at": now,
             "created_by": item.source_agent,
             "needs_enrichment": True,
-            "supersedes_id": item.previous_id,
         }
         previous_metadata = {
             "lifecycle_status": "archived",

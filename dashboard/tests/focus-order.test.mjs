@@ -2727,5 +2727,289 @@ test('Enrichment provider controls and records project filter Clear restore keyb
 	);
 	assert.equal(afterPendingToSignedIn.tag, 'BUTTON');
 	assert.equal(afterPendingToSignedIn.text, 'Sign out');
+
+	// 2g. API key catalog load errors: Try again via Enter and Space restores focus to #api-provider / #api-model
+	await cdp.send('Fetch.enable', {
+		patterns: [{ urlPattern: '*/settings/enrichment*' }]
+	});
+
+	const queuedResponses = [];
+	let pendingPausedRequest = null;
+	let waitForPausedResolve = null;
+
+	const waitForPausedCatalogRequest = () => {
+		if (pendingPausedRequest) {
+			const req = pendingPausedRequest;
+			pendingPausedRequest = null;
+			return Promise.resolve(req);
+		}
+		return new Promise((resolve) => {
+			waitForPausedResolve = resolve;
+		});
+	};
+
+	const fulfillCatalogRequest = async (requestId, statusCode, payload) => {
+		await cdp.send('Fetch.fulfillRequest', {
+			requestId,
+			responseCode: statusCode,
+			responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+			body: Buffer.from(JSON.stringify(payload)).toString('base64')
+		});
+	};
+
+	cdp.on('Fetch.requestPaused', async (params) => {
+		const url = new URL(params.request.url);
+		if (url.searchParams.has('status')) {
+			await cdp.send('Fetch.continueRequest', { requestId: params.requestId });
+			return;
+		}
+		const next = queuedResponses.shift();
+		if (next && !next.hold) {
+			await fulfillCatalogRequest(params.requestId, next.statusCode, next.payload);
+			return;
+		}
+		const paused = { requestId: params.requestId, url: `${url.pathname}${url.search}`, next };
+		if (waitForPausedResolve) {
+			const resolve = waitForPausedResolve;
+			waitForPausedResolve = null;
+			resolve(paused);
+		} else {
+			pendingPausedRequest = paused;
+		}
+	});
+
+	// Switch to API key radio; initial provider list fetch fails with HTTP 500.
+	queuedResponses.push({
+		statusCode: 500,
+		payload: { message: 'Could not load providers.' }
+	});
+	await cdp.evaluate(`
+		(() => {
+			const radio = document.querySelector('input[name="provider-type"][value="api_key"]');
+			radio.click();
+		})()
+	`);
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('[role="alert"] button')).some(
+			(btn) => btn.textContent?.trim() === 'Try again'
+		)
+	`);
+
+	// Retry provider catalog via Enter -> focus moves to #api-provider during loading and stays after repeated 500.
+	queuedResponses.push({
+		hold: true,
+		statusCode: 500,
+		payload: { message: 'Provider catalog still unavailable.' }
+	});
+	await cdp.evaluate(`
+		(() => {
+			const btn = Array.from(document.querySelectorAll('[role="alert"] button')).find(
+				(b) => b.textContent?.trim() === 'Try again'
+			);
+			btn.focus();
+		})()
+	`);
+	const pausedProviderRetry1Promise = waitForPausedCatalogRequest();
+	await cdp.pressEnter();
+	const pausedProviderRetry1 = await pausedProviderRetry1Promise;
+	await cdp.waitForCondition(`
+		!Array.from(document.querySelectorAll('[role="alert"] button')).some(
+			(btn) => btn.textContent?.trim() === 'Try again'
+		)
+	`);
+	const duringProviderRetryEnter = await activeSummary();
+	assert.notEqual(
+		duringProviderRetryEnter.tag,
+		'BODY',
+		'Provider Try again via Enter must not drop focus to BODY during loading'
+	);
+	assert.equal(duringProviderRetryEnter.tag, 'SELECT');
+	assert.equal(duringProviderRetryEnter.id, 'api-provider');
+
+	await fulfillCatalogRequest(
+		pausedProviderRetry1.requestId,
+		pausedProviderRetry1.next.statusCode,
+		pausedProviderRetry1.next.payload
+	);
+	await cdp.waitForCondition(`
+		document.querySelector('[role="alert"]')?.textContent?.includes('Provider catalog still unavailable.')
+	`);
+	const afterProviderRepeatedError = await activeSummary();
+	assert.notEqual(
+		afterProviderRepeatedError.tag,
+		'BODY',
+		'Provider Try again via Enter must not drop focus to BODY after repeated error'
+	);
+	assert.equal(afterProviderRepeatedError.tag, 'SELECT');
+	assert.equal(afterProviderRepeatedError.id, 'api-provider');
+
+	// Retry provider catalog via Space -> focus moves to #api-provider during loading and stays after 200 recovery.
+	queuedResponses.push({
+		hold: true,
+		statusCode: 200,
+		payload: [
+			{ id: 'anthropic', name: 'Anthropic' },
+			{ id: 'openai', name: 'OpenAI' }
+		]
+	});
+	await cdp.evaluate(`
+		(() => {
+			const btn = Array.from(document.querySelectorAll('[role="alert"] button')).find(
+				(b) => b.textContent?.trim() === 'Try again'
+			);
+			btn.focus();
+		})()
+	`);
+	const pausedProviderRetry2Promise = waitForPausedCatalogRequest();
+	await cdp.pressSpace();
+	const pausedProviderRetry2 = await pausedProviderRetry2Promise;
+	await cdp.waitForCondition(`
+		!Array.from(document.querySelectorAll('[role="alert"] button')).some(
+			(btn) => btn.textContent?.trim() === 'Try again'
+		)
+	`);
+	const duringProviderRetrySpace = await activeSummary();
+	assert.notEqual(
+		duringProviderRetrySpace.tag,
+		'BODY',
+		'Provider Try again via Space must not drop focus to BODY during loading'
+	);
+	assert.equal(duringProviderRetrySpace.tag, 'SELECT');
+	assert.equal(duringProviderRetrySpace.id, 'api-provider');
+
+	await fulfillCatalogRequest(
+		pausedProviderRetry2.requestId,
+		pausedProviderRetry2.next.statusCode,
+		pausedProviderRetry2.next.payload
+	);
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('#api-provider option')).some((opt) => opt.value === 'openai')
+	`);
+	const afterProviderRecovery = await activeSummary();
+	assert.notEqual(
+		afterProviderRecovery.tag,
+		'BODY',
+		'Provider Try again via Space must not drop focus to BODY after recovery'
+	);
+	assert.equal(afterProviderRecovery.tag, 'SELECT');
+	assert.equal(afterProviderRecovery.id, 'api-provider');
+
+	// Select a provider; initial model list fetch fails with HTTP 500.
+	queuedResponses.push({
+		statusCode: 500,
+		payload: { message: 'Could not load models.' }
+	});
+	await cdp.evaluate(`
+		(() => {
+			const select = document.querySelector('#api-provider');
+			select.value = 'openai';
+			select.dispatchEvent(new Event('change', { bubbles: true }));
+		})()
+	`);
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('[role="alert"] button')).some(
+			(btn) => btn.textContent?.trim() === 'Try again'
+		)
+	`);
+
+	// Retry model catalog via Enter -> focus moves to #api-model during loading and stays after repeated 500.
+	queuedResponses.push({
+		hold: true,
+		statusCode: 500,
+		payload: { message: 'Model catalog still unavailable.' }
+	});
+	await cdp.evaluate(`
+		(() => {
+			const btn = Array.from(document.querySelectorAll('[role="alert"] button')).find(
+				(b) => b.textContent?.trim() === 'Try again'
+			);
+			btn.focus();
+		})()
+	`);
+	const pausedModelRetry1Promise = waitForPausedCatalogRequest();
+	await cdp.pressEnter();
+	const pausedModelRetry1 = await pausedModelRetry1Promise;
+	await cdp.waitForCondition(`
+		!Array.from(document.querySelectorAll('[role="alert"] button')).some(
+			(btn) => btn.textContent?.trim() === 'Try again'
+		)
+	`);
+	const duringModelRetryEnter = await activeSummary();
+	assert.notEqual(
+		duringModelRetryEnter.tag,
+		'BODY',
+		'Model Try again via Enter must not drop focus to BODY during loading'
+	);
+	assert.equal(duringModelRetryEnter.tag, 'INPUT');
+	assert.equal(duringModelRetryEnter.id, 'api-model');
+
+	await fulfillCatalogRequest(
+		pausedModelRetry1.requestId,
+		pausedModelRetry1.next.statusCode,
+		pausedModelRetry1.next.payload
+	);
+	await cdp.waitForCondition(`
+		document.querySelector('[role="alert"]')?.textContent?.includes('Model catalog still unavailable.')
+	`);
+	const afterModelRepeatedError = await activeSummary();
+	assert.notEqual(
+		afterModelRepeatedError.tag,
+		'BODY',
+		'Model Try again via Enter must not drop focus to BODY after repeated error'
+	);
+	assert.equal(afterModelRepeatedError.tag, 'INPUT');
+	assert.equal(afterModelRepeatedError.id, 'api-model');
+
+	// Retry model catalog via Space -> focus moves to #api-model during loading and stays after 200 recovery.
+	queuedResponses.push({
+		hold: true,
+		statusCode: 200,
+		payload: [
+			{ id: 'gpt-4o-mini', name: 'GPT-4o mini', input_cost: 0.15, output_cost: 0.6 }
+		]
+	});
+	await cdp.evaluate(`
+		(() => {
+			const btn = Array.from(document.querySelectorAll('[role="alert"] button')).find(
+				(b) => b.textContent?.trim() === 'Try again'
+			);
+			btn.focus();
+		})()
+	`);
+	const pausedModelRetry2Promise = waitForPausedCatalogRequest();
+	await cdp.pressSpace();
+	const pausedModelRetry2 = await pausedModelRetry2Promise;
+	await cdp.waitForCondition(`
+		!Array.from(document.querySelectorAll('[role="alert"] button')).some(
+			(btn) => btn.textContent?.trim() === 'Try again'
+		)
+	`);
+	const duringModelRetrySpace = await activeSummary();
+	assert.notEqual(
+		duringModelRetrySpace.tag,
+		'BODY',
+		'Model Try again via Space must not drop focus to BODY during loading'
+	);
+	assert.equal(duringModelRetrySpace.tag, 'INPUT');
+	assert.equal(duringModelRetrySpace.id, 'api-model');
+
+	await fulfillCatalogRequest(
+		pausedModelRetry2.requestId,
+		pausedModelRetry2.next.statusCode,
+		pausedModelRetry2.next.payload
+	);
+	await cdp.waitForCondition(`
+		Array.from(document.querySelectorAll('#api-models option')).some((opt) => opt.value === 'gpt-4o-mini')
+	`);
+	const afterModelRecovery = await activeSummary();
+	assert.notEqual(
+		afterModelRecovery.tag,
+		'BODY',
+		'Model Try again via Space must not drop focus to BODY after recovery'
+	);
+	assert.equal(afterModelRecovery.tag, 'INPUT');
+	assert.equal(afterModelRecovery.id, 'api-model');
+
+	await cdp.send('Fetch.disable');
 });
 
