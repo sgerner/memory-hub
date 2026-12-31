@@ -731,13 +731,13 @@
 								{#if item.actor}<span class="text-sm text-surface-300">{item.actor}</span>{/if}
 								{#if item.draft_id}
 									<a
-										class="text-sm font-medium text-primary-300 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+										class="text-sm font-medium text-primary-300 underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 										href={mailHref({ account: item.account, draft_id: item.draft_id })}>Review draft</a
 									>
 								{/if}
 								{#if item.memory_id}
 									<a
-										class="text-sm font-medium text-primary-300 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+										class="text-sm font-medium text-primary-300 underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 										href={'/memories/emails/' + encodeURIComponent(item.memory_id)}>View message</a
 									>
 								{/if}
