@@ -185,8 +185,18 @@ test('read-only dashboard forms disable invalidateAll while mutating forms keep 
 	// Both makeEnhancer helpers disable invalidateAll and use targeted invalidate(...)
 	assert.match(
 		mailSource,
-		/makeEnhancer\s*=\s*\(\s*action:\s*string,\s*options\?:\s*\{\s*invalidate\?:\s*string\s*\|\s*false\s*\|\s*\(\(formElement:\s*HTMLFormElement\)\s*=>\s*string\s*\|\s*false\);\s*\}\s*\)/,
+		/makeEnhancer\s*=\s*\(\s*action:\s*string,\s*options\?:\s*\{\s*invalidate\?:\s*string\s*\|\s*false\s*\|\s*\(\(submittedFolder:\s*string\)\s*=>\s*string\s*\|\s*false\);\s*\}\s*\)/,
 		'mail makeEnhancer should accept optional targeted invalidate option'
+	);
+	assert.match(
+		mailSource,
+		/const\s+submittedFolder\s*=\s*String\(formData\.get\('folder'\)\s*\?\?\s*''\)\.trim\(\)/,
+		'mail makeEnhancer should capture submittedFolder from formData at submit time'
+	);
+	assert.match(
+		mailSource,
+		/isSameMailFolder\(destination,\s*data\.folder\)\s*\|\|\s*isAllMailFolder\(data\.folder\)/,
+		'moveInvalidateTarget should also invalidate app:mail on Gmail All Mail folders'
 	);
 	assert.match(
 		mailSource,

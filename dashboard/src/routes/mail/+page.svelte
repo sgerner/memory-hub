@@ -8,6 +8,7 @@
 	import {
 		applyMailMessageDeltas,
 		firstPageHref,
+		isAllMailFolder,
 		isArchiveFolder,
 		isDraftsFolder,
 		isSameMailFolder,
@@ -64,25 +65,25 @@
 
 	const isNavigatingMail = $derived(navigating.to?.url.pathname === '/mail');
 
-	const moveInvalidateTarget = (formElement: HTMLFormElement): string | false => {
-		const folderControl = formElement.elements.namedItem('folder');
-		const destination = folderControl instanceof HTMLInputElement ? folderControl.value : '';
-		return isSameMailFolder(destination, data.folder) ? 'app:mail' : false;
-	};
+	const moveInvalidateTarget = (destination: string): string | false =>
+		isSameMailFolder(destination, data.folder) || isAllMailFolder(data.folder) ? 'app:mail' : false;
 
 	const makeEnhancer = (
 		action: string,
 		options?: {
-			invalidate?: string | false | ((formElement: HTMLFormElement) => string | false);
+			invalidate?: string | false | ((submittedFolder: string) => string | false);
 		}
 	) => {
 		return ({
 			formElement,
+			formData,
 			submitter
 		}: {
 			formElement: HTMLFormElement;
+			formData: FormData;
 			submitter: HTMLElement | null;
 		}) => {
+			const submittedFolder = String(formData.get('folder') ?? '').trim();
 			const memoryIdControl = formElement.elements.namedItem('memory_id');
 			const memoryId = memoryIdControl instanceof HTMLInputElement ? memoryIdControl.value : '';
 			const messageIndex = memoryId
@@ -101,12 +102,6 @@
 				result: { type: string; data?: unknown };
 				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
 			}) => {
-				const invalidateTarget =
-					typeof options?.invalidate === 'function'
-						? options.invalidate(formElement)
-						: options?.invalidate === undefined
-							? 'app:mail'
-							: options.invalidate;
 				try {
 					await update({ reset: action !== 'draft', invalidateAll: false });
 					const actionData =
@@ -115,6 +110,12 @@
 						typeof result.data === 'object'
 							? (result.data as FormResult)
 							: null;
+					const invalidateTarget =
+						typeof options?.invalidate === 'function'
+							? options.invalidate(actionData?.folder ?? submittedFolder)
+							: options?.invalidate === undefined
+								? 'app:mail'
+								: options.invalidate;
 					if (actionData?.nextRequestId) {
 						ensureCurrentNonceState();
 						requestIdOverrides = { ...requestIdOverrides, [action]: actionData.nextRequestId };
