@@ -9,6 +9,8 @@ import re
 
 HOOK_SOURCES = ("codex-hook", "claude-hook", "antigravity-hook")
 MIN_AGE_SECONDS = 7 * 86400
+# Bump when changing LESSON, STATUS, or pruning eligibility rules to trigger a one-time full rescan.
+RULE_VERSION = "1"
 
 # Any of these words means the note may hold more than a status report.
 LESSON = re.compile(
