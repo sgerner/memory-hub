@@ -1127,7 +1127,7 @@ async function runMemory(args, { positional, options, filterArgs }) {
         const categoryValues = options.category ?? [];
         const category = Array.isArray(categoryValues) ? categoryValues.at(-1) : categoryValues;
         const targetCategory = category || "agent";
-        result = await request("/v1/memories", "POST", {
+        result = await request(options["dry-run"] ? "/v1/memories/preview" : "/v1/memories", "POST", {
           content: positional[0],
           category: targetCategory,
           kind: options.kind,

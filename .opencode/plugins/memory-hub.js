@@ -484,7 +484,7 @@ function memoryTools(worktree) {
         }
         const relatedTo = parseRelatedTo(args.relatedTo);
         return memoryOutput(
-          await gatewayRequest("/v1/memories", {
+          await gatewayRequest(args.dryRun ? "/v1/memories/preview" : "/v1/memories", {
             method: "POST",
             body: {
               content: args.content,

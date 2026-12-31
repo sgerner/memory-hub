@@ -296,6 +296,7 @@ for (const target of MCP_SERVERS) {
     });
     assert.ok(!defaultRes.isError, `memory_store default failed: ${defaultRes.content?.[0]?.text}`);
     const defaultBody = gateway.requests.at(-1).body;
+    assert.equal(gateway.requests.at(-1).path, "/v1/memories");
     assert.equal('check_similar' in defaultBody, false);
     assert.equal('dry_run' in defaultBody, false);
 
@@ -306,6 +307,7 @@ for (const target of MCP_SERVERS) {
     });
     assert.ok(!checkRes.isError, `memory_store checkSimilar failed: ${checkRes.content?.[0]?.text}`);
     const checkBody = gateway.requests.at(-1).body;
+    assert.equal(gateway.requests.at(-1).path, "/v1/memories");
     assert.equal(checkBody.check_similar, true);
     assert.equal('dry_run' in checkBody, false);
 
@@ -316,6 +318,7 @@ for (const target of MCP_SERVERS) {
     });
     assert.ok(!dryRes.isError, `memory_store dryRun failed: ${dryRes.content?.[0]?.text}`);
     const dryBody = gateway.requests.at(-1).body;
+    assert.equal(gateway.requests.at(-1).path, "/v1/memories/preview");
     assert.equal(dryBody.dry_run, true);
     assert.equal('check_similar' in dryBody, false);
   });

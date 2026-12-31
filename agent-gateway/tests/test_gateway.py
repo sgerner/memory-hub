@@ -1059,7 +1059,7 @@ def test_supersede_delegates_to_single_backend_call(monkeypatch):
     assert payload["category"] == "agent"
     assert payload["content"] == "Updated fact"
     assert payload["metadata"]["lifecycle_status"] == "active"
-    assert payload["metadata"]["supersedes_id"] == "12"
+    assert "supersedes_id" not in payload["metadata"]
     assert payload["metadata"]["created_by"] == "tester"
     assert payload["metadata"]["topic"] == "billing"
     assert payload["previous_metadata"]["lifecycle_status"] == "archived"
@@ -8871,7 +8871,7 @@ def test_supersede_expired_ephemeral_memory_archives_previous_and_creates_active
         assert sent["previous_metadata"]["archive_reason"] == "Promote expired triage notes"
         assert sent["metadata"]["lifecycle_status"] == "active"
         assert sent["metadata"]["retention"] == "normal"
-        assert sent["metadata"]["supersedes_id"] == "doc-ephemeral-042"
+        assert "supersedes_id" not in sent["metadata"]
         assert sent["inherit_project_scope"] is True
 
         archived_prev = client.get("/v1/memories/documents/doc-ephemeral-042", headers=headers).json()
@@ -10756,6 +10756,43 @@ def test_store_dry_run_enforces_category_and_mail_identity_permissions(monkeypat
         )
         assert resp.status_code == 422
         assert module.service.backend.calls == []
+
+
+def test_memory_preview_forces_dry_run_and_never_writes(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        response = client.post(
+            "/v1/memories/preview",
+            headers=headers,
+            json={"content": "Preview this rule.", "dry_run": False},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["stored"] is False
+    assert [path for path, _ in module.service.backend.calls] == ["/search"]
+
+
+@pytest.mark.parametrize("flag", ["dry_run", "check_similar"])
+def test_memory_supersede_rejects_store_only_flags_before_write(monkeypatch, flag):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        response = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "old-1",
+                "content": "Replacement rule.",
+                flag: True,
+            },
+        )
+
+    assert response.status_code == 422
+    assert module.service.backend.calls == []
 
 
 

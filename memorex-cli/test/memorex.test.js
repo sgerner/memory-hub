@@ -1403,12 +1403,14 @@ test("memorex store supports --check-similar and --dry-run and documents them in
     // --dry-run forwards dry_run: true.
     await run(["store", "Preview changed decision.", "--dry-run"]);
     const dryReq = gateway.requests.at(-1);
+    assert.equal(dryReq.url, "/v1/memories/preview");
     assert.equal(dryReq.body.dry_run, true);
     assert.equal("check_similar" in dryReq.body, false);
 
     // Both flags can be passed together.
     await run(["store", "Preview with both flags.", "--check-similar", "--dry-run"]);
     const bothReq = gateway.requests.at(-1);
+    assert.equal(bothReq.url, "/v1/memories/preview");
     assert.equal(bothReq.body.check_similar, true);
     assert.equal(bothReq.body.dry_run, true);
   } finally {

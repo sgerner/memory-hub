@@ -1319,6 +1319,12 @@ class MemorySupersede(MemoryStore):
             self.category = resolve_supersede_category(self.previous_category)
         return self
 
+    @model_validator(mode="after")
+    def reject_store_only_options(self) -> "MemorySupersede":
+        if self.check_similar or self.dry_run:
+            raise ValueError("check_similar and dry_run are only supported for memory_store")
+        return self
+
 
 class Backend:
     def __init__(self) -> None:
@@ -2570,7 +2576,6 @@ class MemoryService:
             "recorded_at": now,
             "created_by": item.source_agent,
             "needs_enrichment": True,
-            "supersedes_id": item.previous_id,
         }
         previous_metadata = {
             "lifecycle_status": "archived",
@@ -3252,6 +3257,11 @@ async def ready():
 @app.post("/v1/memories", dependencies=[Depends(require_gateway_token)])
 async def store_memory(item: MemoryStore) -> dict[str, Any]:
     return await service.store(item)
+
+
+@app.post("/v1/memories/preview", dependencies=[Depends(require_gateway_token)])
+async def preview_memory(item: MemoryStore) -> dict[str, Any]:
+    return await service.store(item.model_copy(update={"dry_run": True}))
 
 
 @app.post("/v1/recall", dependencies=[Depends(require_gateway_token)])

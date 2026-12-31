@@ -569,6 +569,25 @@ test("OpenCode write tools forward optional relatedTo and enforce 50-item limit"
   assert.equal(requests.length, countBefore);
 });
 
+test("OpenCode memory_store routes dry runs through the preview endpoint", async (t) => {
+  process.env.MEMORY_GATEWAY_TOKEN = "test";
+  delete process.env.MEMORY_HUB_PROFILE;
+  delete process.env.MEMORY_HUB_PROJECT;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url: String(url), body: JSON.parse(init.body) });
+    return Response.json({ stored: false });
+  });
+
+  const { tool } = await MemoryHubPlugin({ worktree: "/projects/demo" });
+  await tool.memory_store.execute({ content: "Preview only.", dryRun: true });
+  assert.match(requests[0].url, /\/v1\/memories\/preview$/);
+  assert.equal(requests[0].body.dry_run, true);
+
+  await tool.memory_store.execute({ content: "Persist normally." });
+  assert.match(requests[1].url, /\/v1\/memories$/);
+});
+
 test("OpenCode memory_supersede forwards importance, confidence, and retention with defaults and range schema", async (t) => {
   process.env.MEMORY_GATEWAY_TOKEN = "test";
   delete process.env.MEMORY_HUB_PROFILE;

@@ -539,7 +539,7 @@ server.registerTool(
   },
   async ({ content, category, kind, importance, confidence, retention, sourceAgent, metadata, relatedTo, checkSimilar, dryRun }) =>
     textResult(
-      await gatewayRequest("/v1/memories", {
+      await gatewayRequest(dryRun ? "/v1/memories/preview" : "/v1/memories", {
         method: "POST",
         body: {
           content,
