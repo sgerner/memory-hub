@@ -5,7 +5,7 @@
 ## Collection protocol
 
 1. Choose a small set of representative tasks and assign each an opaque ID such as `t01`. Reuse that ID for all three runs. Never put prompts, answers, memory text, names, email addresses, or other identifying details in this file.
-2. Run each task once under every condition. Keep model, prompt, tool access, temperature, output limit, and grading method fixed. Randomize condition order if practical to reduce order effects.
+2. Run each task once under every condition. Keep model, prompt, tool access, temperature, output limit, and grading method fixed. For the `none` condition, start the agent with `MEMORY_HUB_HOOK_MODE=off` so automatic hooks skip recall and auto-save without modifying global hook settings (or use `.memory-hub-ignore` to exclude an entire repository). Randomize condition order if practical to reduce order effects.
 3. Record one JSON object per run. `input_tokens` and `output_tokens` should use the same provider usage field or tokenizer estimate in every condition. Use `null` when unavailable. `elapsed_ms` is end-to-end wall time for the run, including recall overhead when present.
 4. Grade quality from 0 (incorrect or unusable) to 4 (fully correct and useful) using the same rubric across conditions. Set `actionable_memory_use` true only when recalled information materially changed a useful decision or action. Count observable errors and count repeated mistakes only when the task repeats a previously observed error. Store counts, never descriptions.
 5. Keep the JSONL local, review it for accidental free text, then summarize it. The strict schema rejects extra keys to reduce the chance of logging raw content.
