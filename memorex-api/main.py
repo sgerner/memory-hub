@@ -6646,6 +6646,7 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                                 "supersedes_id",
                                 "superseded_by_category",
                                 "superseded_by_id",
+                                "lifecycle_status",
                             )
                             if col in neighbor_cols_map[n_table]
                         ]
@@ -6697,6 +6698,16 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                         if "superseded_by_category" in pred_cols:
                             pred_sets.append("superseded_by_category = %s")
                             pred_vals.append(new_forward[0] if new_forward is not None else None)
+                        if (
+                            new_forward is None
+                            and "lifecycle_status" in pred_cols
+                            and normalize_lifecycle_status_write_value(
+                                neighbor_rows[(pred_cat, pred_id)].get("lifecycle_status")
+                            )
+                            == "superseded"
+                        ):
+                            pred_sets.append("lifecycle_status = %s")
+                            pred_vals.append("archived")
                         if pred_sets:
                             pred_vals.append(pred_id)
                             cur.execute(
