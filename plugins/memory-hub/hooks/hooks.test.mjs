@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1238,6 +1238,10 @@ test('hookMode and hasIgnoreMarker unit behavior matches specification in both h
   const plainChild = path.join(outerWithIgnore, 'plain-child', 'deep');
   await mkdir(plainChild, { recursive: true });
 
+  // Symlinked directory pointing into a subdirectory of an ignored repo
+  const symlinkIntoIgnored = path.join(tmpRoot, 'link-to-ignored-sub');
+  await symlink(ignoredNested, symlinkIntoIgnored);
+
   for (const [name, mod] of [['Codex', codexMod], ['Antigravity', agMod]]) {
     assert.equal(mod.hookMode(undefined), 'auto', `${name}: undefined`);
     assert.equal(mod.hookMode(''), 'auto', `${name}: empty`);
@@ -1251,6 +1255,7 @@ test('hookMode and hasIgnoreMarker unit behavior matches specification in both h
 
     assert.equal(mod.hasIgnoreMarker(ignoredRepo), true, `${name}: repo root marker`);
     assert.equal(mod.hasIgnoreMarker(ignoredNested), true, `${name}: nested subdir marker`);
+    assert.equal(mod.hasIgnoreMarker(symlinkIntoIgnored), true, `${name}: symlink into ignored repo`);
     assert.equal(mod.hasIgnoreMarker(innerSub), false, `${name}: stops at .git dir boundary`);
     assert.equal(mod.hasIgnoreMarker(worktreeSub), false, `${name}: stops at .git file boundary`);
     assert.equal(mod.hasIgnoreMarker(dirMarkerRepo), false, `${name}: directory marker ignored`);
@@ -1344,7 +1349,7 @@ test('both hooks enforce MEMORY_HUB_HOOK_MODE across off, invalid, recall-only, 
     });
   }
 
-  await t.test('mode=recall-only returns recall hits and skips turn-state writes and /v1/memories', async (t) => {
+  await t.test('mode=recall-only returns recall hits, deduplicates Antigravity without storing prompt text, and skips /v1/memories', async (t) => {
     const harness = await makeHarness(t, () => ({
       results: [{ category: 'agent', id: 302, summary: 'Use pinned staging proxy certificate.' }],
     }));
@@ -1384,10 +1389,19 @@ test('both hooks enforce MEMORY_HUB_HOOK_MODE across off, invalid, recall-only, 
     assert.equal(agPre.output.injectSteps.length, 1);
     assert.match(agPre.output.injectSteps[0].ephemeralMessage, /Use pinned staging proxy certificate/);
     const agTurnPath = path.join(harness.stateDir, 'turns', 'conv-recall-only.json');
-    assert.equal(fs.existsSync(agTurnPath), false);
+    assert.equal(fs.existsSync(agTurnPath), true);
+    const agDedupState = JSON.parse(fs.readFileSync(agTurnPath, 'utf8'));
+    assert.equal(agDedupState.prompt, '');
+    assert.match(agDedupState.promptHash, /^[a-f0-9]{64}$/);
 
-    await mkdir(path.dirname(agTurnPath), { recursive: true });
-    await writeFile(agTurnPath, JSON.stringify({ prompt: recallPrompt, cwd: harness.root, profile: 'coding' }), 'utf8');
+    // Second pre-invocation for the same prompt deduplicates recall
+    const agPreSecond = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-recall-only',
+      transcriptPath,
+      cwd: harness.root,
+    }, env);
+    assert.deepEqual(agPreSecond.output, { injectSteps: [] });
+
     const agStop = await runHook(harness, antigravityHook, 'stop', {
       fullyIdle: true,
       conversationId: 'conv-recall-only',

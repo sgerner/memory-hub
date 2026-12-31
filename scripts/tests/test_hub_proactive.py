@@ -533,4 +533,3 @@ def test_parallel_sql_error_isolated_and_session_recovers(tmp_path, monkeypatch)
     # Initial session failed on operations and recovered cleanly for remaining queries.
     assert len(popen_calls) == 2
     assert runner["pump"]["sql"].__globals__["_SQL_SESSION"] is None
-
