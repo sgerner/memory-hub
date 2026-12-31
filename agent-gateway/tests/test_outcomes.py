@@ -240,7 +240,7 @@ def test_schema_upgrades_from_v1_to_v2_with_indexes(tmp_path):
     assert listed["items"][0]["id"] == "f1"
 
     with sqlite3.connect(db_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == outcomes._SCHEMA_VERSION
         tables = {
             row[0]
             for row in db.execute(
@@ -260,12 +260,95 @@ def test_schema_upgrades_from_v1_to_v2_with_indexes(tmp_path):
             "finding_work_id",
             "finding_project",
             "finding_state_changed",
+            "finding_ready_active",
             "signal_time",
             "signal_feedback",
             "reservation_created",
             "reservation_active",
         }
         assert expected_indexes.issubset(indexes)
+
+
+def test_schema_upgrades_from_v2_to_v3_adds_ready_active_index(tmp_path):
+    db_path = tmp_path / "legacy_v2.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.executescript(
+            """
+            CREATE TABLE watches (
+             id TEXT PRIMARY KEY, spec TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL,
+             actor TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+            CREATE TABLE findings (
+             id TEXT PRIMARY KEY, feed TEXT NOT NULL, revision TEXT NOT NULL, body TEXT NOT NULL,
+             watch_id TEXT, state TEXT NOT NULL, priority INTEGER NOT NULL, first_seen INTEGER NOT NULL,
+             changed INTEGER NOT NULL, expires INTEGER, disposition TEXT, quiet_until INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX finding_feed ON findings(feed, state);
+            CREATE INDEX finding_watch ON findings(watch_id);
+            CREATE TABLE signals (
+             id TEXT NOT NULL, revision TEXT NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL,
+             at INTEGER NOT NULL, PRIMARY KEY(id, revision, event, actor, at));
+            CREATE INDEX signal_time ON signals(at);
+            CREATE TABLE coverage (
+             feed TEXT PRIMARY KEY, state TEXT NOT NULL, checked INTEGER NOT NULL, verified INTEGER,
+             metrics TEXT NOT NULL, reason TEXT NOT NULL);
+            CREATE TABLE reservations (
+             token TEXT PRIMARY KEY, items TEXT NOT NULL, created INTEGER NOT NULL, outcome TEXT);
+            CREATE INDEX finding_work_id ON findings(json_extract(body, '$.work_id'));
+            CREATE INDEX finding_project ON findings(lower(json_extract(body, '$.project')));
+            CREATE INDEX finding_state_changed ON findings(state, changed) WHERE state = 'withdrawn';
+            CREATE INDEX signal_feedback ON signals(event, at, id) WHERE event IN ('helpful', 'irrelevant');
+            CREATE INDEX reservation_created ON reservations(created);
+            CREATE INDEX reservation_active ON reservations(created) WHERE outcome IS NULL;
+            PRAGMA user_version = 2;
+            """
+        )
+        db.execute(
+            "INSERT INTO coverage VALUES ('accounting','ok',?,?,'{}','')",
+            (NOW, NOW),
+        )
+        body = json.dumps(
+            {
+                "title": "Existing v2 item",
+                "reason": "Pre-v3 row",
+                "next_step": "Review",
+                "evidence": ["emails:1"],
+                "due_date": None,
+                "prepared": "",
+            }
+        )
+        db.executemany(
+            """INSERT INTO findings
+               (id,feed,revision,body,watch_id,state,priority,first_seen,changed,expires,disposition,quiet_until)
+               VALUES (?,?,?,?,NULL,?,?,?,?,NULL,?,?)""",
+            [
+                ("f_ready", "accounting", "r1", body, "ready", 3, NOW, NOW, None, 0),
+                ("f_snoozed", "accounting", "r2", body, "ready", 3, NOW, NOW, None, NOW + 3600),
+                ("f_done", "accounting", "r3", body, "ready", 3, NOW, NOW, "done", 0),
+                ("f_withdrawn", "accounting", "r4", body, "withdrawn", 3, NOW, NOW, None, 0),
+            ],
+        )
+
+    listed = outcomes.run(db_path, "test", "list", {}, now=NOW)
+    assert listed["total"] == 1
+    assert [item["id"] for item in listed["items"]] == ["f_ready"]
+
+    all_listed = outcomes.run(db_path, "test", "list", {"all": True}, now=NOW)
+    assert all_listed["total"] == 3
+    assert {item["id"] for item in all_listed["items"]} == {
+        "f_ready",
+        "f_snoozed",
+        "f_done",
+    }
+
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == outcomes._SCHEMA_VERSION
+        indexes = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"
+            )
+        }
+        assert "finding_ready_active" in indexes
+        assert db.execute("SELECT count(*) FROM findings").fetchone()[0] == 4
 
 
 def test_explain_query_plan_uses_materialized_cte_and_indexes(tmp_path):
@@ -287,6 +370,8 @@ def test_explain_query_plan_uses_materialized_cte_and_indexes(tmp_path):
 
     brief_plan = explain_list({}, brief=True)
     brief_text = "\n".join(brief_plan)
+    assert "USING INDEX finding_ready_active" in brief_text
+    assert "SCAN f" not in brief_text
     assert "MATERIALIZE active_reserved" in brief_text
     assert "USING INDEX reservation_active" in brief_text
     assert "USING AUTOMATIC COVERING INDEX" in brief_text
@@ -294,6 +379,12 @@ def test_explain_query_plan_uses_materialized_cte_and_indexes(tmp_path):
     assert "SCAN ar" not in brief_text
     # Ensure json_each virtual table is only scanned inside the materialized CTE, not correlated per finding.
     assert "SEARCH r USING INDEX reservation_active" in brief_text
+
+    list_plan = "\n".join(explain_list({}, brief=False))
+    assert "USING INDEX finding_ready_active" in list_plan
+    assert "SCAN f" not in list_plan
+    assert "USING COVERING INDEX signal_feedback" in list_plan
+    assert "active_reserved" not in list_plan
 
     project_plan = "\n".join(explain_list({"project": "Hub", "limit": 1}, brief=True))
     assert "USING INDEX finding_project" in project_plan
