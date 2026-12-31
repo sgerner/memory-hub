@@ -58,6 +58,31 @@
 			form?.operation === 'recall' ? Boolean(form.includeInactive) : false
 		)
 	);
+	const hasHomeFormError = $derived(Boolean(form && 'error' in form && form.error && form.message));
+	const recallQueryError = $derived(
+		hasHomeFormError &&
+			form?.operation === 'recall' &&
+			!('query' in form && typeof form.query === 'string' && form.query.trim())
+	);
+	const recallProjectError = $derived(
+		hasHomeFormError &&
+			form?.operation === 'recall' &&
+			!recallQueryError &&
+			'project' in form &&
+			typeof form.project === 'string' &&
+			form.project.trim().length > MAX_PROJECT_FILTER_CHARS
+	);
+	const storeProjectError = $derived(
+		hasHomeFormError &&
+			form?.operation === 'store' &&
+			'project' in form &&
+			typeof form.project === 'string' &&
+			form.project.trim().length > MAX_PROJECT_FILTER_CHARS &&
+			form.message !== 'Memory content is required.'
+	);
+	const storeContentError = $derived(
+		hasHomeFormError && form?.operation === 'store' && 'project' in form && !storeProjectError
+	);
 
 	const toggleBreakdown = (key: string) => {
 		expandedBreakdowns = { ...expandedBreakdowns, [key]: !expandedBreakdowns[key] };
@@ -379,7 +404,7 @@
 		<p role="alert" class="card preset-tonal-error mb-5 p-4" transition:fade={{duration}}>{data.backendError}</p>
 	{/if}
 	{#if form?.message}
-		<p role={'error' in form && form.error ? 'alert' : 'status'} class="card mb-5 p-4 {'error' in form && form.error ? 'preset-tonal-error' : 'preset-tonal'}" transition:fade={{duration}}>{form.message}</p>
+		<p role={hasHomeFormError ? 'alert' : 'status'} id={hasHomeFormError ? 'home-form-error' : undefined} class="card mb-5 p-4 {hasHomeFormError ? 'preset-tonal-error' : 'preset-tonal'}" transition:fade={{duration}}>{form.message}</p>
 	{/if}
 
 	{#if !recording}
@@ -392,6 +417,8 @@
 					<span class="sr-only">Search query</span>
 					<textarea bind:this={queryInput} id="query-input" class="field-sizing-content min-h-11 max-h-32 w-full resize-none bg-transparent py-2.5 outline-none placeholder:text-surface-300"
 						name="query" rows="1" placeholder="Search your memories…" aria-keyshortcuts="Control+K Meta+K" required
+						aria-invalid={recallQueryError ? 'true' : undefined}
+						aria-describedby={recallQueryError ? 'home-form-error' : undefined}
 						onkeydown={(e) => {
 							if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 								e.preventDefault();
@@ -414,7 +441,7 @@
 				</div>
 				<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
 					<label for="query-project" class="text-xs whitespace-nowrap text-surface-300">Project</label>
-					<input bind:this={projectInput} bind:value={searchProject} id="query-project" type="text" class="input min-h-11 w-full min-w-0 text-sm sm:w-48" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Filter by project…"/>
+					<input bind:this={projectInput} bind:value={searchProject} id="query-project" type="text" class="input min-h-11 w-full min-w-0 text-sm sm:w-48" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} placeholder="Filter by project…" aria-invalid={recallProjectError ? 'true' : undefined} aria-describedby={recallProjectError ? 'home-form-error' : undefined}/>
 				</div>
 				<label class="flex min-h-11 cursor-pointer items-center gap-2 px-2 text-sm whitespace-nowrap text-surface-200 select-none">
 					<input id="query-explain" type="checkbox" class="checkbox" name="explain" value="true"
@@ -432,7 +459,7 @@
 		<form method="POST" action="?/store" use:enhance={makeEnhancer('store')} aria-busy={actionBusy('store')} class="space-y-4" in:fly={{ y: 6, duration }}>
 			<label class="label">
 				<span>Memory content</span>
-				<textarea bind:this={recordInput} bind:value={draft} id="record-content" class="textarea min-h-28" name="content" placeholder="What should your agents remember?" aria-keyshortcuts="Control+K Meta+K" required></textarea>
+				<textarea bind:this={recordInput} bind:value={draft} id="record-content" class="textarea min-h-28" name="content" placeholder="What should your agents remember?" aria-keyshortcuts="Control+K Meta+K" required aria-invalid={storeContentError ? 'true' : undefined} aria-describedby={storeContentError ? 'home-form-error' : undefined}></textarea>
 			</label>
 			<div class="grid gap-4 md:grid-cols-[1fr_1fr_1fr_auto] md:items-end">
 				<label class="label">
@@ -451,7 +478,7 @@
 				</label>
 				<div class="label">
 					<label for="record-project">Project</label>
-					<input bind:value={recordProject} id="record-project" type="text" class="input min-h-11" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} aria-describedby="record-project-help"/>
+					<input bind:value={recordProject} id="record-project" type="text" class="input min-h-11" name="project" maxlength={MAX_PROJECT_FILTER_CHARS} aria-invalid={storeProjectError ? 'true' : undefined} aria-describedby={storeProjectError ? 'record-project-help home-form-error' : 'record-project-help'}/>
 				</div>
 				<p id="record-project-help" class="-mt-2.5 text-xs text-surface-300 md:col-start-3 md:row-start-2">Optional. Leave blank for global memory.</p>
 				<button class="btn preset-filled-primary-400-600 min-h-11 md:col-start-4 md:row-start-1 md:self-end" disabled={actionBusy('store')}>{actionBusy('store') ? 'Saving…' : 'Save memory'}</button>

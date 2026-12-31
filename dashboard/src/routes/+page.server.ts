@@ -85,6 +85,7 @@ export const actions: Actions = {
 		if (!query) {
 			return fail(400, {
 				operation: 'recall',
+				error: true,
 				query,
 				category,
 				project: projectCheck.value,
@@ -161,6 +162,7 @@ export const actions: Actions = {
 		if (!content) {
 			return fail(400, {
 				operation: 'store',
+				error: true,
 				project: projectCheck.value,
 				message: 'Memory content is required.'
 			});
