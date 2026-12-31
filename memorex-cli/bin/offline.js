@@ -5,9 +5,9 @@ import path from "node:path";
 
 const UUID_PATTERN = /^[a-f0-9-]{36}$/;
 const STATE_SUFFIXES = [
+  ["sent", "completed"],
   ["claimed", "quarantined"],
   ["queued", "queued"],
-  ["sent", "completed"],
 ];
 const OFFLINE_USAGE = "usage: memorex offline status [--verbose] | inspect <id> | replay --confirm | requeue <id> --confirm | discard <id>";
 const REPLAY_CONCURRENCY = 5;
@@ -119,6 +119,28 @@ async function writeJsonExclusiveAtomic(filename, value) {
     await link(temporary, filename);
   } finally {
     await rm(temporary, { force: true });
+  }
+}
+
+async function fileExists(filename) {
+  try {
+    await stat(filename);
+    return true;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code === "EPERM") return true;
+    throw error;
   }
 }
 
@@ -308,9 +330,10 @@ export async function handleOfflineCommand(args, config, request) {
   if (action === "status" && (args.length === 2 || (args.length === 3 && args[2] === "--verbose"))) {
     const verbose = args[2] === "--verbose";
     const files = (await readdir(directory)).sort();
-    const queuedFiles = files.filter((name) => name.endsWith(".queued.json"));
-    const quarantinedFiles = files.filter((name) => name.endsWith(".claimed.json"));
     const completedFiles = files.filter((name) => name.endsWith(".sent.json"));
+    const completedIds = new Set(completedFiles.map((name) => name.split(".")[0]));
+    const queuedFiles = files.filter((name) => name.endsWith(".queued.json") && !completedIds.has(name.split(".")[0]));
+    const quarantinedFiles = files.filter((name) => name.endsWith(".claimed.json") && !completedIds.has(name.split(".")[0]));
     if (!verbose) {
       return { handled: true, result: {
         queued: queuedFiles.map((name) => name.split(".")[0]),
@@ -346,6 +369,11 @@ export async function handleOfflineCommand(args, config, request) {
     const id = args[2];
     const claimed = path.join(directory, `${id}.claimed.json`);
     const queued = path.join(directory, `${id}.queued.json`);
+    const sent = path.join(directory, `${id}.sent.json`);
+    if (await fileExists(sent)) {
+      await rm(claimed, { force: true });
+      throw new Error(`offline queue item is already completed: ${id}`);
+    }
     let raw;
     try {
       raw = await readFile(claimed, "utf8");
@@ -355,11 +383,8 @@ export async function handleOfflineCommand(args, config, request) {
       }
       throw error;
     }
-    try {
-      await stat(queued);
+    if (await fileExists(queued)) {
       throw new Error(`offline queue item is already queued: ${id}`);
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
     }
     let item;
     try {
@@ -370,19 +395,46 @@ export async function handleOfflineCommand(args, config, request) {
     if (!isPlainObject(item)) {
       throw new Error(`quarantined item has corrupt JSON: ${id}`);
     }
+    if (!item.failed_at) {
+      const claimDead = Number.isInteger(item.claim_pid) && item.claim_pid > 0 && !isProcessAlive(item.claim_pid);
+      if (!claimDead) {
+        throw new Error(`offline queue item is currently in flight: ${id}`);
+      }
+    }
     const requeuedItem = { ...item, requeued_at: new Date().toISOString() };
     delete requeuedItem.claimed_at;
+    delete requeuedItem.claim_token;
+    delete requeuedItem.claim_pid;
     delete requeuedItem.last_error;
     delete requeuedItem.failed_at;
-    // Rewrite in place, then move with one rename. Replay only replaces a claimed file by renaming a
-    // queued one onto it, so it cannot pick this item up until the move has finished.
-    await writeJsonAtomic(claimed, requeuedItem);
+    const staging = `${claimed}.${process.pid}.${randomUUID()}.requeue`;
     try {
-      await rename(claimed, queued);
+      await rename(claimed, staging);
     } catch (error) {
       if (error.code === "ENOENT") throw new Error(`offline queue item is not quarantined: ${id}`);
       throw error;
     }
+    try {
+      if (await fileExists(sent)) {
+        await rm(staging, { force: true });
+        throw new Error(`offline queue item is already completed: ${id}`);
+      }
+      await writeJsonExclusiveAtomic(queued, requeuedItem);
+    } catch (error) {
+      if (error.code === "EEXIST") {
+        try {
+          await rename(staging, claimed);
+        } catch {}
+        throw new Error(`offline queue item is already queued: ${id}`);
+      }
+      if (await fileExists(staging)) {
+        try {
+          await rename(staging, claimed);
+        } catch {}
+      }
+      throw error;
+    }
+    await rm(staging, { force: true });
     return { handled: true, result: { requeued: id } };
   }
   if (action === "discard" && args.length === 3 && UUID_PATTERN.test(args[2])) {
@@ -411,6 +463,7 @@ export async function handleOfflineCommand(args, config, request) {
         const name = queued[index];
         const source = path.join(directory, name);
         const claimed = source.replace(/\.queued\.json$/, ".claimed.json");
+        const sent = source.replace(/\.queued\.json$/, ".sent.json");
         try {
           await rename(source, claimed);
         } catch (error) {
@@ -422,12 +475,23 @@ export async function handleOfflineCommand(args, config, request) {
           return;
         }
         let item;
+        const claimToken = randomUUID();
         try {
+          if (await fileExists(sent)) {
+            await rm(claimed, { force: true });
+            outcomes[index] = { id: name.split(".")[0], status: "sent", already_sent: true };
+            continue;
+          }
           const parsed = JSON.parse(await readFile(claimed, "utf8"));
           if (!isPlainObject(parsed)) {
             throw new Error("queued item must be a JSON object");
           }
-          item = { ...parsed, claimed_at: new Date().toISOString() };
+          item = {
+            ...parsed,
+            claimed_at: new Date().toISOString(),
+            claim_token: claimToken,
+            claim_pid: process.pid,
+          };
           await writeJsonAtomic(claimed, item);
           if (item.url !== config.url || item.token_hash !== hash(config.token || "anonymous") ||
               item.agent !== (process.env.MEMOREX_AGENT || "agent") ||
@@ -444,9 +508,13 @@ export async function handleOfflineCommand(args, config, request) {
             id: item.id,
             overwrite: false,
           });
+          if (await fileExists(sent)) {
+            await rm(claimed, { force: true });
+            outcomes[index] = { id: item.id, status: "sent", already_sent: true };
+            continue;
+          }
           const result = await request(item.path, item.method, replayBody, config);
           if (result?.success !== false) cacheInvalidationNeeded = true;
-          const sent = claimed.replace(/\.claimed\.json$/, ".sent.json");
           const completedReceipt = {
             id: item.id,
             completed_at: new Date().toISOString(),
@@ -464,13 +532,23 @@ export async function handleOfflineCommand(args, config, request) {
           outcomes[index] = { id: item.id, status: "sent", result };
         } catch (error) {
           // A claim is never automatically retried because the server may have committed it.
+          try {
+            if (await fileExists(sent)) {
+              await rm(claimed, { force: true });
+              outcomes[index] = { id: item?.id || name.split(".")[0], status: "sent", already_sent: true };
+              continue;
+            }
+          } catch {}
           if (isPlainObject(item)) {
             try {
-              await writeJsonAtomic(claimed, {
-                ...item,
-                last_error: error.message,
-                failed_at: new Date().toISOString(),
-              });
+              const current = JSON.parse(await readFile(claimed, "utf8"));
+              if (isPlainObject(current) && current.claim_token === claimToken) {
+                await writeJsonAtomic(claimed, {
+                  ...item,
+                  last_error: error.message,
+                  failed_at: new Date().toISOString(),
+                });
+              }
             } catch {}
           }
           outcomes[index] = { id: name.split(".")[0], status: "quarantined", error: error.message };
