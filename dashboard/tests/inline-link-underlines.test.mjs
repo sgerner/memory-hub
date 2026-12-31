@@ -255,3 +255,54 @@ test('personal/+page.svelte applies persistent underline to Hide expired and Sho
 		'Show expired link must include focus-visible:outline-primary-400'
 	);
 });
+
+test('personal/+page.svelte applies persistent underline and focus-visible outline to View saved work, Timeline Clear, View timeline, and Today Update links without hover:underline or .anchor', async () => {
+	const source = await readFile(
+		path.join(dashboardDir, 'src', 'routes', 'personal', '+page.svelte'),
+		'utf8'
+	);
+
+	/**
+	 * @param {string} label
+	 * @param {RegExp} pattern
+	 */
+	function assertPersistentLink(label, pattern) {
+		const match = source.match(pattern);
+		assert.ok(match, `Expected ${label} <a> element in personal/+page.svelte`);
+		const classes = classTokens(match[0]);
+		assert.ok(classes.includes('underline'), `${label} must include persistent underline class`);
+		assert.ok(classes.includes('underline-offset-4'), `${label} must include underline-offset-4`);
+		assert.ok(!classes.includes('hover:underline'), `${label} must not rely on hover:underline`);
+		assert.ok(!classes.includes('anchor'), `${label} must not use .anchor`);
+		assert.ok(classes.includes('focus-visible:outline-2'), `${label} must include focus-visible:outline-2`);
+		assert.ok(
+			classes.includes('focus-visible:outline-offset-2'),
+			`${label} must include focus-visible:outline-offset-2`
+		);
+		assert.ok(
+			classes.includes('focus-visible:outline-primary-400'),
+			`${label} must include focus-visible:outline-primary-400`
+		);
+	}
+
+	assertPersistentLink(
+		'View saved work link',
+		/<a\b(?:(?!<a\b)[\s\S])*?>View saved work<\/a>/
+	);
+	assertPersistentLink(
+		'Timeline Clear As of link',
+		/<a\b[^>]*aria-label="Clear As of date filter"[^>]*>Clear<\/a>/
+	);
+	assertPersistentLink(
+		'Timeline Clear Known as of link',
+		/<a\b[^>]*aria-label="Clear Known as of date filter"[^>]*>Clear<\/a>/
+	);
+	assertPersistentLink(
+		'People and Projects View timeline link',
+		/<a\b[^>]*>View timeline · \{item\.source_count\} sources<\/a>/
+	);
+	assertPersistentLink(
+		'Today Update link',
+		/<a\b[^>]*href=\{findingUrl\(update\.id\)\}[^>]*>Update · \{update\.title\}<\/a>/
+	);
+});
