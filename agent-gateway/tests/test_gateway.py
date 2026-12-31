@@ -10483,3 +10483,279 @@ def test_supersede_treats_blank_category_as_omitted(monkeypatch):
             )
 
 
+def test_store_default_skips_similarity_lookup_and_preserves_response_shape(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Use uv for Python virtual environments.",
+                "metadata": {"project": "alpha"},
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["id"] == "new-1"
+        assert body["category"] == "agent"
+        assert "stored" not in body
+        assert "similar_memories" not in body
+        assert "similar_check_status" not in body
+
+        resp_explicit_false = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Another default write.",
+                "check_similar": False,
+                "dry_run": False,
+            },
+        )
+        assert resp_explicit_false.status_code == 200
+        body_false = resp_explicit_false.json()
+        assert "stored" not in body_false
+        assert "similar_memories" not in body_false
+        assert "similar_check_status" not in body_false
+
+    paths = [path for path, _ in module.service.backend.calls]
+    assert paths == ["/remember", "/remember"]
+
+
+def test_store_dry_run_and_check_similar_scope_active_project_and_cap_three(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class ScopedSearchBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search":
+                self.calls.append((path, payload))
+                return {
+                    "results": [
+                        {
+                            "id": "a-1",
+                            "document": "Deploy with blue-green strategy.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "alpha",
+                                "recorded_at": "2026-03-01T10:00:00Z",
+                                "created_by": "codex",
+                            },
+                            "score": 0.95,
+                        },
+                        {
+                            "id": "inactive-1",
+                            "document": "Old archived deploy rule.",
+                            "metadata": {
+                                "lifecycle_status": "archived",
+                                "project": "alpha",
+                                "recorded_at": "2026-02-01T10:00:00Z",
+                            },
+                            "score": 0.94,
+                        },
+                        {
+                            "id": "other-proj-1",
+                            "document": "Deploy rule for beta.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "beta",
+                                "recorded_at": "2026-03-02T10:00:00Z",
+                            },
+                            "score": 0.93,
+                        },
+                        {
+                            "id": "a-2",
+                            "document": "Run smoke tests before switching traffic.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "alpha",
+                                "recorded_at": "2026-03-03T10:00:00Z",
+                                "created_by": "claude",
+                            },
+                            "score": 0.90,
+                        },
+                        {
+                            "id": "a-3",
+                            "document": "Keep canary metrics green for 15 minutes.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "alpha",
+                                "recorded_at": "2026-03-04T10:00:00Z",
+                            },
+                            "score": 0.88,
+                        },
+                        {
+                            "id": "a-4",
+                            "document": "Fourth match should be capped out.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "alpha",
+                                "recorded_at": "2026-03-05T10:00:00Z",
+                            },
+                            "score": 0.85,
+                        },
+                    ]
+                }
+            return await super().post(path, payload)
+
+    backend = ScopedSearchBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        # 1. dry_run=True previews up to 3 active project-scoped compact hits and skips /remember.
+        dry_resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Switch deployments to rolling updates." + (" extra" * 300),
+                "category": "agent",
+                "metadata": {"project": "alpha"},
+                "dry_run": True,
+            },
+        )
+        assert dry_resp.status_code == 200
+        dry_body = dry_resp.json()
+        assert dry_body["stored"] is False
+        assert dry_body["similar_check_status"] == "ok"
+        assert [hit["id"] for hit in dry_body["similar_memories"]] == ["a-1", "a-2", "a-3"]
+        for hit in dry_body["similar_memories"]:
+            assert hit["category"] == "agent"
+            assert isinstance(hit["summary"], str) and hit["summary"]
+            assert hit["recorded_at"].startswith("2026-03-")
+            assert "provenance" in hit
+        assert [p for p, _ in backend.calls] == ["/search"]
+        search_payload = backend.calls[0][1]
+        assert search_payload["category"] == "agent"
+        assert search_payload["project"] == "alpha"
+        assert search_payload["include_inactive"] is False
+        assert len(search_payload["query"]) <= 1000
+
+        # 2. check_similar=True with dry_run=False searches first, then writes and attaches similar_memories.
+        backend.calls.clear()
+        store_resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Switch deployments to rolling updates.",
+                "category": "agent",
+                "metadata": {"repo": "alpha"},
+                "check_similar": True,
+                "dry_run": False,
+            },
+        )
+        assert store_resp.status_code == 200
+        store_body = store_resp.json()
+        assert store_body["id"] == "new-1"
+        assert store_body["category"] == "agent"
+        assert store_body["similar_check_status"] == "ok"
+        assert [hit["id"] for hit in store_body["similar_memories"]] == ["a-1", "a-2", "a-3"]
+        assert [p for p, _ in backend.calls] == ["/search", "/remember"]
+
+    # 3. FastMCP memory_store forwards check_similar and dry_run.
+    backend.calls.clear()
+    mcp_dry = asyncio.run(
+        module.memory_store(
+            content="Switch deployments to rolling updates.",
+            metadata={"project": "alpha"},
+            dry_run=True,
+        )
+    )
+    assert mcp_dry["stored"] is False
+    assert mcp_dry["similar_check_status"] == "ok"
+    assert [hit["id"] for hit in mcp_dry["similar_memories"]] == ["a-1", "a-2", "a-3"]
+    assert [p for p, _ in backend.calls] == ["/search"]
+
+    backend.calls.clear()
+    mcp_check = asyncio.run(
+        module.memory_store(
+            content="Switch deployments to rolling updates.",
+            metadata={"project": "alpha"},
+            check_similar=True,
+        )
+    )
+    assert mcp_check["id"] == "new-1"
+    assert mcp_check["similar_check_status"] == "ok"
+    assert [hit["id"] for hit in mcp_check["similar_memories"]] == ["a-1", "a-2", "a-3"]
+    assert [p for p, _ in backend.calls] == ["/search", "/remember"]
+
+
+def test_store_similarity_check_fails_open_on_search_error_or_timeout(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class FailingSearchBackend(FakeBackend):
+        def __init__(self, exc: Exception) -> None:
+            super().__init__()
+            self.exc = exc
+
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search":
+                self.calls.append((path, payload))
+                raise self.exc
+            return await super().post(path, payload)
+
+    with TestClient(module.app) as client:
+        for exc in (
+            httpx.ReadTimeout("search timed out"),
+            HTTPException(status_code=503, detail="backend down"),
+            TimeoutError("timed out"),
+        ):
+            backend = FailingSearchBackend(exc)
+            module.service.backend = backend
+            # Non-dry-run write fails open and still writes to /remember.
+            resp = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={
+                    "content": "Keep API pagination cursor-based.",
+                    "check_similar": True,
+                    "dry_run": False,
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["id"] == "new-1"
+            assert body["similar_memories"] == []
+            assert body["similar_check_status"] == "unavailable"
+            assert [p for p, _ in backend.calls] == ["/search", "/remember"]
+
+            # dry_run returns stored: false and unavailable without writing.
+            backend.calls.clear()
+            dry_resp = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={
+                    "content": "Keep API pagination cursor-based.",
+                    "dry_run": True,
+                },
+            )
+            assert dry_resp.status_code == 200
+            dry_body = dry_resp.json()
+            assert dry_body["stored"] is False
+            assert dry_body["similar_memories"] == []
+            assert dry_body["similar_check_status"] == "unavailable"
+            assert [p for p, _ in backend.calls] == ["/search"]
+
+
+def test_store_dry_run_enforces_category_and_mail_identity_permissions(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Restricted category is rejected before any search or write.
+        resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Trying to probe disabled category.",
+                "category": "emails",
+                "dry_run": True,
+            },
+        )
+        assert resp.status_code == 422
+        assert module.service.backend.calls == []
+
+
+

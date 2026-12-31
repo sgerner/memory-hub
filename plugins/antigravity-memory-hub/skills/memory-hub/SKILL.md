@@ -18,7 +18,7 @@ Use Memory Hub to keep agents consistent across turns.
 - Call `memory_open` only when the user needs the dashboard link for a memory; share its `url` rather than fetching content.
 - Call `memory_history` to inspect a memory's supersession chain from oldest to newest for any active or inactive revision (`maxHops` default 20, max 50); set `includeDiff: true` to attach bounded unified diffs between consecutive revisions.
 - Call `memory_related` to inspect hydrated outgoing `related_to` links and incoming backlinks for a memory (`limit` default 20, max 50; set `includeInactive: true` to include archived or forgotten records).
-- Call `memory_store` after a fact, preference, decision, or procedure is confirmed and should persist.
+- Call `memory_store` after a fact, preference, decision, or procedure is confirmed and should persist. When recording a changing preference, rule, or decision, pass `dryRun: true` (or `dry_run: true`) to preview up to three active similar memories without writing, or `checkSimilar: true` (or `check_similar: true`) to store while surfacing similar active records; if a match should be replaced, follow up with `memory_supersede`.
 - Do not store progress, merge or cleanup reports, or a summary of a change. The diff and pull request already hold those; store the reason or rule behind them.
 - Use `memory_patch`, `memory_archive`, `memory_forget`, `memory_restore`, and `memory_supersede` for lifecycle updates.
 - Use `memory_overview` and `memory_queue_status` when backlog health affects the task.

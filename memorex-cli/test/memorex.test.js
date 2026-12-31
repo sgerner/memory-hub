@@ -1369,4 +1369,51 @@ test("memorex store skips default project injection when --meta supplies a proje
   );
 });
 
+test("memorex store supports --check-similar and --dry-run and documents them in --help", async () => {
+  const { stdout: helpOut } = await execFileAsync(process.execPath, [cliPath, "--help"]);
+  assert.match(helpOut, /memorex store .*--check-similar/);
+  assert.match(helpOut, /memorex store .*--dry-run/);
+
+  const gateway = await startMockGateway();
+  try {
+    const run = (args) =>
+      execFileAsync(process.execPath, [
+        cliPath,
+        ...args,
+        "--url",
+        gateway.url,
+        "--token",
+        "test-token",
+      ]);
+
+    // Default store omits both flags.
+    await run(["store", "Default note without conflict check."]);
+    const defaultReq = gateway.requests.at(-1);
+    assert.equal(defaultReq.method, "POST");
+    assert.equal(defaultReq.url, "/v1/memories");
+    assert.equal("check_similar" in defaultReq.body, false);
+    assert.equal("dry_run" in defaultReq.body, false);
+
+    // --check-similar forwards check_similar: true.
+    await run(["store", "Updated preference.", "--check-similar"]);
+    const checkReq = gateway.requests.at(-1);
+    assert.equal(checkReq.body.check_similar, true);
+    assert.equal("dry_run" in checkReq.body, false);
+
+    // --dry-run forwards dry_run: true.
+    await run(["store", "Preview changed decision.", "--dry-run"]);
+    const dryReq = gateway.requests.at(-1);
+    assert.equal(dryReq.body.dry_run, true);
+    assert.equal("check_similar" in dryReq.body, false);
+
+    // Both flags can be passed together.
+    await run(["store", "Preview with both flags.", "--check-similar", "--dry-run"]);
+    const bothReq = gateway.requests.at(-1);
+    assert.equal(bothReq.body.check_similar, true);
+    assert.equal(bothReq.body.dry_run, true);
+  } finally {
+    await gateway.close();
+  }
+});
+
 

@@ -313,6 +313,8 @@ class MemoryStore(BaseModel):
     source_agent: str = Field(default="unknown", max_length=120)
     metadata: dict[str, Any] = Field(default_factory=dict)
     related_to: list[str] | None = Field(default=None, max_items=50)
+    check_similar: bool = False
+    dry_run: bool = False
 
     @field_validator("category")
     @classmethod
@@ -1487,12 +1489,54 @@ def protect_mail_identity(category: str, metadata: dict[str, Any]) -> None:
         raise HTTPException(403, "Mailbox identity is managed by ingestion")
 
 
+SIMILAR_CHECK_LIMIT = 3
+
+
 class MemoryService:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
 
+    async def _find_similar_memories(
+        self, item: MemoryStore
+    ) -> tuple[list[dict[str, Any]], Literal["ok", "unavailable"]]:
+        query = item.content.strip()[:1000] or item.content[:1000]
+        project = _extract_project_value(item.metadata)
+        try:
+            recall_result = await self.recall(
+                MemoryRecall(
+                    query=query,
+                    categories=[item.category],
+                    project=project,
+                    compact=True,
+                    limit=SIMILAR_CHECK_LIMIT,
+                    include_inactive=False,
+                )
+            )
+            hits = recall_result.get("results")
+            if not isinstance(hits, list):
+                return [], "unavailable"
+            return hits[:SIMILAR_CHECK_LIMIT], "ok"
+        except Exception as exc:
+            logger.warning(
+                "Pre-write similarity lookup unavailable for category=%s: %s",
+                item.category,
+                exc,
+            )
+            return [], "unavailable"
+
     async def store(self, item: MemoryStore, supersedes_id: str | None = None) -> dict[str, Any]:
         protect_mail_identity(item.category, item.metadata)
+        similar_memories: list[dict[str, Any]] | None = None
+        similar_check_status: Literal["ok", "unavailable"] | None = None
+        if item.check_similar or item.dry_run:
+            similar_memories, similar_check_status = await self._find_similar_memories(item)
+            if item.dry_run:
+                return {
+                    "stored": False,
+                    "category": item.category,
+                    "similar_memories": similar_memories,
+                    "similar_check_status": similar_check_status,
+                }
         metadata = {
             **item.metadata,
             "source": item.metadata.get("source", "agent"),
@@ -1511,7 +1555,14 @@ class MemoryService:
         if item.related_to:
             payload["related_to"] = item.related_to
         result = await self.backend.post("/remember", payload)
-        return redact_row(item.category, {"category": item.category, **result["memory"]})
+        stored = redact_row(item.category, {"category": item.category, **result["memory"]})
+        if item.check_similar:
+            return {
+                **stored,
+                "similar_memories": similar_memories if similar_memories is not None else [],
+                "similar_check_status": similar_check_status or "unavailable",
+            }
+        return stored
 
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
         started = time.monotonic()
@@ -2616,6 +2667,8 @@ async def memory_store(
     source_agent: str = "unknown",
     metadata: dict[str, Any] | None = None,
     related_to: list[str] | None = None,
+    check_similar: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Store a durable agent memory: a decision, rule, cause, preference or procedure. Do not store progress, merge or cleanup reports, or summaries of a change that its diff already shows."""
     return await service.store(
@@ -2629,6 +2682,8 @@ async def memory_store(
             source_agent=source_agent,
             metadata=metadata or {},
             related_to=related_to,
+            check_similar=check_similar,
+            dry_run=dry_run,
         )
     )
 

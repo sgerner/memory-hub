@@ -278,4 +278,45 @@ for (const target of MCP_SERVERS) {
     assert.ok(!nonAgentRes.isError, `memory_store failed for category=notes: ${nonAgentRes.content?.[0]?.text}`);
     assert.deepEqual(gateway.requests.at(-1).body.metadata, {});
   });
+
+  test(`${target.name} memory_store forwards checkSimilar and dryRun and omits them by default`, async (t) => {
+    const gateway = await startMockGateway(t);
+    const client = await connectMcpClient(t, target.script, gateway.url);
+
+    const { tools } = await client.listTools();
+    const storeSchema = tools.find((tool) => tool.name === 'memory_store')?.inputSchema;
+    assert.ok(storeSchema, 'memory_store should be registered');
+    assert.equal(storeSchema.properties.checkSimilar?.type, 'boolean');
+    assert.equal(storeSchema.properties.dryRun?.type, 'boolean');
+
+    // Default call omits check_similar and dry_run.
+    const defaultRes = await client.callTool({
+      name: 'memory_store',
+      arguments: { content: 'Default MCP write.' },
+    });
+    assert.ok(!defaultRes.isError, `memory_store default failed: ${defaultRes.content?.[0]?.text}`);
+    const defaultBody = gateway.requests.at(-1).body;
+    assert.equal('check_similar' in defaultBody, false);
+    assert.equal('dry_run' in defaultBody, false);
+
+    // checkSimilar: true forwards check_similar: true.
+    const checkRes = await client.callTool({
+      name: 'memory_store',
+      arguments: { content: 'Check similar MCP write.', checkSimilar: true },
+    });
+    assert.ok(!checkRes.isError, `memory_store checkSimilar failed: ${checkRes.content?.[0]?.text}`);
+    const checkBody = gateway.requests.at(-1).body;
+    assert.equal(checkBody.check_similar, true);
+    assert.equal('dry_run' in checkBody, false);
+
+    // dryRun: true forwards dry_run: true.
+    const dryRes = await client.callTool({
+      name: 'memory_store',
+      arguments: { content: 'Dry run MCP write.', dryRun: true },
+    });
+    assert.ok(!dryRes.isError, `memory_store dryRun failed: ${dryRes.content?.[0]?.text}`);
+    const dryBody = gateway.requests.at(-1).body;
+    assert.equal(dryBody.dry_run, true);
+    assert.equal('check_similar' in dryBody, false);
+  });
 }
