@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 const UUID_PATTERN = /^[a-f0-9-]{36}$/;
+const REQUEUE_STAGING_PATTERN = /^([a-f0-9-]{36})\.claimed\.json\.([1-9]\d*)\.[a-f0-9-]{36}\.requeue$/;
 const STATE_SUFFIXES = [
   ["sent", "completed"],
   ["claimed", "quarantined"],
@@ -11,6 +12,7 @@ const STATE_SUFFIXES = [
 ];
 const OFFLINE_USAGE = "usage: memorex offline status [--verbose] | inspect <id> | replay --confirm | requeue <id> --confirm | discard <id>";
 const REPLAY_CONCURRENCY = 5;
+const STALE_UNOWNED_CLAIM_MS = 60_000;
 
 const defaultRoot = path.join(os.homedir(), ".local", "state", "memorex");
 const cacheRoot = () => process.env.MEMOREX_CACHE_DIR || path.join(os.homedir(), ".cache", "memorex", "responses");
@@ -141,6 +143,36 @@ function isProcessAlive(pid) {
     if (error.code === "ESRCH") return false;
     if (error.code === "EPERM") return true;
     throw error;
+  }
+}
+
+async function recoverOrphanedRequeueFiles(directory) {
+  const files = (await readdir(directory)).sort();
+  for (const name of files) {
+    const match = REQUEUE_STAGING_PATTERN.exec(name);
+    if (!match) continue;
+    const id = match[1];
+    const pid = Number(match[2]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    if (isProcessAlive(pid)) continue;
+
+    const staging = path.join(directory, name);
+    const sent = path.join(directory, `${id}.sent.json`);
+    const queued = path.join(directory, `${id}.queued.json`);
+    const claimed = path.join(directory, `${id}.claimed.json`);
+
+    if (await fileExists(sent) || await fileExists(queued)) {
+      await rm(staging, { force: true });
+      continue;
+    }
+
+    try {
+      await link(staging, claimed);
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      if (error.code !== "EEXIST") throw error;
+    }
+    await rm(staging, { force: true });
   }
 }
 
@@ -328,6 +360,7 @@ export async function handleOfflineCommand(args, config, request) {
   const directory = queueRoot(config);
   await secureDirectory(directory);
   if (action === "status" && (args.length === 2 || (args.length === 3 && args[2] === "--verbose"))) {
+    await recoverOrphanedRequeueFiles(directory);
     const verbose = args[2] === "--verbose";
     const files = (await readdir(directory)).sort();
     const completedFiles = files.filter((name) => name.endsWith(".sent.json"));
@@ -351,6 +384,7 @@ export async function handleOfflineCommand(args, config, request) {
     } };
   }
   if (action === "inspect" && args.length === 3 && UUID_PATTERN.test(args[2])) {
+    await recoverOrphanedRequeueFiles(directory);
     const id = args[2];
     for (const [suffix, state] of STATE_SUFFIXES) {
       const candidate = path.join(directory, `${id}.${suffix}.json`);
@@ -366,6 +400,7 @@ export async function handleOfflineCommand(args, config, request) {
     throw new Error(`offline queue item not found: ${id}`);
   }
   if (action === "requeue" && args.length === 4 && UUID_PATTERN.test(args[2]) && args[3] === "--confirm") {
+    await recoverOrphanedRequeueFiles(directory);
     const id = args[2];
     const claimed = path.join(directory, `${id}.claimed.json`);
     const queued = path.join(directory, `${id}.queued.json`);
@@ -396,8 +431,27 @@ export async function handleOfflineCommand(args, config, request) {
       throw new Error(`quarantined item has corrupt JSON: ${id}`);
     }
     if (!item.failed_at) {
-      const claimDead = Number.isInteger(item.claim_pid) && item.claim_pid > 0 && !isProcessAlive(item.claim_pid);
-      if (!claimDead) {
+      if (Number.isInteger(item.claim_pid) && item.claim_pid > 0) {
+        if (isProcessAlive(item.claim_pid)) {
+          throw new Error(`offline queue item is currently in flight: ${id}`);
+        }
+      } else if (item.claim_pid == null) {
+        const parsedClaimedAt = typeof item.claimed_at === "string" ? Date.parse(item.claimed_at) : Number.NaN;
+        let claimedAtMs = Number.isFinite(parsedClaimedAt) ? parsedClaimedAt : Number.NaN;
+        if (!Number.isFinite(claimedAtMs)) {
+          try {
+            claimedAtMs = (await stat(claimed)).ctimeMs;
+          } catch (error) {
+            if (error.code === "ENOENT") {
+              throw new Error(`offline queue item is not quarantined: ${id}`);
+            }
+            throw error;
+          }
+        }
+        if (Date.now() - claimedAtMs < STALE_UNOWNED_CLAIM_MS) {
+          throw new Error(`offline queue item is currently in flight: ${id}`);
+        }
+      } else {
         throw new Error(`offline queue item is currently in flight: ${id}`);
       }
     }
@@ -438,6 +492,7 @@ export async function handleOfflineCommand(args, config, request) {
     return { handled: true, result: { requeued: id } };
   }
   if (action === "discard" && args.length === 3 && UUID_PATTERN.test(args[2])) {
+    await recoverOrphanedRequeueFiles(directory);
     let removed = false;
     for (const suffix of ["queued", "claimed", "sent"]) {
       try { await rm(path.join(directory, `${args[2]}.${suffix}.json`)); removed = true; } catch {}
@@ -449,6 +504,7 @@ export async function handleOfflineCommand(args, config, request) {
     if (process.env.MEMOREX_OFFLINE === "1") {
       throw new Error("cannot replay while MEMOREX_OFFLINE=1");
     }
+    await recoverOrphanedRequeueFiles(directory);
     const queued = (await readdir(directory)).filter((name) => name.endsWith(".queued.json")).sort();
     const outcomes = new Array(queued.length);
     let nextIndex = 0;
@@ -475,6 +531,7 @@ export async function handleOfflineCommand(args, config, request) {
           return;
         }
         let item;
+        let claimPersisted = false;
         const claimToken = randomUUID();
         try {
           if (await fileExists(sent)) {
@@ -493,6 +550,7 @@ export async function handleOfflineCommand(args, config, request) {
             claim_pid: process.pid,
           };
           await writeJsonAtomic(claimed, item);
+          claimPersisted = true;
           if (item.url !== config.url || item.token_hash !== hash(config.token || "anonymous") ||
               item.agent !== (process.env.MEMOREX_AGENT || "agent") ||
               item.device !== (process.env.MEMOREX_DEVICE || os.hostname())) {
@@ -542,7 +600,10 @@ export async function handleOfflineCommand(args, config, request) {
           if (isPlainObject(item)) {
             try {
               const current = JSON.parse(await readFile(claimed, "utf8"));
-              if (isPlainObject(current) && current.claim_token === claimToken) {
+              if (
+                isPlainObject(current) &&
+                (current.claim_token === claimToken || (!claimPersisted && current.claim_token === undefined))
+              ) {
                 await writeJsonAtomic(claimed, {
                   ...item,
                   last_error: error.message,
