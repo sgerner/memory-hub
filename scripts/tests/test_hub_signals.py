@@ -519,4 +519,3 @@ def test_collect_uses_injected_columns_cache_without_pg_attribute_queries(db):
     assert column_lookups == ["obsidian", "code"]
     assert len(queries) == 2
     assert not any("pg_attribute" in q for q in queries)
-

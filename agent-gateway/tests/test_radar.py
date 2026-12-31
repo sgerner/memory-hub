@@ -2938,6 +2938,3 @@ def test_scan_scoped_without_date_calls_scale_linearly(db, monkeypatch):
     )
     assert res2["added"] == candidate_count
     assert calls == (existing_count + candidate_count) + candidate_count
-
-
-

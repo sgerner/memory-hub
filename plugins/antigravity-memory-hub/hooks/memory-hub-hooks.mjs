@@ -396,9 +396,8 @@ function isRegularFile(targetPath) {
   }
 }
 
-export function hasIgnoreMarker(cwd) {
-  const start = String(cwd || '').trim() || process.cwd();
-  let dir = path.resolve(start);
+function walkForIgnoreMarker(startDir) {
+  let dir = startDir;
   while (true) {
     if (isRegularFile(path.join(dir, IGNORE_MARKER))) {
       return true;
@@ -412,6 +411,23 @@ export function hasIgnoreMarker(cwd) {
     }
     dir = parent;
   }
+}
+
+export function hasIgnoreMarker(cwd) {
+  const start = String(cwd || '').trim() || process.cwd();
+  const resolved = path.resolve(start);
+  if (walkForIgnoreMarker(resolved)) {
+    return true;
+  }
+  try {
+    const real = fs.realpathSync(start);
+    if (real !== resolved) {
+      return walkForIgnoreMarker(real);
+    }
+  } catch {
+    // ignore broken symlinks or inaccessible paths
+  }
+  return false;
 }
 
 function effectiveHookMode(cwd) {
@@ -659,12 +675,12 @@ async function preInvocation(input) {
     conversationId: input?.conversationId || null,
     invocationNum: input?.invocationNum ?? null,
     promptHash: createHash('sha256').update(prompt).digest('hex'),
-    prompt: memoryProfile() === 'coding' ? prompt : '',
+    prompt: shouldSave(mode) && memoryProfile() === 'coding' ? prompt : '',
     cwd: input?.cwd || null,
     createdAt: new Date().toISOString(),
   };
 
-  if (shouldSave(mode) && input?.conversationId) {
+  if (input?.conversationId) {
     const previous = await readTurnState(stateDir, input.conversationId);
     if (previous?.promptHash === payload.promptHash && previous?.cwd === payload.cwd && previous.profile === memoryProfile()) {
       return { injectSteps: [] };

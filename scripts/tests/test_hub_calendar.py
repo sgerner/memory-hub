@@ -196,4 +196,3 @@ def test_mail_fallback_uses_injected_columns_cache_without_pg_attribute(tmp_path
     assert column_lookups == ["emails"]
     assert len(queries) == 1
     assert "lifecycle_status='active'" in queries[0]
-
