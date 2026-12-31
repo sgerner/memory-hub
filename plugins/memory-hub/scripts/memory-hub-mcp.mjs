@@ -533,9 +533,11 @@ server.registerTool(
       sourceAgent: z.string().optional(),
       metadata: z.any().optional(),
       relatedTo: z.array(z.string()).max(50).optional(),
+      checkSimilar: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
     }),
   },
-  async ({ content, category, kind, importance, confidence, retention, sourceAgent, metadata, relatedTo }) =>
+  async ({ content, category, kind, importance, confidence, retention, sourceAgent, metadata, relatedTo, checkSimilar, dryRun }) =>
     textResult(
       await gatewayRequest("/v1/memories", {
         method: "POST",
@@ -549,6 +551,8 @@ server.registerTool(
           source_agent: resolveSourceAgent(sourceAgent),
           metadata: storeMetadata(category, metadata),
           ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
+          ...(checkSimilar !== undefined ? { check_similar: checkSimilar } : {}),
+          ...(dryRun !== undefined ? { dry_run: dryRun } : {}),
         },
       })
     )

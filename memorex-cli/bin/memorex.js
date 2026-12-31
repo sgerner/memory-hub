@@ -43,7 +43,7 @@ function usage() {
   memorex open <category> <id> [--inactive]
   memorex history <category> <id> [--max-hops <number>] [--diff]
   memorex related <category> <id> [--limit <number>] [--inactive]
-  memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
+  memorex store <content> [--project <name>] [--category agent] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--agent <name>] [--meta key=value] [--related-to <id1,id2>] [--check-similar] [--dry-run]
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex supersede <category> <id> <content> [--project <name>] [--new-category <category>] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex archive <category> <id> --reason <text> [--agent <name>]
@@ -91,6 +91,8 @@ const BOOLEAN_OPTIONS = new Set([
   "personal",
   "verbose",
   "diff",
+  "check-similar",
+  "dry-run",
 ]);
 const REPEATABLE_OPTIONS = new Set(["category", "meta", "filter", "filter-json"]);
 
@@ -142,6 +144,8 @@ export const COMMAND_OPTIONS = Object.freeze({
     "agent",
     "meta",
     "related-to",
+    "check-similar",
+    "dry-run",
   ]),
   patch: new Set([...GLOBAL_OPTIONS, "content", "agent", "meta", "related-to"]),
   supersede: new Set([
@@ -1133,6 +1137,8 @@ async function runMemory(args, { positional, options, filterArgs }) {
           source_agent: options.agent ?? process.env.MEMOREX_AGENT,
           metadata: storeMetadata(targetCategory, options.meta, options.project),
           related_to: parseRelatedTo(options["related-to"]),
+          ...(options["check-similar"] ? { check_similar: true } : {}),
+          ...(options["dry-run"] ? { dry_run: true } : {}),
         }, config);
       }
       break;
