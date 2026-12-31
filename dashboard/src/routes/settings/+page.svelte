@@ -448,7 +448,10 @@
 	<div class="divide-y divide-surface-800 border-y border-surface-800">
 
 		<!-- Section 1: Enrichment -->
-		<details class="group">
+		<details
+			class="group"
+			ontoggle={(event) => handleSectionToggle('enrichment', event.currentTarget.open)}
+		>
 			<summary class="flex w-full cursor-pointer list-none items-center justify-between gap-4 px-1 py-6 text-left focus-visible:outline-2 focus-visible:outline-primary-400 [&::-webkit-details-marker]:hidden">
 				<h2 class="m-0 min-w-0 font-normal">
 					<span class="block text-sm font-medium uppercase tracking-wider text-surface-300">Enrichment</span>
@@ -462,7 +465,11 @@
 
 			<div class="space-y-10 pb-8">
 
-					<EnrichmentProvider connection={data.enrichmentConnection} initialStatus={data.enrichmentStatus} />
+					<EnrichmentProvider
+						connection={data.enrichmentConnection}
+						initialStatus={data.enrichmentStatus}
+						open={openSections.includes('enrichment')}
+					/>
 
 					<!-- Enrichment Worker Parameters -->
 					{#if workerById('enrichment')}

@@ -2,11 +2,12 @@
 	import { createEnrichmentPoller } from '$lib/enrichment-poller';
 	import { enhance } from '$app/forms';
 	import type { ConnectionStatus, loadPublicConnection } from '$lib/server/enrichment-provider';
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 
 	type Props = {
 		connection: Awaited<ReturnType<typeof loadPublicConnection>>;
 		initialStatus: ConnectionStatus;
+		open?: boolean;
 	};
 	type Provider = { id: string; name: string };
 	type Model = { id: string; name: string; input_cost: number | null; output_cost: number | null };
@@ -14,7 +15,7 @@
 	const WORKER_WAIT_MS = 45_000;
 	const TEST_WAIT_MS = 180_000;
 
-	let { connection, initialStatus }: Props = $props();
+	let { connection, initialStatus, open = false }: Props = $props();
 	// svelte-ignore state_referenced_locally
 	let status = $state(initialStatus);
 	// svelte-ignore state_referenced_locally
@@ -32,6 +33,7 @@
 	let waitingFor = $state<{ id: string; action: string; until: number } | null>(null);
 	let chatgptStateChanged = false;
 	let modelRequest = 0;
+	let providersInFlight: Promise<void> | null = null;
 	let pendingSubmitter: HTMLElement | null = null;
 	let providerTitleEl = $state<HTMLHeadingElement | undefined>();
 	let chatgptAccountFormEl = $state<HTMLFormElement | undefined>();
@@ -56,14 +58,20 @@
 
 	async function loadProviders() {
 		if (providers.length > 0) return;
-		loadError = '';
-		const modelsPromise = providerId ? loadModels() : null;
-		try {
-			providers = await getJson<Provider[]>('');
-		} catch (error) {
-			loadError = error instanceof Error ? error.message : 'Could not load providers.';
-		}
-		await modelsPromise;
+		if (providersInFlight) return providersInFlight;
+		providersInFlight = (async () => {
+			loadError = '';
+			const modelsPromise = providerId ? loadModels() : null;
+			try {
+				providers = await getJson<Provider[]>('');
+			} catch (error) {
+				loadError = error instanceof Error ? error.message : 'Could not load providers.';
+			}
+			await modelsPromise;
+		})().finally(() => {
+			providersInFlight = null;
+		});
+		return providersInFlight;
 	}
 
 	async function loadModels() {
@@ -174,8 +182,15 @@
 		return `$${model.input_cost} in, $${model.output_cost} out per million tokens`;
 	}
 
+	$effect(() => {
+		if (open && type === 'api_key') {
+			untrack(() => {
+				void loadProviders();
+			});
+		}
+	});
+
 	onMount(() => {
-		if (type === 'api_key') void loadProviders();
 		if (status.chatgpt.state === 'pending') void poller.trigger();
 		return () => poller.stop();
 	});
@@ -206,7 +221,7 @@
 					bind:group={type}
 					onchange={() => {
 						message = '';
-						if (type === 'api_key') void loadProviders();
+						if (open && type === 'api_key') void loadProviders();
 					}}
 				/>
 				{label}
