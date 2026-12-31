@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -100,6 +101,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(404, {"detail": "not found"})
 
     def _mcp(self, payload):
+        hook = getattr(self.server, "mcp_hook", None)
+        if hook is not None:
+            hook(payload)
         method = payload.get("method")
         req_id = payload.get("id")
         mode = getattr(self.server, "mcp_mode", "json")
@@ -378,14 +382,18 @@ def test_mcp_stdio_proxy_forwards_and_stays_silent_for_notifications(bridge):
                         "params": {"name": "echo", "arguments": {}}}),
         ],
     )
-    # Notification produced no output; ids round-trip untouched.
-    assert [r["id"] for r in responses] == [1, 2, "call-3"]
-    assert responses[0]["result"]["serverInfo"]["name"] == "fake-bridge"
-    assert responses[1]["result"]["tools"] == [{"name": "echo"}]
+    # Notification produced no output; initialize is first, post-handshake ids round-trip untouched.
+    assert responses[0]["id"] == 1
+    assert {r["id"] for r in responses[1:]} == {2, "call-3"}
+    assert len(responses) == 3
+    by_id = {r["id"]: r for r in responses}
+    assert by_id[1]["result"]["serverInfo"]["name"] == "fake-bridge"
+    assert by_id[2]["result"]["tools"] == [{"name": "echo"}]
     # Every line was POSTed to /mcp with auth + JSON accept, bodies intact.
     assert [r["path"] for r in server.records] == ["/mcp"] * 4
     assert all(r["authorization"] == f"Bearer {TOKEN}" for r in server.records)
     assert all("application/json" in (r["accept"] or "") for r in server.records)
+    assert server.records[0]["json"]["method"] == "initialize"
     assert server.records[1]["json"] == {"jsonrpc": "2.0", "method": "notifications/initialized"}
 
 
@@ -449,6 +457,230 @@ def test_mcp_alias_stdio(bridge):
         stdout=out, stderr=err, env=env_for(base_url),
     )
     assert code == 0 and json.loads(out.getvalue())["id"] == 1
+
+
+def test_mcp_stdio_concurrent_out_of_order_completion_and_no_interleaving(bridge):
+    server, base_url = bridge
+    fast_finished = threading.Event()
+
+    def hook(payload):
+        if payload.get("id") == "slow":
+            # Wait for the fast call to complete first; fails deterministically if serial.
+            assert fast_finished.wait(timeout=2.0), "run_mcp_stdio executed serially"
+        elif payload.get("id") == "fast":
+            fast_finished.set()
+
+    server.mcp_hook = hook
+    lines = [
+        json.dumps({"jsonrpc": "2.0", "id": "slow", "method": "tools/call", "params": {"name": "slow", "arguments": {}}}),
+        json.dumps({"jsonrpc": "2.0", "id": "fast", "method": "tools/call", "params": {"name": "fast", "arguments": {}}}),
+    ]
+    # Also mix in several extra concurrent calls to check stdout line integrity.
+    for i in range(6):
+        lines.append(
+            json.dumps({"jsonrpc": "2.0", "id": f"extra-{i}", "method": "tools/call", "params": {"name": "echo", "arguments": {"n": i}}})
+        )
+    responses = mcp_lines(server, base_url, lines)
+    assert len(responses) == 8
+    ids = [r["id"] for r in responses]
+    assert ids.index("fast") < ids.index("slow")
+    assert set(ids) == {"slow", "fast", *(f"extra-{i}" for i in range(6))}
+
+
+def test_mcp_stdio_handshake_runs_synchronously_before_concurrent_requests():
+    events: list[tuple[str, str, object]] = []
+    events_lock = threading.Lock()
+
+    def transport(method, url, headers, body, timeout):
+        payload = json.loads(body.decode("utf-8"))
+        rpc_method = payload["method"]
+        req_id = payload.get("id")
+        with events_lock:
+            events.append(("start", rpc_method, req_id))
+        if rpc_method in ("initialize", "notifications/initialized"):
+            time.sleep(0.03)
+        else:
+            time.sleep(0.02)
+        with events_lock:
+            events.append(("end", rpc_method, req_id))
+        if rpc_method == "notifications/initialized":
+            return 202, "application/json", b""
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"method": rpc_method}}
+        return 200, "application/json", json.dumps(resp).encode("utf-8")
+
+    client = hub.HubClient("http://127.0.0.1:3122", TOKEN, transport=transport)
+    lines = [
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": 5, "method": "initialize", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "id": 6, "method": "ping", "params": {}}),
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    code = hub.run_mcp_stdio(client, io.StringIO("\n".join(lines) + "\n"), out, err)
+    assert code == 0 and err.getvalue() == ""
+    # Initial handshake must complete strictly in order before any tools/call starts.
+    assert events[:4] == [
+        ("start", "initialize", 1),
+        ("end", "initialize", 1),
+        ("start", "notifications/initialized", None),
+        ("end", "notifications/initialized", None),
+    ]
+    # All prior tools/call requests must finish before the second initialize starts.
+    reinit_start = events.index(("start", "initialize", 5))
+    reinit_end = events.index(("end", "initialize", 5))
+    for req_id in (2, 3, 4):
+        assert events.index(("end", "tools/call", req_id)) < reinit_start
+    # Subsequent ping must start only after the second initialize finishes.
+    assert reinit_end < events.index(("start", "ping", 6))
+
+
+def test_mcp_stdio_drains_in_flight_on_eof_and_closes_pool(bridge):
+    server, base_url = bridge
+    server.mcp_hook = lambda payload: time.sleep(0.04)
+    client = hub.HubClient(base_url, TOKEN)
+    lines = [
+        json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {}})
+        for i in range(4)
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    code = hub.run_mcp_stdio(client, io.StringIO("\n".join(lines) + "\n"), out, err)
+    assert code == 0
+    assert err.getvalue() == ""
+    responses = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    assert {r["id"] for r in responses} == {0, 1, 2, 3}
+    # All pooled keep-alive sockets opened during the session must be closed on exit.
+    assert server.connection_count >= 1
+    assert server.wait_closed(server.connection_count, timeout=2.0)
+
+
+def test_mcp_stdio_local_errors_do_not_block_on_busy_workers():
+    workers_busy = threading.Barrier(2, timeout=2.0)
+    release_workers = threading.Event()
+    local_errors_written = threading.Event()
+
+    def transport(method, url, headers, body, timeout):
+        payload = json.loads(body.decode("utf-8"))
+        workers_busy.wait()
+        assert release_workers.wait(timeout=2.0)
+        resp = {"jsonrpc": "2.0", "id": payload["id"], "result": {"ok": True}}
+        return 200, "application/json", json.dumps(resp).encode("utf-8")
+
+    class TrackingStdout:
+        def __init__(self):
+            self.lines = []
+
+        def write(self, data):
+            self.lines.append(data)
+            if len(self.lines) >= 2:
+                local_errors_written.set()
+            return len(data)
+
+        def flush(self):
+            pass
+
+    def stdin_gen():
+        yield json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call"}) + "\n"
+        yield json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call"}) + "\n"
+        yield "not valid json\n"
+        yield json.dumps({"jsonrpc": "2.0", "id": "bad"}) + "\n"
+        # Local errors must be written while both workers are still blocked.
+        assert local_errors_written.wait(timeout=2.0)
+        release_workers.set()
+
+    client = hub.HubClient("http://127.0.0.1:3122", TOKEN, transport=transport)
+    out, err = TrackingStdout(), io.StringIO()
+    code = hub.run_mcp_stdio(client, stdin_gen(), out, err, max_workers=2)
+    assert code == 0 and err.getvalue() == ""
+    responses = [json.loads(line) for line in out.lines]
+    assert responses[0] == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "Parse error"},
+    }
+    assert responses[1] == {
+        "jsonrpc": "2.0",
+        "id": "bad",
+        "error": {"code": -32600, "message": "Invalid Request"},
+    }
+    assert {r["id"] for r in responses[2:]} == {1, 2}
+
+
+def test_mcp_stdio_backpressure_bounds_in_flight_requests():
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+
+    def transport(method, url, headers, body, timeout):
+        nonlocal in_flight, peak_in_flight
+        payload = json.loads(body.decode("utf-8"))
+        with lock:
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            time.sleep(0.02)
+            resp = {"jsonrpc": "2.0", "id": payload["id"], "result": {}}
+            return 200, "application/json", json.dumps(resp).encode("utf-8")
+        finally:
+            with lock:
+                in_flight -= 1
+
+    client = hub.HubClient("http://127.0.0.1:3122", TOKEN, transport=transport)
+    lines = [
+        json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {}})
+        for i in range(12)
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    code = hub.run_mcp_stdio(client, io.StringIO("\n".join(lines) + "\n"), out, err, max_workers=3)
+    assert code == 0 and err.getvalue() == ""
+    responses = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    assert {r["id"] for r in responses} == set(range(12))
+    assert 2 <= peak_in_flight <= 3
+
+
+def test_mcp_stdio_broken_pipe_stops_reading_and_leaks_nothing():
+    first_write_failed = threading.Event()
+    write_attempts = 0
+
+    class BrokenStdout:
+        def write(self, data):
+            nonlocal write_attempts
+            write_attempts += 1
+            first_write_failed.set()
+            raise BrokenPipeError(f"broken pipe for Bearer {TOKEN}")
+
+        def flush(self):
+            pass
+
+    def transport(method, url, headers, body, timeout):
+        payload = json.loads(body.decode("utf-8"))
+        if payload["id"] == 2:
+            # Ensure worker 2 reaches stdout only after worker 1 triggered BrokenPipeError.
+            first_write_failed.wait(timeout=2.0)
+        resp = {"jsonrpc": "2.0", "id": payload["id"], "result": {}}
+        return 200, "application/json", json.dumps(resp).encode("utf-8")
+
+    lines_read = 0
+
+    def stdin_gen():
+        nonlocal lines_read
+        for i in range(1, 10):
+            lines_read += 1
+            yield json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call"}) + "\n"
+            if i == 2:
+                first_write_failed.wait(timeout=2.0)
+
+    client = hub.HubClient("http://127.0.0.1:3122", TOKEN, transport=transport)
+    err = io.StringIO()
+    code = hub.run_mcp_stdio(client, stdin_gen(), BrokenStdout(), err, max_workers=4)
+    assert code == 1
+    assert err.getvalue() == ""
+    assert TOKEN not in err.getvalue()
+    # Reader stopped before consuming all 9 lines; worker 2 skipped writing after BrokenPipeError.
+    assert lines_read < 9
+    assert write_attempts == 1
 
 
 # -- Connection pooling & transport security ----------------------------------
