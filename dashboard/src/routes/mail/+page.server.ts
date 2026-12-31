@@ -14,7 +14,8 @@ import {
 	sendPayload,
 	undoPayload,
 	validateDraftInput,
-	type MailFlagName
+	type MailFlagName,
+	type MailWriteResult
 } from '$lib/mail';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -75,7 +76,8 @@ function failFromError(
 		operation,
 		error: true,
 		message: 'Mail service is temporarily unavailable. Please try again in a moment.',
-		...(values ? { values } : {})
+		...(values ? { values } : {}),
+		...(nextRequestId ? { nextRequestId } : {})
 	});
 }
 
@@ -87,6 +89,25 @@ function writeFields(raw: unknown) {
 		draft_id: result.draft_id,
 		version: result.version
 	};
+}
+
+function triageHistoryEntry(
+	action: 'archive' | 'move' | 'flag',
+	account: string,
+	memory_id: string,
+	result: MailWriteResult
+) {
+	if (!result.action_id) return null;
+	return normalizeHistoryEntry({
+		action_id: result.action_id,
+		action,
+		account,
+		status: result.status ?? 'completed',
+		created_at: new Date().toISOString(),
+		undoable: true,
+		actor: 'dashboard',
+		memory_id
+	});
 }
 
 const required = (input: FormData, name: string) => String(input.get(name) ?? '').trim();
@@ -104,9 +125,21 @@ export const actions: Actions = {
 				'archive',
 				archivePayload({ account, request_id: required(input, 'request_id') || newMailRequestId('mail-archive'), memory_id })
 			);
-			return { operation: 'archive', message: 'Message archived.', ...writeFields(raw) };
+			const result = normalizeWriteResult(raw);
+			return {
+				operation: 'archive',
+				message: 'Message archived.',
+				status: result.status,
+				action_id: result.action_id,
+				draft_id: result.draft_id,
+				version: result.version,
+				account,
+				memory_id,
+				nextRequestId: newMailRequestId('mail-archive'),
+				historyEntry: triageHistoryEntry('archive', account, memory_id, result)
+			};
 		} catch (cause) {
-			return failFromError('archive', cause);
+			return failFromError('archive', cause, undefined, newMailRequestId('mail-archive'));
 		}
 	},
 
@@ -132,9 +165,22 @@ export const actions: Actions = {
 					folder
 				})
 			);
-			return { operation: 'move', message: `Message moved to ${folder}.`, ...writeFields(raw) };
+			const result = normalizeWriteResult(raw);
+			return {
+				operation: 'move',
+				message: `Message moved to ${folder}.`,
+				status: result.status,
+				action_id: result.action_id,
+				draft_id: result.draft_id,
+				version: result.version,
+				account,
+				memory_id,
+				folder,
+				nextRequestId: newMailRequestId('mail-move'),
+				historyEntry: triageHistoryEntry('move', account, memory_id, result)
+			};
 		} catch (cause) {
-			return failFromError('move', cause);
+			return failFromError('move', cause, undefined, newMailRequestId('mail-move'));
 		}
 	},
 
@@ -154,6 +200,7 @@ export const actions: Actions = {
 			return fail(400, { operation: 'flag', error: true, message: 'Flag state is required.' });
 		}
 		try {
+			const enabled = enabledRaw === 'true';
 			const raw = await post(
 				'flag',
 				flagPayload({
@@ -161,16 +208,26 @@ export const actions: Actions = {
 					request_id: required(input, 'request_id') || newMailRequestId('mail-flag'),
 					memory_id,
 					flag: flag as MailFlagName,
-					enabled: enabledRaw === 'true'
+					enabled
 				})
 			);
+			const result = normalizeWriteResult(raw);
 			return {
 				operation: 'flag',
-				message: `${flag === 'seen' ? 'Seen' : 'Flagged'} ${enabledRaw === 'true' ? 'set' : 'cleared'}.`,
-				...writeFields(raw)
+				message: `${flag === 'seen' ? 'Seen' : 'Flagged'} ${enabled ? 'set' : 'cleared'}.`,
+				status: result.status,
+				action_id: result.action_id,
+				draft_id: result.draft_id,
+				version: result.version,
+				account,
+				memory_id,
+				flag: flag as MailFlagName,
+				enabled,
+				nextRequestId: newMailRequestId('mail-flag'),
+				historyEntry: triageHistoryEntry('flag', account, memory_id, result)
 			};
 		} catch (cause) {
-			return failFromError('flag', cause);
+			return failFromError('flag', cause, undefined, newMailRequestId('mail-flag'));
 		}
 	},
 
