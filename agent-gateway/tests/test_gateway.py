@@ -1059,7 +1059,7 @@ def test_supersede_delegates_to_single_backend_call(monkeypatch):
     assert payload["category"] == "agent"
     assert payload["content"] == "Updated fact"
     assert payload["metadata"]["lifecycle_status"] == "active"
-    assert payload["metadata"]["supersedes_id"] == "12"
+    assert "supersedes_id" not in payload["metadata"]
     assert payload["metadata"]["created_by"] == "tester"
     assert payload["metadata"]["topic"] == "billing"
     assert payload["previous_metadata"]["lifecycle_status"] == "archived"
@@ -8871,7 +8871,7 @@ def test_supersede_expired_ephemeral_memory_archives_previous_and_creates_active
         assert sent["previous_metadata"]["archive_reason"] == "Promote expired triage notes"
         assert sent["metadata"]["lifecycle_status"] == "active"
         assert sent["metadata"]["retention"] == "normal"
-        assert sent["metadata"]["supersedes_id"] == "doc-ephemeral-042"
+        assert "supersedes_id" not in sent["metadata"]
         assert sent["inherit_project_scope"] is True
 
         archived_prev = client.get("/v1/memories/documents/doc-ephemeral-042", headers=headers).json()
@@ -10481,5 +10481,55 @@ def test_supersede_treats_blank_category_as_omitted(monkeypatch):
                     content="mcp blank previous",
                 )
             )
+
+
+def test_store_signature_omits_supersedes_id_and_gateway_forwards_link_guard_422(monkeypatch):
+    import inspect
+
+    module = app(monkeypatch)
+    assert "supersedes_id" not in inspect.signature(module.MemoryService.store).parameters
+
+    class RejectLinksBackend(FakeBackend):
+        async def post(self, path: str, payload: dict):
+            self.calls.append((path, payload))
+            if path in ("/remember", "/supersede"):
+                raise module.HTTPException(
+                    status_code=422,
+                    detail=f"Supersession link metadata cannot be set directly via {path} (superseded_by_id)",
+                )
+            return await super().post(path, payload)
+
+    module.service.backend = RejectLinksBackend()
+    headers = {"Authorization": "Bearer gateway-test"}
+    with TestClient(module.app) as client:
+        store_resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "forged memory",
+                "category": "agent",
+                "metadata": {"topic": "billing"},
+            },
+        )
+        supersede_resp = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "12",
+                "content": "replacement",
+                "category": "agent",
+                "metadata": {"topic": "billing"},
+            },
+        )
+
+    assert store_resp.status_code == 422
+    assert "superseded_by_id" in store_resp.json()["detail"]
+    assert supersede_resp.status_code == 422
+    assert "superseded_by_id" in supersede_resp.json()["detail"]
+    assert [path for path, _ in module.service.backend.calls] == ["/remember", "/supersede"]
+    assert "supersedes_id" not in module.service.backend.calls[0][1]["metadata"]
+    assert "supersedes_id" not in module.service.backend.calls[1][1]["metadata"]
+
 
 
