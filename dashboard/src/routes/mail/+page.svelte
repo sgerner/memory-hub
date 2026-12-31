@@ -6,13 +6,18 @@
 	import { fade, fly } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import {
+		applyMailMessageDeltas,
 		firstPageHref,
+		isArchiveFolder,
 		isDraftsFolder,
+		isSameMailFolder,
 		mailHref,
 		nextPageHref,
 		prependHistoryAction,
 		replyHrefForMessage,
+		type MailFlagName,
 		type MailHistoryAction,
+		type MailMessageDelta,
 		type MailPageParams,
 		type MailPreview
 	} from '$lib/mail';
@@ -26,6 +31,11 @@
 		error?: boolean;
 		status?: string | null;
 		action_id?: string | null;
+		account?: string;
+		memory_id?: string;
+		flag?: MailFlagName;
+		enabled?: boolean;
+		folder?: string;
 		nextRequestId?: string | null;
 		historyEntry?: MailHistoryAction | null;
 		draft?: { draft_id: string | null; version: string | null; account: string } | null;
@@ -53,7 +63,18 @@
 
 	const isNavigatingMail = $derived(navigating.to?.url.pathname === '/mail');
 
-	const makeEnhancer = (action: string, options?: { invalidate?: string | false | (() => string | false) }) => {
+	const moveInvalidateTarget = (formElement: HTMLFormElement): string | false => {
+		const folderControl = formElement.elements.namedItem('folder');
+		const destination = folderControl instanceof HTMLInputElement ? folderControl.value : '';
+		return isSameMailFolder(destination, data.folder) ? 'app:mail' : false;
+	};
+
+	const makeEnhancer = (
+		action: string,
+		options?: {
+			invalidate?: string | false | ((formElement: HTMLFormElement) => string | false);
+		}
+	) => {
 		return ({
 			formElement,
 			submitter
@@ -64,7 +85,7 @@
 			const memoryIdControl = formElement.elements.namedItem('memory_id');
 			const memoryId = memoryIdControl instanceof HTMLInputElement ? memoryIdControl.value : '';
 			const messageIndex = memoryId
-				? data.messages.findIndex((message) => String(message.memory_id ?? message.uid) === memoryId)
+				? displayedMessages.findIndex((message) => String(message.memory_id ?? message.uid) === memoryId)
 				: -1;
 			const actionIdControl = formElement.elements.namedItem('action_id');
 			const historyActionId = actionIdControl instanceof HTMLInputElement ? actionIdControl.value : '';
@@ -76,17 +97,72 @@
 				result,
 				update
 			}: {
-				result: { type: string };
+				result: { type: string; data?: unknown };
 				update: (options?: { reset?: boolean; invalidateAll?: boolean }) => Promise<void>;
 			}) => {
 				const invalidateTarget =
 					typeof options?.invalidate === 'function'
-						? options.invalidate()
+						? options.invalidate(formElement)
 						: options?.invalidate === undefined
 							? 'app:mail'
 							: options.invalidate;
 				try {
 					await update({ reset: action !== 'draft', invalidateAll: false });
+					const actionData =
+						(result.type === 'success' || result.type === 'failure') &&
+						result.data &&
+						typeof result.data === 'object'
+							? (result.data as FormResult)
+							: null;
+					if (actionData?.nextRequestId) {
+						ensureCurrentNonceState();
+						requestIdOverrides = { ...requestIdOverrides, [action]: actionData.nextRequestId };
+					}
+					if (result.type === 'success' && !invalidateTarget && actionData && !actionData.error) {
+						ensureCurrentNonceState();
+						if (actionData.operation === 'draft') {
+							clearedPreviewErrorNonce = data.nonce;
+							const entry = actionData.values?.account === data.account ? actionData.historyEntry : null;
+							if (entry) {
+								localHistory = prependHistoryAction(localHistory, entry);
+							}
+						} else if (
+							(actionData.operation === 'archive' ||
+								actionData.operation === 'move' ||
+								actionData.operation === 'flag') &&
+							actionData.account &&
+							actionData.memory_id
+						) {
+							if (actionData.historyEntry && actionData.account === data.account) {
+								localHistory = prependHistoryAction(localHistory, actionData.historyEntry);
+							}
+							if (
+								actionData.operation === 'flag' &&
+								actionData.flag &&
+								typeof actionData.enabled === 'boolean'
+							) {
+								localMessageDeltas = [
+									...localMessageDeltas,
+									{
+										kind: 'flag',
+										account: actionData.account,
+										memory_id: actionData.memory_id,
+										flag: actionData.flag,
+										enabled: actionData.enabled
+									}
+								];
+							} else if (actionData.operation === 'archive' || actionData.operation === 'move') {
+								localMessageDeltas = [
+									...localMessageDeltas,
+									{
+										kind: 'remove',
+										account: actionData.account,
+										memory_id: actionData.memory_id
+									}
+								];
+							}
+						}
+					}
 					if (invalidateTarget && result.type === 'success') {
 						await invalidate(invalidateTarget);
 					}
@@ -98,10 +174,10 @@
 
 				if (action.startsWith('archive-') || action.startsWith('move-')) {
 					const stillPresent = Boolean(
-						memoryId && data.messages.some((message) => String(message.memory_id ?? message.uid) === memoryId)
+						memoryId && displayedMessages.some((message) => String(message.memory_id ?? message.uid) === memoryId)
 					);
 					if (!stillPresent) {
-						const remaining = data.messages;
+						const remaining = displayedMessages;
 						if (remaining.length > 0) {
 							const targetIndex =
 								messageIndex >= 0 ? Math.min(messageIndex, remaining.length - 1) : 0;
@@ -169,48 +245,51 @@
 	};
 	const busy = (action: string) => pendingAction === action;
 
-	let draftRequestIdOverride = $state<string | null>(null);
-	let lastDraftNonce = $state<string | null>(null);
+	let localStateNonce = $state<string | null>(null);
 	let localHistory = $state<MailHistoryAction[]>([]);
-	let localHistoryNonce = $state<string | null>(null);
+	let localMessageDeltas = $state<MailMessageDelta[]>([]);
+	let requestIdOverrides = $state<Record<string, string>>({});
 	let clearedPreviewErrorNonce = $state<string | null>(null);
+
+	const ensureCurrentNonceState = () => {
+		if (localStateNonce !== data.nonce) {
+			localStateNonce = data.nonce;
+			localHistory = [];
+			localMessageDeltas = [];
+			requestIdOverrides = {};
+			clearedPreviewErrorNonce = null;
+		}
+	};
 
 	$effect(() => {
 		const nonce = data.nonce;
-		if (untrack(() => localHistoryNonce) !== nonce) {
-			localHistoryNonce = nonce;
+		if (untrack(() => localStateNonce) !== nonce) {
+			localStateNonce = nonce;
 			localHistory = [];
-			draftRequestIdOverride = null;
+			localMessageDeltas = [];
+			requestIdOverrides = {};
 			clearedPreviewErrorNonce = null;
 		}
 	});
 
-	$effect(() => {
-		if (result?.operation !== 'draft') return;
-		if (result.nextRequestId) {
-			draftRequestIdOverride = result.nextRequestId;
-			lastDraftNonce = data.nonce;
-		}
-		if (!result.error) {
-			clearedPreviewErrorNonce = data.nonce;
-			const entry = result.values?.account === data.account ? result.historyEntry : null;
-			if (entry) {
-				untrack(() => {
-					localHistory = prependHistoryAction(localHistory, entry);
-				});
-			}
-		}
-	});
+	const requestIdFor = (action: string, fallback: string) =>
+		localStateNonce === data.nonce && requestIdOverrides[action]
+			? requestIdOverrides[action]
+			: fallback;
 
-	const draftRequestId = $derived(
-		draftRequestIdOverride && lastDraftNonce === data.nonce
-			? draftRequestIdOverride
-			: `${data.nonce}-draft`
+	const draftRequestId = $derived(requestIdFor('draft', `${data.nonce}-draft`));
+
+	const displayedMessages = $derived(
+		applyMailMessageDeltas(
+			data.messages,
+			localStateNonce === data.nonce ? localMessageDeltas : [],
+			data.account
+		)
 	);
 
 	const displayedHistory = $derived.by(() => {
 		let merged = data.history;
-		const entries = localHistoryNonce === data.nonce ? localHistory : [];
+		const entries = localStateNonce === data.nonce ? localHistory : [];
 		for (let i = entries.length - 1; i >= 0; i -= 1) {
 			merged = prependHistoryAction(merged, entries[i]);
 		}
@@ -370,8 +449,8 @@
 				{data.folder}{#if data.account}<span class="font-normal text-surface-300"> · {data.account}</span>{/if}
 			</h2>
 			<p class="text-sm text-surface-300" aria-live="polite">
-				{#if data.messages.length}
-					{data.messages.length} message{data.messages.length === 1 ? '' : 's'} shown
+				{#if displayedMessages.length}
+					{displayedMessages.length} message{displayedMessages.length === 1 ? '' : 's'} shown
 				{:else}
 					No messages
 				{/if}
@@ -382,13 +461,13 @@
 			<p class="py-12 text-center text-sm leading-relaxed text-surface-300">
 				No mail accounts are available right now. Check back once an account is configured.
 			</p>
-		{:else if data.messages.length === 0}
+		{:else if displayedMessages.length === 0}
 			<p class="py-12 text-center text-sm leading-relaxed text-surface-300">
 				Nothing in {data.folder} on this page{#if data.before_uid} — go back to the newest messages{/if}.
 			</p>
 		{:else}
 			<div class="divide-y divide-surface-800">
-				{#each data.messages as message, index (message.memory_id ?? message.uid ?? index)}
+				{#each displayedMessages as message, index (message.memory_id ?? message.uid ?? index)}
 					{@const key = String(message.memory_id ?? message.uid)}
 					<article
 						bind:this={messageArticleEls[index]}
@@ -448,9 +527,9 @@
 									>
 								{/if}
 
-								<form method="POST" action="?/archive" use:enhance={makeEnhancer(`archive-${key}`)}>
+								<form method="POST" action="?/archive" use:enhance={makeEnhancer(`archive-${key}`, { invalidate: () => (isArchiveFolder(data.folder) ? 'app:mail' : false) })}>
 									<input type="hidden" name="account" value={data.account} />
-									<input type="hidden" name="request_id" value={`${data.nonce}-archive-${key}`} />
+									<input type="hidden" name="request_id" value={requestIdFor(`archive-${key}`, `${data.nonce}-archive-${key}`)} />
 									<input type="hidden" name="memory_id" value={message.memory_id} />
 									<button
 										class="btn preset-tonal-warning"
@@ -462,9 +541,9 @@
 									</button>
 								</form>
 
-								<form method="POST" action="?/flag" use:enhance={makeEnhancer(`flag-seen-${key}`)}>
+								<form method="POST" action="?/flag" use:enhance={makeEnhancer(`flag-seen-${key}`, { invalidate: false })}>
 									<input type="hidden" name="account" value={data.account} />
-									<input type="hidden" name="request_id" value={`${data.nonce}-seen-${key}`} />
+									<input type="hidden" name="request_id" value={requestIdFor(`flag-seen-${key}`, `${data.nonce}-seen-${key}`)} />
 									<input type="hidden" name="memory_id" value={message.memory_id} />
 									<input type="hidden" name="flag" value="seen" />
 									<input type="hidden" name="enabled" value={String(!hasSeen(message.flags))} />
@@ -478,9 +557,9 @@
 									</button>
 								</form>
 
-								<form method="POST" action="?/flag" use:enhance={makeEnhancer(`flag-flagged-${key}`)}>
+								<form method="POST" action="?/flag" use:enhance={makeEnhancer(`flag-flagged-${key}`, { invalidate: false })}>
 									<input type="hidden" name="account" value={data.account} />
-									<input type="hidden" name="request_id" value={`${data.nonce}-flagged-${key}`} />
+									<input type="hidden" name="request_id" value={requestIdFor(`flag-flagged-${key}`, `${data.nonce}-flagged-${key}`)} />
 									<input type="hidden" name="memory_id" value={message.memory_id} />
 									<input type="hidden" name="flag" value="flagged" />
 									<input type="hidden" name="enabled" value={String(!hasFlagged(message.flags))} />
@@ -494,9 +573,9 @@
 									</button>
 								</form>
 
-								<form method="POST" action="?/move" use:enhance={makeEnhancer(`move-${key}`)} class="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+								<form method="POST" action="?/move" use:enhance={makeEnhancer(`move-${key}`, { invalidate: moveInvalidateTarget })} class="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
 									<input type="hidden" name="account" value={data.account} />
-									<input type="hidden" name="request_id" value={`${data.nonce}-move-${key}`} />
+									<input type="hidden" name="request_id" value={requestIdFor(`move-${key}`, `${data.nonce}-move-${key}`)} />
 									<input type="hidden" name="memory_id" value={message.memory_id} />
 									<div class="flex w-full min-w-0 flex-col gap-1 sm:w-auto sm:flex-row sm:items-center sm:gap-2">
 										<label class="text-xs whitespace-nowrap text-surface-300" for={`move-folder-${key}`}>Destination folder<span class="sr-only"> for {message.subject}</span></label>
