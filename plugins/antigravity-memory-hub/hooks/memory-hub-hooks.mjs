@@ -671,32 +671,56 @@ async function preInvocation(input) {
   const prompt = findLatestUserPrompt(transcriptPath);
   if (isBackgroundNotification(prompt)) return { injectSteps: [] };
 
+  const profile = memoryProfile();
   const payload = {
     conversationId: input?.conversationId || null,
     invocationNum: input?.invocationNum ?? null,
     promptHash: createHash('sha256').update(prompt).digest('hex'),
-    prompt: shouldSave(mode) && memoryProfile() === 'coding' ? prompt : '',
+    prompt: shouldSave(mode) && profile === 'coding' ? prompt : '',
     cwd: input?.cwd || null,
     createdAt: new Date().toISOString(),
   };
 
+  let previous = null;
+  let sameTurn = false;
   if (input?.conversationId) {
-    const previous = await readTurnState(stateDir, input.conversationId);
-    if (previous?.promptHash === payload.promptHash && previous?.cwd === payload.cwd && previous.profile === memoryProfile()) {
+    previous = await readTurnState(stateDir, input.conversationId);
+    sameTurn = Boolean(
+      previous &&
+      previous.promptHash === payload.promptHash &&
+      previous.cwd === payload.cwd &&
+      previous.profile === profile
+    );
+    if (sameTurn && previous.recallCompleted === true) {
+      if (payload.prompt && !previous.prompt) {
+        await writeTurnState(stateDir, input.conversationId, {
+          ...previous,
+          prompt: payload.prompt,
+        });
+      }
       return { injectSteps: [] };
     }
-    payload.profile = memoryProfile();
-    await writeTurnState(stateDir, input.conversationId, payload);
   }
 
   let recallText = '';
+  let recallCompleted = false;
   if (shouldRecall(mode) && prompt) {
     try {
       const results = await recallForPrompt(prompt, input?.cwd || process.cwd());
+      recallCompleted = true;
       if (results.length) {
         recallText = recallSummary(results);
       }
     } catch {}
+  }
+
+  if (input?.conversationId && (recallCompleted || shouldSave(mode))) {
+    payload.profile = profile;
+    payload.recallCompleted = recallCompleted;
+    if (!payload.prompt && sameTurn && previous?.prompt) {
+      payload.prompt = previous.prompt;
+    }
+    await writeTurnState(stateDir, input.conversationId, payload);
   }
 
   return { injectSteps: recallText ? [{ ephemeralMessage: recallText }] : [] };
