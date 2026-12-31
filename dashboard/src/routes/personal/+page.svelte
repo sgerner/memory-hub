@@ -200,7 +200,7 @@
 	{#if form?.message}<p role="status" class="mt-8 border-l-2 border-primary-500 pl-4 text-sm text-surface-200" in:fade={{ duration: reducedMotion ? 0 : 200 }}>{form.message}</p>{/if}
 
 	{#if form?.savedWorkId}
-		<a class="mt-3 inline-block text-sm font-medium text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400"
+		<a class="mt-3 inline-block text-sm font-medium text-primary-300 underline underline-offset-4 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
 			href={'/personal?view=Today&work=' + encodeURIComponent(form.savedWorkId) + '#tracked-work'}>View saved work</a>
 	{/if}
 
@@ -281,14 +281,14 @@
 						<label class="text-xs font-medium text-surface-300" for="timeline-as-of">As of</label>
 						<input id="timeline-as-of" name="as_of" type="date" value={data.timelineFilters?.as_of || ''} class="input w-auto px-2.5 py-1 text-sm tabular-nums"/>
 						{#if data.timelineFilters?.as_of}
-							<a href={buildTimelineHref(data.timelineFilters, 'as_of')} aria-label="Clear As of date filter" class="text-xs font-medium text-surface-300 underline-offset-4 hover:text-surface-100 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
+							<a href={buildTimelineHref(data.timelineFilters, 'as_of')} aria-label="Clear As of date filter" class="text-xs font-medium text-surface-300 underline underline-offset-4 hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
 						{/if}
 					</div>
 					<div class="flex items-center gap-2">
 						<label class="text-xs font-medium text-surface-300" for="timeline-known-at">Known as of</label>
 						<input id="timeline-known-at" name="known_at" type="date" value={data.timelineFilters?.known_at || ''} class="input w-auto px-2.5 py-1 text-sm tabular-nums"/>
 						{#if data.timelineFilters?.known_at}
-							<a href={buildTimelineHref(data.timelineFilters, 'known_at')} aria-label="Clear Known as of date filter" class="text-xs font-medium text-surface-300 underline-offset-4 hover:text-surface-100 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
+							<a href={buildTimelineHref(data.timelineFilters, 'known_at')} aria-label="Clear Known as of date filter" class="text-xs font-medium text-surface-300 underline underline-offset-4 hover:text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Clear</a>
 						{/if}
 					</div>
 				</div>
@@ -517,14 +517,14 @@
 					{/if}
 					<svelte:element this={data.view === 'Timeline' ? 'h3' : 'h2'} id={itemHeadingId} class="mt-4 text-lg font-semibold leading-snug tracking-tight text-surface-100">{itemHeading}</svelte:element>
 					{#if item.name && (data.view==='People' || data.view==='Projects')}
-						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} aria-label={contextualActionLabel(`View timeline · ${item.source_count ?? ''} sources`, item.name)} class="text-sm font-medium text-primary-300 underline-offset-4 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
+						<p class="mt-3"><a href={'/personal?view=Timeline&'+(data.view==='People'?'person':'project')+'='+encodeURIComponent(item.name)} aria-label={contextualActionLabel(`View timeline · ${item.source_count ?? ''} sources`, item.name)} class="text-sm font-medium text-primary-300 underline underline-offset-4 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">View timeline · {item.source_count} sources</a></p>
 					{/if}
 					{#if item.projects?.length || item.people?.length}
 						<p class="mt-3 text-sm text-surface-300">{[...(item.projects || []), ...(item.people || [])].join(' · ')}</p>
 					{/if}
 					{#if data.view === 'Today'}
 						{#each data.outcomes?.page?.items.filter(update => update.work_id === item.id) ?? [] as update}
-							<a href={findingUrl(update.id)} class="mt-2 block border-l-2 border-primary-400 pl-3 text-sm text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-primary-400">Update · {update.title}</a>
+							<a href={findingUrl(update.id)} class="mt-2 block border-l-2 border-primary-400 pl-3 text-sm text-primary-300 underline underline-offset-4 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">Update · {update.title}</a>
 						{/each}
 					{/if}
 					{#if data.view==='Today' && (item.version || item.id)}

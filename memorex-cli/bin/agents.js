@@ -8,6 +8,8 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 
 const HOOK_NAME = "memory-hub-hook.mjs";
+const HOOK_MODES = new Set(["auto", "off", "recall-only", "save-only"]);
+const IGNORE_MARKER = ".memory-hub-ignore";
 const CODEX_PLUGIN = 'plugins."memory-hub@personal"';
 const CODEX_TRUST = [
   'hooks.state."memory-hub@personal:hooks/hooks.json:user_prompt_submit:0:0"',
@@ -223,11 +225,90 @@ async function opencode() {
 }
 
 const AGENTS = [
-  { agent: "claude", inspect: claude, sources: ["claude"] },
-  { agent: "codex", inspect: codex, sources: ["codex"] },
-  { agent: "agy", inspect: agy, sources: ["agy", "antigravity"] },
-  { agent: "opencode", inspect: opencode, sources: ["opencode"] },
+  { agent: "claude", inspect: claude, sources: ["claude"], hooks: true },
+  { agent: "codex", inspect: codex, sources: ["codex"], hooks: true },
+  { agent: "agy", inspect: agy, sources: ["agy", "antigravity"], hooks: true },
+  { agent: "opencode", inspect: opencode, sources: ["opencode"], hooks: false },
 ];
+
+async function pathExists(targetPath) {
+  try {
+    await fs.lstat(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isRegularFile(targetPath) {
+  try {
+    return (await fs.stat(targetPath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function walkForIgnoreMarker(startDir) {
+  let dir = startDir;
+  while (true) {
+    const marker = path.join(dir, IGNORE_MARKER);
+    if (await isRegularFile(marker)) return marker;
+    if (await pathExists(path.join(dir, ".git"))) return null;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+async function findIgnoreMarker(cwd = process.cwd()) {
+  const start = String(cwd || "").trim() || process.cwd();
+  const resolved = path.resolve(start);
+  const direct = await walkForIgnoreMarker(resolved);
+  if (direct) return direct;
+  try {
+    const real = await fs.realpath(start);
+    if (real !== resolved) return await walkForIgnoreMarker(real);
+  } catch {
+    // ignore broken symlinks or inaccessible paths
+  }
+  return null;
+}
+
+// Mirrors MEMORY_HUB_HOOK_MODE and .memory-hub-ignore rules in the runtime hook scripts
+// without echoing raw env values or reading ignore-file contents.
+export async function hookPolicy(cwd = process.cwd(), env = process.env) {
+  const raw = String(env.MEMORY_HUB_HOOK_MODE ?? "").trim().toLowerCase();
+  const invalidMode = Boolean(raw) && !HOOK_MODES.has(raw);
+  const envMode = !raw ? "auto" : invalidMode ? "off" : raw;
+  const ignoreFile = await findIgnoreMarker(cwd);
+  const mode = envMode === "off" || ignoreFile ? "off" : envMode;
+  if (mode === "auto") return { mode: "auto" };
+
+  let optOut;
+  let fix;
+  if (invalidMode) {
+    optOut = "invalid_hook_mode";
+    fix = ignoreFile
+      ? `MEMORY_HUB_HOOK_MODE has an unrecognized value (failed closed to off) and ${ignoreFile} opts this workspace out; unset or fix MEMORY_HUB_HOOK_MODE and remove ${ignoreFile} to re-enable automatic hooks.`
+      : "MEMORY_HUB_HOOK_MODE has an unrecognized value (failed closed to off); unset it or set auto, off, recall-only, or save-only.";
+  } else if (envMode === "off") {
+    optOut = "env";
+    fix = ignoreFile
+      ? `MEMORY_HUB_HOOK_MODE=off and ${ignoreFile} disable automatic hooks here; unset MEMORY_HUB_HOOK_MODE and remove ${ignoreFile} to re-enable.`
+      : "MEMORY_HUB_HOOK_MODE=off disables automatic hooks for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto to re-enable.";
+  } else if (ignoreFile) {
+    optOut = "ignore_file";
+    fix = `${ignoreFile} opts this workspace out of automatic hooks (effective mode: off); remove it to re-enable.`;
+  } else if (envMode === "recall-only") {
+    optOut = "env";
+    fix = "MEMORY_HUB_HOOK_MODE=recall-only disables automatic memory saves for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto for full hooks.";
+  } else {
+    optOut = "env";
+    fix = "MEMORY_HUB_HOOK_MODE=save-only disables automatic recall for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto for full hooks.";
+  }
+
+  return ignoreFile ? { mode, optOut, ignoreFile, fix } : { mode, optOut, fix };
+}
 
 function day(value) {
   if (typeof value !== "number" && typeof value !== "string") return null;
@@ -279,14 +360,22 @@ async function recentMemories(request) {
 }
 
 export async function doctorAgents(request) {
-  const [{ memories = [], error }, reports] = await Promise.all([
+  const [{ memories = [], error }, policy, reports] = await Promise.all([
     recentMemories(request),
-    Promise.all(AGENTS.map(async ({ agent, inspect, sources }) => {
+    hookPolicy(),
+    Promise.all(AGENTS.map(async ({ agent, inspect, sources, hooks }) => {
       if (!await onPath(agent)) return [{ agent, installed: false }];
-      return (await inspect()).map(({ fix, ...status }) => ({ agent, ...status, sources, fix }));
+      return (await inspect()).map(({ fix, ...status }) => ({ agent, ...status, sources, hooks, fix }));
     })),
   ]);
-  for (const { sources, fix, ...report } of reports.flat()) {
+  for (const { sources, hooks, fix: baseFix, ...report } of reports.flat()) {
+    let fix = baseFix;
+    if (hooks && policy.mode !== "auto") {
+      report.hook_mode = policy.mode;
+      report.hook_opt_out = policy.optOut;
+      if (policy.ignoreFile) report.ignore_file = policy.ignoreFile;
+      fix ??= policy.fix;
+    }
     if (sources) report.last_memory = lastMemory(memories, sources);
     console.log(JSON.stringify({ ...report, fix }));
   }

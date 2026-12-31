@@ -4372,6 +4372,17 @@ def bind_legacy_mail(cur, metadata, document, has_lifecycle=True):
 @app.post("/remember")
 def remember(data: MemoryCreate, token: str = Depends(verify_token)):
     try:
+        table_name = table_for(data.category)
+        blocked_link_keys = _blocked_supersession_link_keys(data.metadata)
+        if blocked_link_keys:
+            keys_list = ", ".join(blocked_link_keys)
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Supersession link metadata cannot be set directly via /remember ({keys_list}); "
+                    "use /supersede instead."
+                ),
+            )
         clean_content = sanitize(data.content)
         embedding_source = resolve_embedding_source(data.content, data.embedding_text)
         if not embedding_source:
@@ -4386,7 +4397,6 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
         sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
         with get_db_connection() as conn:
             _ensure_table(conn, data.category, metadata)
-            table_name = table_for(data.category)
 
             for attempt in range(2):
                 try:
@@ -4527,6 +4537,8 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
             sanitized_metadata,
         )
         return {"success": True, "memory": {"id": mem_id, "document": data.content, "metadata": response_metadata}}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in /remember: {e}")
         logger.error(traceback.format_exc())
@@ -6390,6 +6402,19 @@ def supersede(data: MemorySupersede, token: str = Depends(verify_token)):
         prev_table_name = table_for(data.previous_category)
         table_name = table_for(data.category)
         previous_id = parse_memory_id(data.previous_id)
+        blocked_link_keys = sorted(
+            set(_blocked_supersession_link_keys(data.metadata))
+            | set(_blocked_supersession_link_keys(data.previous_metadata))
+        )
+        if blocked_link_keys:
+            keys_list = ", ".join(blocked_link_keys)
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Supersession link metadata cannot be set directly via /supersede ({keys_list}); "
+                    "supersession links are managed automatically."
+                ),
+            )
 
         clean_content = sanitize(data.content)
         embedding_source = resolve_embedding_source(data.content, data.embedding_text)
