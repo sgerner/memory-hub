@@ -5,6 +5,7 @@ import json
 import os
 import quopri
 import tempfile
+from types import SimpleNamespace
 import threading
 import unittest
 from pathlib import Path
@@ -1089,7 +1090,7 @@ class SourceServerPoolAndCacheTests(unittest.TestCase):
             self.assertIsNot(c2, created[0])
         self.assertEqual(len(created), 2)
 
-    def test_pool_key_changes_when_credentials_rotate(self):
+    def test_pool_key_changes_when_credentials_rotate_and_old_key_expires(self):
         PooledFake = self._make_pooled_fake_class()
         created = []
 
@@ -1100,21 +1101,26 @@ class SourceServerPoolAndCacheTests(unittest.TestCase):
 
         self._enable_pool_with_factory(make)
         metadata = make_metadata()
+        now = [100.0]
 
-        with source_server._imap_session(metadata) as (c1, _):
-            self.assertIs(c1, created[0])
-        self.assertEqual(len(created), 1)
+        with patch.object(source_server, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(source_server, "_POOL_IDLE_TTL_SECONDS", 45.0):
+            with source_server._imap_session(metadata) as (c1, _):
+                self.assertIs(c1, created[0])
+            self.assertEqual(len(created), 1)
 
-        # Rotate password in accounts.json and bump mtime so cache reloads.
-        st_before = os.stat(self.accounts_path)
-        self.accounts_path.write_text(json.dumps([{
-            "name": "acct", "host": "imap.example.test", "user": "u", "password": "new-password",
-        }]), encoding="utf-8")
-        os.utime(self.accounts_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
+            # Rotate password and let the old key's idle connection age past its TTL.
+            st_before = os.stat(self.accounts_path)
+            self.accounts_path.write_text(json.dumps([{
+                "name": "acct", "host": "imap.example.test", "user": "u", "password": "new-password",
+            }]), encoding="utf-8")
+            os.utime(self.accounts_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
+            now[0] += 46.0
 
-        with source_server._imap_session(metadata) as (c2, _):
-            self.assertIsNot(c2, created[0])
-        self.assertEqual(len(created), 2)
+            with source_server._imap_session(metadata) as (c2, _):
+                self.assertIsNot(c2, created[0])
+            self.assertEqual(len(created), 2)
+            self.assertTrue(created[0].closed)
 
     def test_accounts_cache_hits_and_invalidates_on_mtime_change(self):
         load_calls = []

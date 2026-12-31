@@ -218,6 +218,23 @@ def close_pooled_connections():
         _close_imap_connection(ctx, client, entered)
 
 
+def _expire_idle_connections_locked(now):
+    """Remove expired idle connections from every account key in the pool."""
+    expired = []
+    for key, bucket in list(_IMAP_POOL.items()):
+        fresh = []
+        for item in bucket:
+            if _POOL_IDLE_TTL_SECONDS <= 0 or now - item[0] > _POOL_IDLE_TTL_SECONDS:
+                expired.append(item)
+            else:
+                fresh.append(item)
+        if fresh:
+            _IMAP_POOL[key] = fresh
+        else:
+            _IMAP_POOL.pop(key, None)
+    return expired
+
+
 def _use_pool():
     client_cls = getattr(worker, "IMAPClient", None)
     open_client = getattr(worker, "open_imap_client", None)
@@ -284,24 +301,13 @@ def _imap_session(metadata):
     if use_pool:
         while True:
             now = time.monotonic()
-            expired = []
             candidate = None
             with _IMAP_POOL_LOCK:
+                expired = _expire_idle_connections_locked(now)
                 bucket = _IMAP_POOL.get(pool_key)
                 if bucket:
-                    fresh = []
-                    for item in bucket:
-                        if _POOL_IDLE_TTL_SECONDS <= 0 or now - item[0] > _POOL_IDLE_TTL_SECONDS:
-                            expired.append(item)
-                        else:
-                            fresh.append(item)
-                    if fresh:
-                        candidate = fresh.pop()
-                        if fresh:
-                            _IMAP_POOL[pool_key] = fresh
-                        else:
-                            _IMAP_POOL.pop(pool_key, None)
-                    else:
+                    candidate = bucket.pop()
+                    if not bucket:
                         _IMAP_POOL.pop(pool_key, None)
             for _ts, exp_client, exp_ctx, exp_entered in expired:
                 _close_imap_connection(exp_ctx, exp_client, exp_entered)
@@ -353,20 +359,13 @@ def _imap_session(metadata):
     finally:
         if use_pool and reusable:
             now = time.monotonic()
-            to_close = []
             with _IMAP_POOL_LOCK:
-                bucket = _IMAP_POOL.setdefault(pool_key, [])
-                fresh = []
-                for item in bucket:
-                    if _POOL_IDLE_TTL_SECONDS <= 0 or now - item[0] > _POOL_IDLE_TTL_SECONDS:
-                        to_close.append(item)
-                    else:
-                        fresh.append(item)
-                if len(fresh) < _POOL_MAX_IDLE_PER_KEY:
-                    fresh.append((now, client, ctx, entered))
+                to_close = _expire_idle_connections_locked(now)
+                bucket = _IMAP_POOL.get(pool_key)
+                if _POOL_IDLE_TTL_SECONDS > 0 and len(bucket or ()) < _POOL_MAX_IDLE_PER_KEY:
+                    _IMAP_POOL.setdefault(pool_key, []).append((now, client, ctx, entered))
                 else:
                     to_close.append((now, client, ctx, entered))
-                _IMAP_POOL[pool_key] = fresh
             for _ts, old_client, old_ctx, old_entered in to_close:
                 _close_imap_connection(old_ctx, old_client, old_entered)
         else:

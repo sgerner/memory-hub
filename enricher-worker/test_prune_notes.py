@@ -730,4 +730,3 @@ def test_prune_does_not_advance_watermark_when_page_cap_is_hit(tmp_path, monkeyp
         assert worker.prune_status_notes(state_path=state_path) == 0
 
     assert not state_path.exists()
-
