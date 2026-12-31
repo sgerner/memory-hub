@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import tempfile
 import threading
@@ -1072,14 +1073,74 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def startup():
+def startup(stop_event=None):
     with JOURNAL_LOCK, _journal_conn() as db, db:
         db.execute("UPDATE actions SET status='uncertain' WHERE status='pending'")
     reconcile_pending_accounts()
-    return start_reconciler()
+    if stop_event is None:
+        return start_reconciler()
+    return start_reconciler(stop_event=stop_event)
+
+
+def run_server(host="0.0.0.0", port=3121, stop_event=None, install_signals=True):
+    stop_event = threading.Event() if stop_event is None else stop_event
+    shutdown_signals = []
+    prev_handlers = None
+
+    def _handle_shutdown_signal(signum, _frame):
+        shutdown_signals.append(signum)
+        stop_event.set()
+        _RECONCILE_WAKE.set()
+
+    if install_signals:
+        prev_handlers = (
+            signal.signal(signal.SIGTERM, _handle_shutdown_signal),
+            signal.signal(signal.SIGINT, _handle_shutdown_signal),
+        )
+
+    reconciler = None
+    server = None
+    watcher = None
+    server_done = threading.Event()
+    try:
+        reconciler = startup(stop_event=stop_event)
+        if not stop_event.is_set():
+            server = ThreadingHTTPServer((host, port), Handler)
+
+            def _watch_shutdown():
+                stop_event.wait()
+                if not server_done.is_set():
+                    if shutdown_signals:
+                        logger.info(
+                            "Received signal %s; shutting down mail-actions...",
+                            shutdown_signals[0],
+                        )
+                    server.shutdown()
+
+            watcher = threading.Thread(
+                target=_watch_shutdown,
+                name="mail-actions-shutdown",
+                daemon=True,
+            )
+            watcher.start()
+            server.serve_forever()
+    finally:
+        server_done.set()
+        stop_event.set()
+        _RECONCILE_WAKE.set()
+        if watcher is not None:
+            watcher.join(timeout=5.0)
+        if server is not None:
+            server.server_close()
+        if reconciler is not None:
+            reconciler.join(timeout=5.0)
+        with JOURNAL_LOCK:
+            _close_journal_conn()
+        if prev_handlers is not None:
+            signal.signal(signal.SIGTERM, prev_handlers[0])
+            signal.signal(signal.SIGINT, prev_handlers[1])
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    startup()
-    ThreadingHTTPServer(("0.0.0.0", 3121), Handler).serve_forever()
+    run_server()
