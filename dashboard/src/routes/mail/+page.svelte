@@ -8,6 +8,7 @@
 	import {
 		firstPageHref,
 		isDraftsFolder,
+		isSingleEmailAddress,
 		mailHref,
 		nextPageHref,
 		prependHistoryAction,
@@ -254,6 +255,28 @@
 	const composeAccount = $derived(result?.values?.account ?? previewAccount);
 	const previewDraftId = $derived(savedDraft?.draft_id ?? preview?.draft_id ?? data.compose.draft_id ?? '');
 	const unavailableReply = $derived(preview?.reply_unavailable === true);
+	const hasMailFormError = $derived(Boolean(result?.error && result?.message));
+	const isDraftError = $derived(hasMailFormError && result?.operation === 'draft' && Boolean(result?.values));
+	const draftAccountError = $derived(isDraftError && !result?.values?.account.trim());
+	const draftToError = $derived(
+		isDraftError && !draftAccountError && !isSingleEmailAddress(result?.values?.to ?? '')
+	);
+	const draftSubjectError = $derived(
+		isDraftError && !draftAccountError && !draftToError && !result?.values?.subject.trim()
+	);
+	const draftBodyError = $derived(
+		isDraftError &&
+			!draftAccountError &&
+			!draftToError &&
+			!draftSubjectError &&
+			!result?.values?.body.trim()
+	);
+	const previewAccountError = $derived(
+		hasMailFormError &&
+			result?.operation === 'preview' &&
+			(!composeAccount || result?.message === 'Account and draft ID are required to preview.')
+	);
+	const previewDraftIdError = $derived(hasMailFormError && result?.operation === 'preview');
 
 	const hasSeen = (flags: string[]) => flags.includes('seen');
 	const hasFlagged = (flags: string[]) => flags.includes('flagged');
@@ -306,6 +329,7 @@
 	{/if}
 	{#if result?.message}
 		<div
+			id={hasMailFormError ? 'mail-form-error' : undefined}
 			class="mt-6 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-l-2 px-4 py-3 text-sm {result.error
 				? 'border-error-400 bg-error-500/10 text-error-200'
 				: 'border-primary-400 bg-primary-500/10 text-primary-200'}"
@@ -575,7 +599,7 @@
 			<div class="grid gap-5 sm:grid-cols-2">
 				<div>
 					<label class="mb-2 block text-sm font-medium text-surface-300" for="draft-account">Account</label>
-					<select id="draft-account" class="select" name="account" required disabled={data.accounts.length === 0}>
+					<select id="draft-account" class="select" name="account" required disabled={data.accounts.length === 0} aria-invalid={draftAccountError ? 'true' : undefined} aria-describedby={draftAccountError ? 'mail-form-error' : undefined}>
 						{#if data.accounts.length === 0}
 							<option value="">No accounts available</option>
 						{:else}
@@ -587,18 +611,18 @@
 				</div>
 				<div>
 					<label class="mb-2 block text-sm font-medium text-surface-300" for="draft-to">To (one address)</label>
-					<input id="draft-to" class="input" type="email" name="to" value={composeTo} required autocomplete="off" placeholder="name@example.com" />
+					<input id="draft-to" class="input" type="email" name="to" value={composeTo} required autocomplete="off" placeholder="name@example.com" aria-invalid={draftToError ? 'true' : undefined} aria-describedby={draftToError ? 'mail-form-error' : undefined} />
 				</div>
 			</div>
 
 			<div>
 				<label class="mb-2 block text-sm font-medium text-surface-300" for="draft-subject">Subject</label>
-				<input id="draft-subject" class="input" type="text" name="subject" value={composeSubject} required autocomplete="off" />
+				<input id="draft-subject" class="input" type="text" name="subject" value={composeSubject} required autocomplete="off" aria-invalid={draftSubjectError ? 'true' : undefined} aria-describedby={draftSubjectError ? 'mail-form-error' : undefined} />
 			</div>
 
 			<div>
 				<label class="mb-2 block text-sm font-medium text-surface-300" for="draft-body">Body</label>
-				<textarea id="draft-body" class="textarea" name="body" rows="8" required>{composeBody}</textarea>
+				<textarea id="draft-body" class="textarea" name="body" rows="8" required aria-invalid={draftBodyError ? 'true' : undefined} aria-describedby={draftBodyError ? 'mail-form-error' : undefined}>{composeBody}</textarea>
 			</div>
 
 			<div class="grid gap-5 sm:grid-cols-2">
@@ -636,7 +660,7 @@
 		<form method="POST" action="?/preview" use:enhance={makeEnhancer('preview', { invalidate: false })} class="mt-8 flex flex-wrap items-end gap-4" aria-busy={busy('preview')}>
 			<div class="col-span-full min-w-0 md:col-span-1">
 				<label class="mb-2 block text-sm font-medium text-surface-300" for="preview-account">Account</label>
-				<select id="preview-account" class="select" name="account" required disabled={data.accounts.length === 0}>
+				<select id="preview-account" class="select" name="account" required disabled={data.accounts.length === 0} aria-invalid={previewAccountError ? 'true' : undefined} aria-describedby={previewAccountError ? 'mail-form-error' : undefined}>
 					{#if data.accounts.length === 0}
 						<option value="">No accounts available</option>
 					{:else}
@@ -648,7 +672,7 @@
 			</div>
 			<div class="min-w-0 flex-1 sm:min-w-64">
 				<label class="mb-2 block text-sm font-medium text-surface-300" for="preview-draft-id">Draft ID</label>
-				<input id="preview-draft-id" class="input" type="text" name="draft_id" value={previewDraftId} required autocomplete="off" placeholder="Paste a draft ID" />
+				<input id="preview-draft-id" class="input" type="text" name="draft_id" value={previewDraftId} required autocomplete="off" placeholder="Paste a draft ID" aria-invalid={previewDraftIdError ? 'true' : undefined} aria-describedby={previewDraftIdError ? 'mail-form-error' : undefined} />
 			</div>
 			<button class="btn preset-tonal-surface shrink-0" type="submit" disabled={busy('preview') || data.accounts.length === 0}>
 				{busy('preview') ? 'loading…' : 'preview draft'}
