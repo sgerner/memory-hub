@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import runpy
 import sys
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [
@@ -51,6 +53,41 @@ INDEXED = {
     "replies",
 }
 MAX_WORKERS = 4
+_COLUMN_CATEGORIES = ("obsidian", "code", "emails")
+
+
+def _column_cache(sql):
+    """Lazily fetch and memoize pg_attribute columns for one proactive tick."""
+    lock = threading.Lock()
+    cached = None
+
+    def get(category):
+        nonlocal cached
+        if category not in _COLUMN_CATEGORIES:
+            return set(
+                sql(
+                    f"SELECT attname FROM pg_attribute "
+                    f"WHERE attrelid=to_regclass('memory_{category}') "
+                    f"AND attnum > 0 AND NOT attisdropped"
+                )
+            )
+        with lock:
+            if cached is None:
+                union_sql = " UNION ALL ".join(
+                    f"SELECT '{cat}' AS cat, attname FROM pg_attribute "
+                    f"WHERE attrelid=to_regclass('memory_{cat}') "
+                    f"AND attnum > 0 AND NOT attisdropped"
+                    for cat in _COLUMN_CATEGORIES
+                )
+                found = {cat: set() for cat in _COLUMN_CATEGORIES}
+                for line in sql(union_sql):
+                    cat, sep, attname = line.partition("|")
+                    if sep and cat in found:
+                        found[cat].add(attname)
+                cached = found
+            return cached[category]
+
+    return get
 
 
 def query(statement):
@@ -91,12 +128,20 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
         result["errors"]["receipts"] = type(exc).__name__
     watches = call("watches")["items"]
     modified = max((w["updated"] for w in watches), default=0)
+    columns = _column_cache(sql) if sql is not None else None
     collectors = {
         "radar": lambda: hub_commitments.collect(home, now=now),
-        "calendar": lambda: [hub_calendar.collect(home, now=now, sql=sql)],
+        "calendar": lambda: [
+            hub_calendar.collect(home, now=now, sql=sql, columns=columns)
+        ],
         "tasks": lambda: [hub_tasks.collect(home, now=now)],
         "decisions": lambda: hub_signals.collect(
-            home, watches, now=now, sql=sql, categories=pump["CATEGORIES"]
+            home,
+            watches,
+            now=now,
+            sql=sql,
+            categories=pump["CATEGORIES"],
+            columns=columns,
         ),
         "routines": lambda: hub_handoffs.collect(home, now=now, sql=sql),
         "operations": lambda: [hub_checks.operations(home, now=now, sql=sql)],
@@ -122,7 +167,8 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
     # closing its flock descriptor on outcomes.sqlite would drop the SQLite locks
     # of any concurrent connection in this process.
     parallel = [name for _, name, off in due if not off and name != "replies"]
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+    session_ctx = pump["sql_session"]() if sql is query else nullcontext()
+    with session_ctx, ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = {name: pool.submit(collectors[name]) for name in parallel}
         for feeds, name, disrupted in due:
             updates = {}
