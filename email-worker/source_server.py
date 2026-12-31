@@ -23,12 +23,15 @@ import argparse
 import base64
 import binascii
 import email
+import hashlib
 import hmac
 import json
 import logging
 import os
 import quopri
 import re
+import threading
+import time
 from contextlib import contextmanager
 from email import utils as email_utils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,6 +63,19 @@ BACKEND_TIMEOUT_SECONDS = 10.0
 _MAX_BACKEND_RESPONSE_BYTES = 10 * 1024 * 1024
 MESSAGE_ID_HEADER_FETCH_ITEM = "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"
 ATTACHMENT_META_FETCH_ITEMS = [MESSAGE_ID_HEADER_FETCH_ITEM, "BODYSTRUCTURE"]
+
+_REAL_IMAPCLIENT = getattr(worker, "_REAL_IMAPCLIENT", getattr(worker, "IMAPClient", None))
+_REAL_OPEN_IMAP_CLIENT = getattr(worker, "open_imap_client", None)
+_REAL_LOAD_ACCOUNTS = getattr(worker, "load_accounts", None)
+
+_POOL_MAX_IDLE_PER_KEY = 2
+_POOL_IDLE_TTL_SECONDS = 45.0
+_IMAP_POOL = {}
+_IMAP_POOL_LOCK = threading.Lock()
+
+_ACCOUNTS_CACHE_LOCK = threading.Lock()
+_ACCOUNTS_CACHE_KEY = None
+_ACCOUNTS_CACHE_VALUE = None
 
 
 class _BodyStructureFallback(Exception):
@@ -184,9 +200,60 @@ def _selected_uidvalidity(selected):
     return worker.sanitize_str(value).strip()
 
 
+def _close_imap_connection(ctx, client, entered):
+    try:
+        if entered and hasattr(ctx, "__exit__"):
+            ctx.__exit__(None, None, None)
+        elif hasattr(client, "logout"):
+            client.logout()
+    except Exception:
+        pass
+
+
+def close_pooled_connections():
+    with _IMAP_POOL_LOCK:
+        to_close = [entry for bucket in _IMAP_POOL.values() for entry in bucket]
+        _IMAP_POOL.clear()
+    for _last_used, client, ctx, entered in to_close:
+        _close_imap_connection(ctx, client, entered)
+
+
+def _use_pool():
+    client_cls = getattr(worker, "IMAPClient", None)
+    open_client = getattr(worker, "open_imap_client", None)
+    return (
+        _REAL_IMAPCLIENT is not None
+        and client_cls is _REAL_IMAPCLIENT
+        and _REAL_OPEN_IMAP_CLIENT is not None
+        and open_client is _REAL_OPEN_IMAP_CLIENT
+    )
+
+
+def _pool_key_for_account(account, port, use_ssl):
+    pw_digest = hashlib.sha256(str(account["password"]).encode("utf-8")).hexdigest()
+    return (account["name"], account["host"], port, account["user"], use_ssl, pw_digest)
+
+
+def _load_cached_accounts():
+    global _ACCOUNTS_CACHE_KEY, _ACCOUNTS_CACHE_VALUE
+    path = ACCOUNTS_PATH
+    load_fn = getattr(worker, "load_accounts", None)
+    if _REAL_LOAD_ACCOUNTS is None or load_fn is not _REAL_LOAD_ACCOUNTS:
+        return load_fn(path)
+    with _ACCOUNTS_CACHE_LOCK:
+        st = os.stat(path)
+        cache_key = (path, st.st_mtime_ns, st.st_size)
+        if _ACCOUNTS_CACHE_KEY == cache_key and _ACCOUNTS_CACHE_VALUE is not None:
+            return _ACCOUNTS_CACHE_VALUE
+        accounts = load_fn(path)
+        _ACCOUNTS_CACHE_KEY = cache_key
+        _ACCOUNTS_CACHE_VALUE = accounts
+        return accounts
+
+
 def _load_account(identity):
     try:
-        accounts = worker.load_accounts(ACCOUNTS_PATH)
+        accounts = _load_cached_accounts()
     except Exception:
         raise UpstreamError("could not load IMAP account configuration")
     for account in accounts:
@@ -209,22 +276,101 @@ def _imap_session(metadata):
     except (TypeError, ValueError):
         raise UpstreamError("IMAP account configuration is invalid")
     use_ssl = worker.parse_bool(account.get("ssl"), True)
-    try:
-        with worker.open_imap_client(
+    use_pool = _use_pool()
+    pool_key = _pool_key_for_account(account, port, use_ssl) if use_pool else None
+
+    ctx = client = None
+    entered = False
+    if use_pool:
+        while True:
+            now = time.monotonic()
+            expired = []
+            candidate = None
+            with _IMAP_POOL_LOCK:
+                bucket = _IMAP_POOL.get(pool_key)
+                if bucket:
+                    fresh = []
+                    for item in bucket:
+                        if _POOL_IDLE_TTL_SECONDS <= 0 or now - item[0] > _POOL_IDLE_TTL_SECONDS:
+                            expired.append(item)
+                        else:
+                            fresh.append(item)
+                    if fresh:
+                        candidate = fresh.pop()
+                        if fresh:
+                            _IMAP_POOL[pool_key] = fresh
+                        else:
+                            _IMAP_POOL.pop(pool_key, None)
+                    else:
+                        _IMAP_POOL.pop(pool_key, None)
+            for _ts, exp_client, exp_ctx, exp_entered in expired:
+                _close_imap_connection(exp_ctx, exp_client, exp_entered)
+            if candidate is None:
+                break
+            _ts, cand_client, cand_ctx, cand_entered = candidate
+            try:
+                cand_client.noop()
+            except Exception:
+                _close_imap_connection(cand_ctx, cand_client, cand_entered)
+                continue
+            ctx, client, entered = cand_ctx, cand_client, cand_entered
+            break
+
+    if client is None:
+        try:
+            ctx = worker.open_imap_client(
                 account["host"], port, ssl=use_ssl,
-                timeout=worker.IMAP_TIMEOUT_SECONDS) as client:
+                timeout=worker.IMAP_TIMEOUT_SECONDS,
+            )
+            client = ctx
+            if hasattr(ctx, "__enter__"):
+                client = ctx.__enter__()
+                entered = True
             client.login(account["user"], account["password"])
-            selected = client.select_folder(identity["folder"], readonly=True)
-            if not worker._same_uidvalidity(_selected_uidvalidity(selected), identity["uidvalidity"]):
-                raise IdentityMismatch("UIDVALIDITY mismatch")
-            yield client, identity
-            selected = client.select_folder(identity["folder"], readonly=True)
-            if not worker._same_uidvalidity(_selected_uidvalidity(selected), identity["uidvalidity"]):
-                raise IdentityMismatch("UIDVALIDITY mismatch")
+        except SourceError:
+            _close_imap_connection(ctx, client, entered)
+            raise
+        except BaseException as exc:
+            _close_imap_connection(ctx, client, entered)
+            if isinstance(exc, Exception):
+                raise UpstreamError("IMAP fetch failed")
+            raise
+
+    reusable = False
+    try:
+        selected = client.select_folder(identity["folder"], readonly=True)
+        if not worker._same_uidvalidity(_selected_uidvalidity(selected), identity["uidvalidity"]):
+            raise IdentityMismatch("UIDVALIDITY mismatch")
+        yield client, identity
+        selected = client.select_folder(identity["folder"], readonly=True)
+        if not worker._same_uidvalidity(_selected_uidvalidity(selected), identity["uidvalidity"]):
+            raise IdentityMismatch("UIDVALIDITY mismatch")
+        reusable = True
     except (SourceError, _BodyStructureFallback):
         raise
     except Exception:
         raise UpstreamError("IMAP fetch failed")
+    finally:
+        if use_pool and reusable:
+            now = time.monotonic()
+            to_close = []
+            with _IMAP_POOL_LOCK:
+                bucket = _IMAP_POOL.setdefault(pool_key, [])
+                fresh = []
+                for item in bucket:
+                    if _POOL_IDLE_TTL_SECONDS <= 0 or now - item[0] > _POOL_IDLE_TTL_SECONDS:
+                        to_close.append(item)
+                    else:
+                        fresh.append(item)
+                if len(fresh) < _POOL_MAX_IDLE_PER_KEY:
+                    fresh.append((now, client, ctx, entered))
+                else:
+                    to_close.append((now, client, ctx, entered))
+                _IMAP_POOL[pool_key] = fresh
+            for _ts, old_client, old_ctx, old_entered in to_close:
+                _close_imap_connection(old_ctx, old_client, old_entered)
+        else:
+            _close_imap_connection(ctx, client, entered)
 
 
 def _fetch_uid_data(fetched, uid):
@@ -261,30 +407,41 @@ def _verify_message_id_header(raw_header, expected_message_id):
         raise IdentityMismatch("Message-ID mismatch")
 
 
+def _fetch_original_in_session(client, identity):
+    """Fetch bounded raw RFC822 bytes on an already-selected IMAP client."""
+    uid = identity["uid"]
+    sizes = client.fetch([uid], ["RFC822.SIZE"])
+    size = sizes.get(uid, {}).get(b"RFC822.SIZE")
+    if size is None:
+        size = sizes.get(uid, {}).get("RFC822.SIZE")
+    if size is None:
+        raise SourceNotFound("message size unavailable")
+    if int(size) > MAX_ORIGINAL_BYTES:
+        raise SourceTooLarge("original message exceeds size limit")
+    fetched = client.fetch([uid], worker.BODY_FETCH_ITEMS)
+    data = _fetch_uid_data(fetched, uid)
+    raw = _lookup_fetch_item(data, b"RFC822", "RFC822")
+    if raw is None:
+        raise SourceNotFound("message not found in mailbox")
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", errors="ignore")
+    if len(raw) > MAX_ORIGINAL_BYTES:
+        raise SourceTooLarge("original message exceeds size limit")
+    return raw
+
+
+def _parse_verified_original(raw, expected_message_id):
+    msg = email.message_from_bytes(raw)
+    if worker.normalize_message_id(msg.get("Message-ID")) != expected_message_id:
+        raise IdentityMismatch("Message-ID mismatch")
+    return msg
+
+
 def fetch_original(metadata):
     """Fetch and identity-check the original RFC822 bytes; return (bytes, msg)."""
     with _imap_session(metadata) as (client, identity):
-        uid = identity["uid"]
-        sizes = client.fetch([uid], ["RFC822.SIZE"])
-        size = sizes.get(uid, {}).get(b"RFC822.SIZE")
-        if size is None:
-            size = sizes.get(uid, {}).get("RFC822.SIZE")
-        if size is None:
-            raise SourceNotFound("message size unavailable")
-        if int(size) > MAX_ORIGINAL_BYTES:
-            raise SourceTooLarge("original message exceeds size limit")
-        fetched = client.fetch([uid], worker.BODY_FETCH_ITEMS)
-        data = _fetch_uid_data(fetched, uid)
-        raw = _lookup_fetch_item(data, b"RFC822", "RFC822")
-        if raw is None:
-            raise SourceNotFound("message not found in mailbox")
-        if isinstance(raw, str):
-            raw = raw.encode("utf-8", errors="ignore")
-        if len(raw) > MAX_ORIGINAL_BYTES:
-            raise SourceTooLarge("original message exceeds size limit")
-    msg = email.message_from_bytes(raw)
-    if worker.normalize_message_id(msg.get("Message-ID")) != identity["message_id"]:
-        raise IdentityMismatch("Message-ID mismatch")
+        raw = _fetch_original_in_session(client, identity)
+    msg = _parse_verified_original(raw, identity["message_id"])
     return raw, msg
 
 
@@ -486,20 +643,27 @@ def _attachment_list_entry(item):
 
 def fetch_attachments_list(metadata):
     """Return {"attachments": [...]} using BODYSTRUCTURE when available."""
-    try:
-        with _imap_session(metadata) as (client, identity):
+    fallback_raw = None
+    with _imap_session(metadata) as (client, identity):
+        try:
             entries = _fetch_verified_bodystructure(client, identity)
-    except _BodyStructureFallback:
-        _raw, msg = fetch_original(metadata)
+        except _BodyStructureFallback:
+            fallback_raw = _fetch_original_in_session(client, identity)
+    if fallback_raw is not None:
+        msg = _parse_verified_original(fallback_raw, identity["message_id"])
         return attachments_payload(msg)
     return {"attachments": [_attachment_list_entry(item) for item in entries]}
 
 
 def fetch_attachment(metadata, index):
     """Fetch and decode a single attachment by index; return (content_type, name, payload)."""
-    try:
-        with _imap_session(metadata) as (client, identity):
+    fallback_raw = None
+    with _imap_session(metadata) as (client, identity):
+        try:
             entries = _fetch_verified_bodystructure(client, identity)
+        except _BodyStructureFallback:
+            fallback_raw = _fetch_original_in_session(client, identity)
+        else:
             if index >= len(entries):
                 raise SourceNotFound("attachment not found")
             entry = entries[index]
@@ -527,19 +691,18 @@ def fetch_attachment(metadata, index):
             if len(payload) > MAX_ATTACHMENT_BYTES:
                 raise SourceTooLarge("attachment exceeds size limit")
             return entry["content_type"] or "application/octet-stream", entry["name"], payload
-    except _BodyStructureFallback:
-        _raw, msg = fetch_original(metadata)
-        selected = _attachment_parts(msg, target_index=index)
-        if not selected:
-            raise SourceNotFound("attachment not found")
-        part, name, payload = selected[0]
-        if len(payload) > MAX_ATTACHMENT_BYTES:
-            raise SourceTooLarge("attachment exceeds size limit")
-        try:
-            content_type = part.get_content_type() or "application/octet-stream"
-        except Exception:
-            content_type = "application/octet-stream"
-        return content_type, name, payload
+    msg = _parse_verified_original(fallback_raw, identity["message_id"])
+    selected = _attachment_parts(msg, target_index=index)
+    if not selected:
+        raise SourceNotFound("attachment not found")
+    part, name, payload = selected[0]
+    if len(payload) > MAX_ATTACHMENT_BYTES:
+        raise SourceTooLarge("attachment exceeds size limit")
+    try:
+        content_type = part.get_content_type() or "application/octet-stream"
+    except Exception:
+        content_type = "application/octet-stream"
+    return content_type, name, payload
 
 
 def _iter_attachment_parts(msg):
@@ -756,6 +919,7 @@ def main(argv=None):
         pass
     finally:
         server.server_close()
+        close_pooled_connections()
     return 0
 
 
