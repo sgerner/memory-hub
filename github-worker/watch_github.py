@@ -66,6 +66,7 @@ def _parse_non_negative_float_env(name, default):
 
 STATE_FLUSH_INTERVAL = _parse_positive_int_env("STATE_FLUSH_INTERVAL", 50)
 STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS", 5.0)
+GITHUB_REPO_CONCURRENCY = _parse_positive_int_env("GITHUB_REPO_CONCURRENCY", 4)
 GITHUB_INDEX_CONCURRENCY = _parse_positive_int_env("GITHUB_INDEX_CONCURRENCY", 4)
 GITHUB_MEMORY_PUSH_CONCURRENCY = _parse_optional_positive_int_env("GITHUB_MEMORY_PUSH_CONCURRENCY")
 _shutdown_requested = False
@@ -120,8 +121,8 @@ def _effective_push_concurrency():
 
 github_session = requests.Session()
 memory_session = requests.Session()
-_configure_session_pool(github_session, GITHUB_INDEX_CONCURRENCY)
-_configure_session_pool(memory_session, _effective_push_concurrency())
+_configure_session_pool(github_session, GITHUB_REPO_CONCURRENCY * GITHUB_INDEX_CONCURRENCY)
+_configure_session_pool(memory_session, GITHUB_REPO_CONCURRENCY * _effective_push_concurrency())
 if AGENTMEMORY_TOKEN:
     memory_session.headers.update({"Authorization": f"Bearer {AGENTMEMORY_TOKEN}"})
 
@@ -463,7 +464,7 @@ def save_state(state):
 
 
 class StateCheckpointer:
-    def __init__(self, state, flush_interval=None, flush_max_seconds=None, on_flush=None):
+    def __init__(self, state, flush_interval=None, flush_max_seconds=None, on_flush=None, lock=None):
         self.state = state
         raw_interval = STATE_FLUSH_INTERVAL if flush_interval is None else flush_interval
         raw_max_seconds = STATE_FLUSH_MAX_SECONDS if flush_max_seconds is None else flush_max_seconds
@@ -472,30 +473,34 @@ class StateCheckpointer:
         self.on_flush = on_flush
         self.dirty_count = 0
         self.last_flush_monotonic = time.monotonic()
+        self._lock = lock if lock is not None else threading.RLock()
 
     def mark_dirty(self, count=1):
-        self.dirty_count += count
-        if self.should_flush():
-            self.flush()
+        with self._lock:
+            self.dirty_count += count
+            if self.should_flush():
+                self.flush()
 
     def should_flush(self):
-        if self.dirty_count <= 0:
+        with self._lock:
+            if self.dirty_count <= 0:
+                return False
+            if self.dirty_count >= self.flush_interval:
+                return True
+            if (time.monotonic() - self.last_flush_monotonic) >= self.flush_max_seconds:
+                return True
             return False
-        if self.dirty_count >= self.flush_interval:
-            return True
-        if (time.monotonic() - self.last_flush_monotonic) >= self.flush_max_seconds:
-            return True
-        return False
 
     def flush(self, force=False):
-        if self.dirty_count <= 0 and not force:
-            return False
-        save_state(self.state)
-        self.dirty_count = 0
-        self.last_flush_monotonic = time.monotonic()
-        if self.on_flush is not None:
-            self.on_flush()
-        return True
+        with self._lock:
+            if self.dirty_count <= 0 and not force:
+                return False
+            save_state(self.state)
+            self.dirty_count = 0
+            self.last_flush_monotonic = time.monotonic()
+            if self.on_flush is not None:
+                self.on_flush()
+            return True
 
 
 def state_marker(entry, key):
@@ -693,21 +698,24 @@ def github_api_get(url, token):
 _ORIGINAL_GITHUB_API_GET = github_api_get
 
 
-def github_api_iter_pages(url, token, max_pages=None, status=None, if_none_match=None):
+def github_api_iter_pages(url, token, max_pages=None, status=None, if_none_match=None, stop_event=None):
     """Yield pages from a GitHub REST collection endpoint following RFC 5988 Link rel="next"."""
+    def _is_stopped():
+        return _shutdown_requested or (stop_event is not None and stop_event.is_set())
+
     if status is not None:
         status["complete"] = False
         status["not_modified"] = False
         status["etag"] = None
 
     if github_api_get is not _ORIGINAL_GITHUB_API_GET:
-        if _shutdown_requested:
+        if _is_stopped():
             return
         payload = github_api_get(url, token)
         if payload is None:
             return
         yield payload
-        if status is not None and not _shutdown_requested:
+        if status is not None and not _is_stopped():
             status["complete"] = True
         return
 
@@ -716,7 +724,7 @@ def github_api_iter_pages(url, token, max_pages=None, status=None, if_none_match
     pages_fetched = 0
 
     while current_url:
-        if _shutdown_requested:
+        if _is_stopped():
             return
         if max_pages is not None and pages_fetched >= max_pages:
             if status is not None:
@@ -743,7 +751,7 @@ def github_api_iter_pages(url, token, max_pages=None, status=None, if_none_match
             return
         yield payload
 
-        if _shutdown_requested:
+        if _is_stopped():
             return
         if max_pages is not None and pages_fetched >= max_pages:
             if status is not None:
@@ -859,31 +867,57 @@ def _filter_tree_candidates(tree_items, repo_id, state):
     return candidates
 
 
-def index_repo_content(repo, state, settings, token, failed_items=None, progress=None, checkpointer=None):
+def index_repo_content(
+    repo,
+    state,
+    settings,
+    token,
+    failed_items=None,
+    progress=None,
+    checkpointer=None,
+    state_lock=None,
+    stop_event=None,
+):
     repo_name = repo['full_name']
     repo_id = str(repo['id'])
     last_pushed = repo['pushed_at']
+    active_state_lock = state_lock if state_lock is not None else threading.RLock()
 
-    if state.get(f"repo_meta_{repo_id}") == last_pushed:
-        logger.info("Skipping content scan for %s (no new pushes)", repo_name)
+    def _stop_requested():
+        return _shutdown_requested or (stop_event is not None and stop_event.is_set())
+
+    with active_state_lock:
+        if state.get(f"repo_meta_{repo_id}") == last_pushed:
+            logger.info("Skipping content scan for %s (no new pushes)", repo_name)
+            return 0
+
+    if _stop_requested():
         return 0
 
     logger.info("Deep scanning repository: %s...", repo_name)
     branch = repo.get('default_branch', 'main')
-    tree_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/trees/{branch}?recursive=1", token)
+    try:
+        tree_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/trees/{branch}?recursive=1", token)
+    except TransientWorkerError:
+        if stop_event is not None:
+            stop_event.set()
+        raise
     if not tree_data:
         return 0
 
-    active_checkpointer = checkpointer if checkpointer is not None else StateCheckpointer(state, on_flush=_clear_pending_sidecar)
+    active_checkpointer = (
+        checkpointer
+        if checkpointer is not None
+        else StateCheckpointer(state, on_flush=_clear_pending_sidecar, lock=active_state_lock)
+    )
     files_indexed = 0
     tree_items = tree_data.get("tree")
     scan_complete = not tree_data.get("truncated") and isinstance(tree_items, list)
-    state_lock = threading.Lock()
     stop_fetching = threading.Event()
     stop_pushing = threading.Event()
 
     def mark_pending_for(key):
-        with state_lock:
+        with active_state_lock:
             state[key] = {"sha": None, "memory_id": None, "pending": True}
             try:
                 _append_pending_key(key)
@@ -902,7 +936,7 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
             scan_complete = False
             return None
         if result.status == PUSH_OK and result.memory_id:
-            with state_lock:
+            with active_state_lock:
                 state[file_state_key] = {"sha": sha, "memory_id": result.memory_id}
                 files_indexed += 1
                 if progress is not None:
@@ -911,7 +945,7 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
             return None
         if result.status == PERMANENT_FAILURE:
             scan_complete = False
-            with state_lock:
+            with active_state_lock:
                 if state_is_pending(state.get(file_state_key)):
                     state.pop(file_state_key, None)
                     active_checkpointer.mark_dirty()
@@ -943,8 +977,9 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
         return raw_content, metadata
 
     try:
-        candidates = _filter_tree_candidates(tree_items if isinstance(tree_items, list) else [], repo_id, state)
-        if _shutdown_requested:
+        with active_state_lock:
+            candidates = _filter_tree_candidates(tree_items if isinstance(tree_items, list) else [], repo_id, state)
+        if _stop_requested():
             scan_complete = False
             return files_indexed
 
@@ -953,13 +988,15 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
 
         if len(candidates) <= 1 or (blob_concurrency == 1 and push_concurrency == 1):
             for path, sha, file_state_key, previous_memory_id in candidates:
-                if _shutdown_requested:
+                if _stop_requested():
                     scan_complete = False
                     break
 
                 try:
                     file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
                 except TransientWorkerError:
+                    if stop_event is not None:
+                        stop_event.set()
                     raise
 
                 if file_data and 'content' in file_data:
@@ -977,8 +1014,12 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
                         )
                         transient_err = apply_push_outcome(path, sha, file_state_key, raw_result)
                         if transient_err is not None:
+                            if stop_event is not None:
+                                stop_event.set()
                             raise transient_err
                     except TransientWorkerError:
+                        if stop_event is not None:
+                            stop_event.set()
                         raise
                     except Exception as exc:
                         scan_complete = False
@@ -988,12 +1029,14 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
         else:
             def fetch_blob_task(candidate):
                 path, sha, _file_state_key, _previous_memory_id = candidate
-                if stop_fetching.is_set() or _shutdown_requested:
+                if stop_fetching.is_set() or _stop_requested():
                     return (_TASK_CANCELLED, None)
                 try:
                     file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
                 except TransientWorkerError:
                     stop_fetching.set()
+                    if stop_event is not None:
+                        stop_event.set()
                     raise
                 if not file_data or 'content' not in file_data:
                     return (None, None)
@@ -1021,6 +1064,8 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
                 if normalized is not None and normalized.status not in (PUSH_OK, PERMANENT_FAILURE):
                     stop_fetching.set()
                     stop_pushing.set()
+                    if stop_event is not None:
+                        stop_event.set()
                 return raw_result
 
             candidate_iter = iter(candidates)
@@ -1040,6 +1085,9 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
                         stop_fetching.set()
                         stop_pushing.set()
                         scan_complete = False
+                    elif stop_event is not None and stop_event.is_set():
+                        stop_fetching.set()
+                        scan_complete = False
 
                     while (
                         ready_to_push
@@ -1054,7 +1102,7 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
                     while (
                         not exhausted
                         and not stop_fetching.is_set()
-                        and not _shutdown_requested
+                        and not _stop_requested()
                         and len(blob_futures) < blob_concurrency
                         and (len(blob_futures) + len(ready_to_push) + len(push_futures)) < max_pipeline_items
                     ):
@@ -1083,6 +1131,8 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
                                 raw_content, metadata = fut.result()
                             except TransientWorkerError as exc:
                                 stop_fetching.set()
+                                if stop_event is not None:
+                                    stop_event.set()
                                 scan_complete = False
                                 if first_transient_error is None:
                                     first_transient_error = exc
@@ -1108,6 +1158,8 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
                             except TransientWorkerError as exc:
                                 stop_fetching.set()
                                 stop_pushing.set()
+                                if stop_event is not None:
+                                    stop_event.set()
                                 scan_complete = False
                                 if first_transient_error is None:
                                     first_transient_error = exc
@@ -1125,31 +1177,55 @@ def index_repo_content(repo, state, settings, token, failed_items=None, progress
                             if transient_err is not None:
                                 stop_fetching.set()
                                 stop_pushing.set()
+                                if stop_event is not None:
+                                    stop_event.set()
                                 scan_complete = False
                                 if first_transient_error is None:
                                     first_transient_error = transient_err
 
-            if stop_fetching.is_set() or stop_pushing.is_set() or _shutdown_requested or ready_to_push or not exhausted:
+            if stop_fetching.is_set() or stop_pushing.is_set() or _stop_requested() or ready_to_push or not exhausted:
                 scan_complete = False
             if first_transient_error is not None:
                 raise first_transient_error
 
         if scan_complete:
-            with state_lock:
+            with active_state_lock:
                 if state.get(f"repo_meta_{repo_id}") != last_pushed:
                     state[f"repo_meta_{repo_id}"] = last_pushed
                     active_checkpointer.mark_dirty()
         return files_indexed
     finally:
-        with state_lock:
+        with active_state_lock:
             active_checkpointer.flush()
 
 
-def index_issues_and_prs(repo, state, settings, token, failed_items=None, progress=None, checkpointer=None):
+def index_issues_and_prs(
+    repo,
+    state,
+    settings,
+    token,
+    failed_items=None,
+    progress=None,
+    checkpointer=None,
+    state_lock=None,
+    stop_event=None,
+):
     repo_name = repo['full_name']
     repo_id = str(repo['id'])
     watermark_key = f"repo_issues_since_{repo_id}"
-    raw_watermark = state.get(watermark_key)
+    etag_key = f"repo_issues_etag_{repo_id}"
+    active_state_lock = state_lock if state_lock is not None else threading.RLock()
+
+    def _stop_requested():
+        return _shutdown_requested or (stop_event is not None and stop_event.is_set())
+
+    if _stop_requested():
+        return 0
+
+    with active_state_lock:
+        raw_watermark = state.get(watermark_key)
+        raw_etag_entry = state.get(etag_key)
+
     since_watermark = raw_watermark.strip() if isinstance(raw_watermark, str) and raw_watermark.strip() else None
 
     logger.info("Checking issues and PRs for %s...", repo_name)
@@ -1169,8 +1245,6 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
         )
         max_pages = 1
 
-    etag_key = f"repo_issues_etag_{repo_id}"
-    raw_etag_entry = state.get(etag_key)
     if_none_match = None
     if isinstance(raw_etag_entry, dict):
         stored_url = raw_etag_entry.get("url")
@@ -1183,18 +1257,21 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
         ):
             if_none_match = stored_etag.strip()
 
-    active_checkpointer = checkpointer if checkpointer is not None else StateCheckpointer(state, on_flush=_clear_pending_sidecar)
+    active_checkpointer = (
+        checkpointer
+        if checkpointer is not None
+        else StateCheckpointer(state, on_flush=_clear_pending_sidecar, lock=active_state_lock)
+    )
     indexed = 0
     highest_updated_at = since_watermark
     scan_complete = True
     pagination_status = {"complete": False, "not_modified": False, "etag": None}
-    state_lock = threading.Lock()
     stop_pushing = threading.Event()
     push_concurrency = _effective_push_concurrency()
     push_pool = None
 
     def mark_pending_for(key):
-        with state_lock:
+        with active_state_lock:
             state[key] = {"updated_at": None, "memory_id": None, "pending": True}
             try:
                 _append_pending_key(key)
@@ -1213,7 +1290,7 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
             scan_complete = False
             return None
         if result.status == PUSH_OK and result.memory_id:
-            with state_lock:
+            with active_state_lock:
                 state[issue_id] = {"updated_at": updated_at, "memory_id": result.memory_id}
                 indexed += 1
                 if progress is not None:
@@ -1222,7 +1299,7 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
             return None
         if result.status == PERMANENT_FAILURE:
             scan_complete = False
-            with state_lock:
+            with active_state_lock:
                 if state_is_pending(state.get(issue_id)):
                     state.pop(issue_id, None)
                     active_checkpointer.mark_dirty()
@@ -1244,7 +1321,7 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
 
     def push_issue_task(candidate):
         issue_id, _issue_number, _type_str, title, content, metadata, _updated_at, previous_memory_id = candidate
-        if stop_pushing.is_set() or _shutdown_requested:
+        if stop_pushing.is_set() or _stop_requested():
             return _TASK_CANCELLED
         raw_result = push_to_memory(
             issue_id,
@@ -1259,6 +1336,8 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
         normalized = _normalize_push_result(raw_result)
         if normalized is not None and normalized.status not in (PUSH_OK, PERMANENT_FAILURE):
             stop_pushing.set()
+            if stop_event is not None:
+                stop_event.set()
         return raw_result
 
     try:
@@ -1268,8 +1347,9 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
             max_pages=max_pages,
             status=pagination_status,
             if_none_match=if_none_match,
+            stop_event=stop_event,
         ):
-            if _shutdown_requested:
+            if _stop_requested():
                 scan_complete = False
                 break
             if not isinstance(issues_page, list):
@@ -1279,7 +1359,7 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
             page_candidates = []
             seen_page_issue_ids = set()
             for issue in issues_page:
-                if _shutdown_requested:
+                if _stop_requested():
                     scan_complete = False
                     break
                 issue_id = f"issue_{issue['id']}"
@@ -1289,7 +1369,8 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                 if issue_id in seen_page_issue_ids:
                     continue
                 seen_page_issue_ids.add(issue_id)
-                previous = state.get(issue_id)
+                with active_state_lock:
+                    previous = state.get(issue_id)
                 if previous is not None and not state_is_pending(previous) and state_marker(previous, "updated_at") == updated_at:
                     continue
 
@@ -1321,7 +1402,7 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                     )
                 )
 
-            if _shutdown_requested:
+            if _stop_requested():
                 scan_complete = False
                 break
 
@@ -1330,7 +1411,7 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
 
             if len(page_candidates) <= 1 or push_concurrency == 1:
                 for candidate in page_candidates:
-                    if _shutdown_requested:
+                    if _stop_requested():
                         scan_complete = False
                         break
                     issue_id, issue_number, type_str, title, content, metadata, updated_at, previous_memory_id = candidate
@@ -1346,6 +1427,8 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                     )
                     transient_err = apply_push_outcome(issue_id, issue_number, type_str, updated_at, raw_result)
                     if transient_err is not None:
+                        if stop_event is not None:
+                            stop_event.set()
                         raise transient_err
             else:
                 if push_pool is None:
@@ -1357,14 +1440,14 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                 first_transient_error = None
 
                 while True:
-                    if _shutdown_requested:
+                    if _stop_requested():
                         stop_pushing.set()
                         scan_complete = False
 
                     while (
                         not exhausted
                         and not stop_pushing.is_set()
-                        and not _shutdown_requested
+                        and not _stop_requested()
                         and len(push_futures) < push_concurrency
                     ):
                         try:
@@ -1390,6 +1473,8 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                             raw_result = fut.result()
                         except TransientWorkerError as exc:
                             stop_pushing.set()
+                            if stop_event is not None:
+                                stop_event.set()
                             scan_complete = False
                             if first_transient_error is None:
                                 first_transient_error = exc
@@ -1412,23 +1497,25 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                         transient_err = apply_push_outcome(issue_id, issue_number, type_str, updated_at, raw_result)
                         if transient_err is not None:
                             stop_pushing.set()
+                            if stop_event is not None:
+                                stop_event.set()
                             scan_complete = False
                             if first_transient_error is None:
                                 first_transient_error = transient_err
 
-                if stop_pushing.is_set() or _shutdown_requested or not exhausted:
+                if stop_pushing.is_set() or _stop_requested() or not exhausted:
                     scan_complete = False
                 if first_transient_error is not None:
                     raise first_transient_error
 
-            if _shutdown_requested:
+            if _stop_requested():
                 scan_complete = False
                 break
 
-        if _shutdown_requested or not pagination_status.get("complete", False):
+        if _stop_requested() or not pagination_status.get("complete", False):
             scan_complete = False
 
-        with state_lock:
+        with active_state_lock:
             if scan_complete and highest_updated_at and state.get(watermark_key) != highest_updated_at:
                 state[watermark_key] = highest_updated_at
                 active_checkpointer.mark_dirty()
@@ -1441,11 +1528,15 @@ def index_issues_and_prs(repo, state, settings, token, failed_items=None, progre
                     active_checkpointer.mark_dirty()
 
         return indexed
+    except TransientWorkerError:
+        if stop_event is not None:
+            stop_event.set()
+        raise
     finally:
         stop_pushing.set()
         if push_pool is not None:
             push_pool.shutdown(wait=True)
-        with state_lock:
+        with active_state_lock:
             active_checkpointer.flush()
 
 
@@ -1507,37 +1598,140 @@ def run_cycle(settings=None, token=None):
         })
         return "deferred"
 
-    checkpointer = StateCheckpointer(state, on_flush=_clear_pending_sidecar)
+    state_lock = threading.RLock()
+    stop_event = threading.Event()
+    checkpointer = StateCheckpointer(state, on_flush=_clear_pending_sidecar, lock=state_lock)
+    repo_concurrency = max(1, int(GITHUB_REPO_CONCURRENCY))
+
+    def _process_repo(repo):
+        nonlocal repos_scanned
+        if stop_event.is_set() or _shutdown_requested:
+            return
+        with state_lock:
+            repos_scanned += 1
+        try:
+            index_repo_content(
+                repo,
+                state,
+                settings,
+                token,
+                failed_items=failed_items,
+                progress=progress,
+                checkpointer=checkpointer,
+                state_lock=state_lock,
+                stop_event=stop_event,
+            )
+            if stop_event.is_set() or _shutdown_requested:
+                return
+            index_issues_and_prs(
+                repo,
+                state,
+                settings,
+                token,
+                failed_items=failed_items,
+                progress=progress,
+                checkpointer=checkpointer,
+                state_lock=state_lock,
+                stop_event=stop_event,
+            )
+        except TransientWorkerError:
+            stop_event.set()
+            raise
+        except Exception as exc:
+            repo_name = repo.get('full_name', 'unknown') if isinstance(repo, dict) else 'unknown'
+            logger.error("Failed to process repo %s: %s", repo_name, exc)
 
     try:
         seen_repo_ids = set()
         repos_url = "https://api.github.com/user/repos?affiliation=owner&sort=updated&per_page=100"
-        for repos_page in github_api_iter_pages(repos_url, token):
-            if _shutdown_requested:
-                break
-            if not isinstance(repos_page, list):
-                continue
-            for repo in repos_page:
-                if _shutdown_requested:
+        if repo_concurrency == 1:
+            for repos_page in github_api_iter_pages(repos_url, token, stop_event=stop_event):
+                if stop_event.is_set() or _shutdown_requested:
                     break
-                repo_id = repo.get("id") if isinstance(repo, dict) else None
-                if repo_id is not None:
-                    if repo_id in seen_repo_ids:
-                        continue
-                    seen_repo_ids.add(repo_id)
-                if isinstance(repo, dict) and repo.get("fork"):
-                    logger.info("Skipping fork %s", repo.get("full_name", "unknown"))
+                if not isinstance(repos_page, list):
                     continue
-                try:
-                    repos_scanned += 1
-                    index_repo_content(repo, state, settings, token, failed_items=failed_items, progress=progress, checkpointer=checkpointer)
-                    if _shutdown_requested:
+                for repo in repos_page:
+                    if stop_event.is_set() or _shutdown_requested:
                         break
-                    index_issues_and_prs(repo, state, settings, token, failed_items=failed_items, progress=progress, checkpointer=checkpointer)
-                except TransientWorkerError:
-                    raise
-                except Exception as exc:
-                    logger.error("Failed to process repo %s: %s", repo.get('full_name', 'unknown'), exc)
+                    repo_id = repo.get("id") if isinstance(repo, dict) else None
+                    if repo_id is not None:
+                        if repo_id in seen_repo_ids:
+                            continue
+                        seen_repo_ids.add(repo_id)
+                    if isinstance(repo, dict) and repo.get("fork"):
+                        logger.info("Skipping fork %s", repo.get("full_name", "unknown"))
+                        continue
+                    _process_repo(repo)
+        else:
+            first_transient_error = None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=repo_concurrency) as repo_pool:
+                for repos_page in github_api_iter_pages(repos_url, token, stop_event=stop_event):
+                    if stop_event.is_set() or _shutdown_requested:
+                        break
+                    if not isinstance(repos_page, list):
+                        continue
+
+                    page_repos = []
+                    for repo in repos_page:
+                        if stop_event.is_set() or _shutdown_requested:
+                            break
+                        repo_id = repo.get("id") if isinstance(repo, dict) else None
+                        if repo_id is not None:
+                            if repo_id in seen_repo_ids:
+                                continue
+                            seen_repo_ids.add(repo_id)
+                        if isinstance(repo, dict) and repo.get("fork"):
+                            logger.info("Skipping fork %s", repo.get("full_name", "unknown"))
+                            continue
+                        page_repos.append(repo)
+
+                    if not page_repos:
+                        continue
+
+                    repo_iter = iter(page_repos)
+                    exhausted = False
+                    repo_futures = {}
+
+                    while True:
+                        if _shutdown_requested:
+                            stop_event.set()
+
+                        while (
+                            not exhausted
+                            and not stop_event.is_set()
+                            and not _shutdown_requested
+                            and len(repo_futures) < repo_concurrency
+                        ):
+                            try:
+                                repo = next(repo_iter)
+                            except StopIteration:
+                                exhausted = True
+                                break
+                            fut = repo_pool.submit(_process_repo, repo)
+                            repo_futures[fut] = repo
+
+                        if not repo_futures:
+                            break
+
+                        done, _ = concurrent.futures.wait(
+                            repo_futures,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+
+                        for fut in done:
+                            repo = repo_futures.pop(fut)
+                            try:
+                                fut.result()
+                            except TransientWorkerError as exc:
+                                stop_event.set()
+                                if first_transient_error is None:
+                                    first_transient_error = exc
+                            except Exception as exc:
+                                repo_name = repo.get('full_name', 'unknown') if isinstance(repo, dict) else 'unknown'
+                                logger.error("Failed to process repo %s: %s", repo_name, exc)
+
+                    if first_transient_error is not None:
+                        raise first_transient_error
     except TransientWorkerError as exc:
         logger.warning("Deferring GitHub cycle after transient error: %s", exc)
         try:
