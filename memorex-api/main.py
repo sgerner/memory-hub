@@ -679,6 +679,34 @@ def _ensure_digested_index(
         logger.warning("Failed to ensure %s index %s on %s: %s", label, index_name, table_name, exc)
 
 
+def _ensure_valid_index(
+    cur, table_name: str, index_name: str, create_sql: str, label: str
+) -> bool:
+    try:
+        cur.execute(
+            """
+            SELECT i.indisvalid AND i.indisready AS ready
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            WHERE c.relname = %s
+            """,
+            (index_name,),
+        )
+        status = cur.fetchone()
+        if status and status["ready"]:
+            return True
+        if status:
+            logger.info("Dropping invalid %s index %s on %s", label, index_name, table_name)
+            cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+        logger.info("Creating %s index %s on %s", label, index_name, table_name)
+        cur.execute(create_sql)
+        logger.info("%s index ready: %s", label.capitalize(), index_name)
+        return True
+    except Exception as exc:
+        logger.warning("Failed to ensure %s index %s on %s: %s", label, index_name, table_name, exc)
+        return False
+
+
 def _ensure_project_indexes(cur, table_name: str, existing_cols: set[str]) -> None:
     exprs = project_key_expressions_sql(existing_cols)
     if exprs is None:
@@ -794,11 +822,13 @@ def ensure_vector_indexes():
                         )
 
                     for index_name, create_sql in operational_indexes:
-                        cur.execute("SELECT to_regclass(%s)", (f"public.{index_name}",))
-                        if not cur.fetchone()["to_regclass"]:
-                            logger.info("Creating operational index %s on %s", index_name, table_name)
-                            cur.execute(create_sql.format(name=index_name))
-                            logger.info("Operational index ready: %s", index_name)
+                        _ensure_valid_index(
+                            cur,
+                            table_name,
+                            index_name,
+                            create_sql.format(name=index_name),
+                            "operational",
+                        )
 
                     proactive_indexes: list[tuple[str, str]] = []
                     if category == "emails" and {"account", "created_at", "lifecycle_status"}.issubset(existing_cols):
@@ -886,20 +916,18 @@ def ensure_vector_indexes():
                             logger.info("Email thread index ready: %s", thread_parents_index_name)
 
                     index_name = f"{table_name}_embedding_halfvec_hnsw_idx"
-                    cur.execute("SELECT to_regclass(%s)", (f"public.{index_name}",))
-                    if not cur.fetchone()["to_regclass"]:
-                        logger.info("Creating vector index %s on %s", index_name, table_name)
-                        cur.execute(
-                            f"CREATE INDEX CONCURRENTLY {index_name} ON {table_name} USING hnsw ((embedding::halfvec({EMBEDDING_DIMS})) halfvec_cosine_ops) WITH (m=32, ef_construction=128)"
-                        )
-                        logger.info("Vector index ready: %s", index_name)
-
-                    # Prewarm the vector index
-                    try:
-                        cur.execute("SELECT pg_prewarm(%s)", (index_name,))
-                        logger.info("Prewarmed vector index: %s", index_name)
-                    except Exception as pwe:
-                        logger.warning("Failed to prewarm index %s: %s", index_name, pwe)
+                    hnsw_index_sql = (
+                        f"CREATE INDEX CONCURRENTLY {index_name} ON {table_name} "
+                        f"USING hnsw ((embedding::halfvec({EMBEDDING_DIMS})) halfvec_cosine_ops) "
+                        "WITH (m=32, ef_construction=128)"
+                    )
+                    if _ensure_valid_index(cur, table_name, index_name, hnsw_index_sql, "vector"):
+                        # Prewarm the vector index
+                        try:
+                            cur.execute("SELECT pg_prewarm(%s)", (index_name,))
+                            logger.info("Prewarmed vector index: %s", index_name)
+                        except Exception as pwe:
+                            logger.warning("Failed to prewarm index %s: %s", index_name, pwe)
 
                     if category in LEXICAL_INDEX_CATEGORIES:
                         if "document_tsv" in existing_cols:
