@@ -37,8 +37,9 @@ async function makeHarness(t, reply = () => ({ results: [] })) {
     const record = { path: request.url, method: request.method, authorization: request.headers.authorization, body };
     requests.push(record);
     const payload = await reply(record);
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify(payload ?? {}));
+    const hasCustomStatus = typeof payload?.status === 'number' && 'body' in payload;
+    response.writeHead(hasCustomStatus ? payload.status : 200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify((hasCustomStatus ? payload.body : payload) ?? {}));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -1623,4 +1624,316 @@ test('both hooks short-circuit agent.env in off/invalid mode and honor agent.env
     harness.requests.map((r) => r.authorization),
     ['Bearer session-override-token', 'Bearer session-override-token'],
   );
+});
+
+test('Antigravity deduplicates recall only after recall completes while preserving stop turn state', async (t) => {
+  const recallPrompt = 'Recall prior deployment workaround and project policy for staging proxy certificates.';
+  const durableOutcome =
+    'The workaround is to use the staging proxy with its pinned certificate chain while the legacy proxy certificate is repaired. This restores deployments and keeps production validation enabled.';
+
+  await t.test('retries recall on invocation 2 after a transient HTTP 503 and deduplicates invocation 3', async (t) => {
+    let recallCalls = 0;
+    const harness = await makeHarness(t, (req) => {
+      if (req.path === '/v1/recall') {
+        recallCalls += 1;
+        if (recallCalls === 1) {
+          return { status: 503, body: { error: 'gateway temporarily unavailable' } };
+        }
+        return { results: [{ category: 'agent', id: 601, summary: 'Recovered staging proxy certificate note.' }] };
+      }
+      return { id: 602 };
+    });
+    const transcriptPath = path.join(harness.root, 'retry-503.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+    ]);
+
+    const first = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-503-retry',
+      invocationNum: 1,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.deepEqual(first.output, { injectSteps: [] });
+
+    const turnPath = path.join(harness.stateDir, 'turns', 'conv-503-retry.json');
+    const stateAfter503 = JSON.parse(fs.readFileSync(turnPath, 'utf8'));
+    assert.equal(stateAfter503.recallCompleted, false);
+    assert.equal(stateAfter503.prompt, recallPrompt);
+
+    const second = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-503-retry',
+      invocationNum: 2,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.equal(second.output.injectSteps.length, 1);
+    assert.match(second.output.injectSteps[0].ephemeralMessage, /Recovered staging proxy certificate note/);
+
+    const stateAfterRecovery = JSON.parse(fs.readFileSync(turnPath, 'utf8'));
+    assert.equal(stateAfterRecovery.recallCompleted, true);
+    assert.equal(stateAfterRecovery.prompt, recallPrompt);
+
+    const third = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-503-retry',
+      invocationNum: 3,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.deepEqual(third.output, { injectSteps: [] });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 2);
+  });
+
+  await t.test('deduplicates subsequent invocations after an empty HTTP 200 recall', async (t) => {
+    const harness = await makeHarness(t, () => ({ results: [] }));
+    const transcriptPath = path.join(harness.root, 'empty-200.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+    ]);
+
+    const first = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-empty-200',
+      invocationNum: 1,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.deepEqual(first.output, { injectSteps: [] });
+
+    const turnPath = path.join(harness.stateDir, 'turns', 'conv-empty-200.json');
+    const turnState = JSON.parse(fs.readFileSync(turnPath, 'utf8'));
+    assert.equal(turnState.recallCompleted, true);
+
+    const second = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-empty-200',
+      invocationNum: 2,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.deepEqual(second.output, { injectSteps: [] });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 1);
+  });
+
+  await t.test('runs recall after switching mid-turn from save-only to auto and saves durable turn on stop', async (t) => {
+    const harness = await makeHarness(t, (req) =>
+      req.path === '/v1/recall'
+        ? { results: [{ category: 'agent', id: 603, summary: 'Mid-turn recall after save-only.' }] }
+        : { id: 604 },
+    );
+    const transcriptPath = path.join(harness.root, 'save-to-auto.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+    ]);
+
+    const first = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-save-to-auto',
+      invocationNum: 1,
+      transcriptPath,
+      cwd: harness.root,
+    }, { MEMORY_HUB_HOOK_MODE: 'save-only' });
+    assert.deepEqual(first.output, { injectSteps: [] });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 0);
+
+    const turnPath = path.join(harness.stateDir, 'turns', 'conv-save-to-auto.json');
+    const stateAfterSaveOnly = JSON.parse(fs.readFileSync(turnPath, 'utf8'));
+    assert.equal(stateAfterSaveOnly.recallCompleted, false);
+    assert.equal(stateAfterSaveOnly.prompt, recallPrompt);
+
+    const second = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-save-to-auto',
+      invocationNum: 2,
+      transcriptPath,
+      cwd: harness.root,
+    }, { MEMORY_HUB_HOOK_MODE: 'auto' });
+    assert.equal(second.output.injectSteps.length, 1);
+    assert.match(second.output.injectSteps[0].ephemeralMessage, /Mid-turn recall after save-only/);
+
+    const third = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-save-to-auto',
+      invocationNum: 3,
+      transcriptPath,
+      cwd: harness.root,
+    }, { MEMORY_HUB_HOOK_MODE: 'auto' });
+    assert.deepEqual(third.output, { injectSteps: [] });
+
+    const stopRes = await runHook(harness, antigravityHook, 'stop', {
+      fullyIdle: true,
+      conversationId: 'conv-save-to-auto',
+      transcriptPath,
+    }, { MEMORY_HUB_HOOK_MODE: 'auto' });
+    assert.deepEqual(stopRes.output, { decision: 'terminate' });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 1);
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/memories').length, 1);
+  });
+
+  await t.test('backfills prompt when switching mid-turn from recall-only to auto without repeating recall', async (t) => {
+    const harness = await makeHarness(t, (req) =>
+      req.path === '/v1/recall'
+        ? { results: [{ category: 'agent', id: 605, summary: 'Recall-only initial hit.' }] }
+        : { id: 606 },
+    );
+    const transcriptPath = path.join(harness.root, 'recall-to-auto.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+    ]);
+
+    const first = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-recall-to-auto',
+      invocationNum: 1,
+      transcriptPath,
+      cwd: harness.root,
+    }, { MEMORY_HUB_HOOK_MODE: 'recall-only' });
+    assert.equal(first.output.injectSteps.length, 1);
+
+    const turnPath = path.join(harness.stateDir, 'turns', 'conv-recall-to-auto.json');
+    const stateAfterRecallOnly = JSON.parse(fs.readFileSync(turnPath, 'utf8'));
+    assert.equal(stateAfterRecallOnly.recallCompleted, true);
+    assert.equal(stateAfterRecallOnly.prompt, '');
+
+    const second = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-recall-to-auto',
+      invocationNum: 2,
+      transcriptPath,
+      cwd: harness.root,
+    }, { MEMORY_HUB_HOOK_MODE: 'auto' });
+    assert.deepEqual(second.output, { injectSteps: [] });
+
+    const stateAfterSwitch = JSON.parse(fs.readFileSync(turnPath, 'utf8'));
+    assert.equal(stateAfterSwitch.recallCompleted, true);
+    assert.equal(stateAfterSwitch.prompt, recallPrompt);
+
+    const stopRes = await runHook(harness, antigravityHook, 'stop', {
+      fullyIdle: true,
+      conversationId: 'conv-recall-to-auto',
+      transcriptPath,
+    }, { MEMORY_HUB_HOOK_MODE: 'auto' });
+    assert.deepEqual(stopRes.output, { decision: 'terminate' });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 1);
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/memories').length, 1);
+  });
+
+  await t.test('saves durable turn on stop even when pre-invocation recall failed with HTTP 503', async (t) => {
+    const harness = await makeHarness(t, (req) => {
+      if (req.path === '/v1/recall') {
+        return { status: 503, body: { error: 'gateway unavailable' } };
+      }
+      return { id: 607 };
+    });
+    const transcriptPath = path.join(harness.root, 'stop-after-503.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+    ]);
+
+    const preRes = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-stop-after-503',
+      invocationNum: 1,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.deepEqual(preRes.output, { injectSteps: [] });
+
+    const stopRes = await runHook(harness, antigravityHook, 'stop', {
+      fullyIdle: true,
+      conversationId: 'conv-stop-after-503',
+      transcriptPath,
+    });
+    assert.deepEqual(stopRes.output, { decision: 'terminate' });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 1);
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/memories').length, 1);
+    assert.equal(fs.existsSync(path.join(harness.stateDir, 'turns', 'conv-stop-after-503.json')), false);
+  });
+
+  await t.test('preserves saved prompt when switching from save-only to recall-only on a matching turn', async (t) => {
+    const harness = await makeHarness(t, (req) =>
+      req.path === '/v1/recall'
+        ? { results: [{ category: 'agent', id: 608, summary: 'Recall-only after save-only hit.' }] }
+        : { id: 609 },
+    );
+    const transcriptPath = path.join(harness.root, 'save-to-recall-only.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', content: durableOutcome },
+    ]);
+
+    await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-save-to-recall',
+      invocationNum: 1,
+      transcriptPath,
+      cwd: harness.root,
+    }, { MEMORY_HUB_HOOK_MODE: 'save-only' });
+
+    const second = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-save-to-recall',
+      invocationNum: 2,
+      transcriptPath,
+      cwd: harness.root,
+    }, { MEMORY_HUB_HOOK_MODE: 'recall-only' });
+    assert.equal(second.output.injectSteps.length, 1);
+    assert.match(second.output.injectSteps[0].ephemeralMessage, /Recall-only after save-only hit/);
+
+    const turnPath = path.join(harness.stateDir, 'turns', 'conv-save-to-recall.json');
+    const state = JSON.parse(fs.readFileSync(turnPath, 'utf8'));
+    assert.equal(state.recallCompleted, true);
+    assert.equal(state.prompt, recallPrompt);
+
+    const stopRes = await runHook(harness, antigravityHook, 'stop', {
+      fullyIdle: true,
+      conversationId: 'conv-save-to-recall',
+      transcriptPath,
+    }, { MEMORY_HUB_HOOK_MODE: 'auto' });
+    assert.deepEqual(stopRes.output, { decision: 'terminate' });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 1);
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/memories').length, 1);
+  });
+
+  await t.test('fails open once for legacy turn state files missing recallCompleted and then deduplicates', async (t) => {
+    const harness = await makeHarness(t, () => ({
+      results: [{ category: 'agent', id: 610, summary: 'Legacy turn state recovery hit.' }],
+    }));
+    const transcriptPath = path.join(harness.root, 'legacy-turn-state.jsonl');
+    await writeTranscript(transcriptPath, [
+      { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${recallPrompt}</USER_REQUEST>` },
+    ]);
+
+    const { createHash } = await import('node:crypto');
+    const turnPath = path.join(harness.stateDir, 'turns', 'conv-legacy.json');
+    await mkdir(path.dirname(turnPath), { recursive: true });
+    await writeFile(
+      turnPath,
+      JSON.stringify({
+        conversationId: 'conv-legacy',
+        invocationNum: 1,
+        promptHash: createHash('sha256').update(recallPrompt).digest('hex'),
+        prompt: recallPrompt,
+        cwd: harness.root,
+        profile: 'coding',
+        createdAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+
+    const first = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-legacy',
+      invocationNum: 2,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.equal(first.output.injectSteps.length, 1);
+    assert.match(first.output.injectSteps[0].ephemeralMessage, /Legacy turn state recovery hit/);
+
+    const updated = JSON.parse(fs.readFileSync(turnPath, 'utf8'));
+    assert.equal(updated.recallCompleted, true);
+
+    const second = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-legacy',
+      invocationNum: 3,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.deepEqual(second.output, { injectSteps: [] });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 1);
+  });
 });
