@@ -2703,3 +2703,241 @@ def test_digest_lazy_hydration_and_review_targeted_stats_regression_guard(db, mo
     assert set(ev_hydrated_ids) == {"cl-10-0", "cl-10-1", "cl-10-2"}
 
 
+def test_scan_scoped_duplicate_bucket_stays_ambiguous(db):
+    now = radar._now({"now": "2026-12-16T10:00:00Z"})
+    radar.run(db, "alice", "inbox", {"now": now})
+
+    scope = radar._context(mail("1", ""), "emails", "1", now)[0]
+    base_intent = radar._intent(
+        "Please send the budget by Friday.",
+        radar._context(mail("1", ""), "emails", "1", now)[1],
+    )
+    with sqlite3.connect(db) as conn:
+        for idx in ("dup-1", "dup-2"):
+            conn.execute(
+                "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    idx,
+                    "commitment",
+                    "Please send the budget by Friday.",
+                    idx,
+                    "needs_review",
+                    "alice",
+                    now,
+                    scope,
+                    radar.json.dumps(base_intent),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) "
+                "VALUES (?,?,?,?,?,?)",
+                (idx, "emails", idx, "Planning thread", f"https://example.test/{idx}", "Please send the budget by Friday."),
+            )
+        conn.commit()
+
+    # Two matching candidates in one scoped item must each see len(matches) >= 2
+    # (ambiguous bucket -> record=None) and insert new records rather than matching.
+    res = radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                mail(
+                    "3",
+                    "Please send the budget by Monday. Please send the budget by Tuesday.",
+                    occurred_at="2026-12-16T11:00Z",
+                )
+            ],
+            "now": "2026-12-16T11:00:00Z",
+        },
+    )
+    assert res["extracted"] == 2
+    assert res["added"] == 2
+    inbox = radar.run(db, "alice", "inbox", {"now": "2026-12-16T11:00:00Z"})
+    assert inbox["total"] == 4
+
+
+def test_scan_scoped_updated_amendment_followed_by_non_amendment_candidate(db):
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                mail("1", "Please send the budget by Friday.", occurred_at="2026-12-16T10:00Z"),
+            ],
+            "now": "2026-12-16T10:00:00Z",
+        },
+    )
+    # In a single scoped scan item:
+    # 1) Non-amendment candidate initializes by_action.
+    # 2) "updated" amendment mutates the existing budget record.
+    # 3) Follow-up non-amendment candidate matches the updated budget record in-place.
+    res = radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                mail(
+                    "2",
+                    "Please review the slides by Friday. "
+                    "Correction: budget deadline is 2026-12-22 instead. "
+                    "Please send the budget by 2026-12-22.",
+                    occurred_at="2026-12-16T11:00Z",
+                )
+            ],
+            "now": "2026-12-16T11:00:00Z",
+        },
+    )
+    assert res["extracted"] == 3
+    assert res["added"] == 1
+    inbox = radar.run(db, "alice", "inbox", {"now": "2026-12-16T11:00:00Z"})["items"]
+    assert len(inbox) == 2
+    budget = next(card for card in inbox if "budget" in card["title"].lower())
+    assert budget["due_date"] == "2026-12-22"
+    assert budget["amendment"] == "updated"
+
+
+def test_scan_scoped_reindexes_by_action_when_updated_amendment_changes_key(db, monkeypatch):
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                mail("1", "Please send the budget by Friday.", occurred_at="2026-12-16T10:00Z"),
+            ],
+            "now": "2026-12-16T10:00:00Z",
+        },
+    )
+    orig_without_date = radar._without_date
+
+    def shifting_without_date(action):
+        # Simulate an action whose normalized key changes after "updated" appends "by 2026-12-22".
+        if "2026-12-22" in action:
+            return "send the revised budget"
+        return orig_without_date(action)
+
+    monkeypatch.setattr(radar, "_without_date", shifting_without_date)
+
+    res = radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                mail(
+                    "2",
+                    "Please review the slides by Friday. "
+                    "Correction: budget deadline is 2026-12-22 instead. "
+                    "Please send the revised budget by Friday.",
+                    occurred_at="2026-12-16T11:00Z",
+                )
+            ],
+            "now": "2026-12-16T11:00:00Z",
+        },
+    )
+    # The third sentence normalizes to "send the revised budget" and must match the
+    # re-indexed budget record rather than inserting a duplicate.
+    assert res["extracted"] == 3
+    assert res["added"] == 1
+    assert radar.run(db, "alice", "inbox", {"now": "2026-12-16T11:00:00Z"})["total"] == 2
+
+
+def test_scan_scoped_empty_and_amendment_only_candidates_skip_index_build(db, monkeypatch):
+    seed_sentences = " ".join(
+        f"Please review deliverable {i} by Friday." for i in range(15)
+    )
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {"items": [mail("1", seed_sentences, occurred_at="2026-12-16T10:00Z")]},
+    )
+
+    calls = 0
+    orig_without_date = radar._without_date
+
+    def spy_without_date(action):
+        nonlocal calls
+        calls += 1
+        return orig_without_date(action)
+
+    monkeypatch.setattr(radar, "_without_date", spy_without_date)
+
+    # Empty candidate list (no commitments/requests/amendments).
+    res_empty = radar.run(
+        db,
+        "alice",
+        "scan",
+        {"items": [mail("2", "Thanks for the update, see you there.", occurred_at="2026-12-16T11:00Z")]},
+    )
+    assert res_empty["extracted"] == 0
+    assert calls == 0
+
+    # Amendment-only candidate list (completed) also skips by_action index construction.
+    res_done = radar.run(
+        db,
+        "alice",
+        "scan",
+        {"items": [mail("3", "Done with deliverable 0.", occurred_at="2026-12-16T12:00Z")]},
+    )
+    assert res_done["extracted"] == 1
+    assert calls == 0
+
+
+def test_scan_scoped_without_date_calls_scale_linearly(db, monkeypatch):
+    existing_count = 40
+    seed_items = [
+        mail(
+            f"seed-{i}",
+            f"Please review deliverable {i} by Friday.",
+            occurred_at="2026-12-16T10:00Z",
+        )
+        for i in range(existing_count)
+    ]
+    radar.run(db, "alice", "scan", {"items": seed_items})
+
+    calls = 0
+    orig_without_date = radar._without_date
+
+    def spy_without_date(action):
+        nonlocal calls
+        calls += 1
+        return orig_without_date(action)
+
+    monkeypatch.setattr(radar, "_without_date", spy_without_date)
+
+    candidate_count = 20
+    batch_text = " ".join(
+        f"Please review new deliverable {j} by Monday." for j in range(candidate_count)
+    )
+    res = radar.run(
+        db,
+        "alice",
+        "scan",
+        {"items": [mail("batch-1", batch_text, occurred_at="2026-12-16T11:00Z")]},
+    )
+    assert res["added"] == candidate_count
+    # Linear O(R + C): 40 existing records indexed once + 20 candidate keys = 60 calls
+    # (quadratic scan would have made 40*20 + 20*21/2 = 1,010 calls).
+    assert calls == existing_count + candidate_count
+
+    calls = 0
+    batch_text_2 = " ".join(
+        f"Please review third deliverable {j} by Tuesday." for j in range(candidate_count)
+    )
+    res2 = radar.run(
+        db,
+        "alice",
+        "scan",
+        {"items": [mail("batch-2", batch_text_2, occurred_at="2026-12-16T12:00Z")]},
+    )
+    assert res2["added"] == candidate_count
+    assert calls == (existing_count + candidate_count) + candidate_count
+
+
+
