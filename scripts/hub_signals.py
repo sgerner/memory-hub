@@ -164,11 +164,14 @@ def _atlas(path, now, gaps, categories):
     return sources, changes
 
 
-def _indexed(sql, category, now, sources, gaps):
+def _indexed(sql, category, now, sources, gaps, columns=None):
     # Neither user phrases nor metadata are interpolated into SQL. Columns
     # vary by worker generation. Never materialize embedding vectors.
-    fields = set(sql(f"""SELECT attname FROM pg_attribute
-        WHERE attrelid=to_regclass('memory_{category}') AND NOT attisdropped"""))
+    if columns is None:
+        fields = set(sql(f"""SELECT attname FROM pg_attribute
+            WHERE attrelid=to_regclass('memory_{category}') AND NOT attisdropped"""))
+    else:
+        fields = set(columns(category))
     if not fields:
         return False
     wanted = ("created_at", "mtime", "title", "project", "enrichment_project", "source",
@@ -476,7 +479,7 @@ def _automatic(sources, fresh, now, results, covered):
             break
 
 
-def collect(home, watches, *, now, sql=None, categories=()):
+def collect(home, watches, *, now, sql=None, categories=(), columns=None):
     """Return complete or explicitly degraded snapshots. Never mutate sources or watches.
 
     categories adds configured memory categories to the built-in ones.
@@ -503,7 +506,7 @@ def collect(home, watches, *, now, sql=None, categories=()):
             ):
                 continue
             try:
-                present = _indexed(sql, category, now, sources, gaps)
+                present = _indexed(sql, category, now, sources, gaps, columns=columns)
                 if not present and category == "code" and code_requested:
                     gaps.add("code")
             except (ValueError, TypeError, KeyError, OSError, OverflowError, subprocess.SubprocessError):
