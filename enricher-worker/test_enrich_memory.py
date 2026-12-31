@@ -122,7 +122,10 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(observed[0][0], observed[1][0])
         self.assertIsNot(observed[1][0], observed[2][0])
-        self.assertEqual([limit for _, limit in observed], [limits["api_key"], limits["api_key"], limits["chatgpt"]])
+        self.assertEqual(
+            [limit for _, limit in observed],
+            [limits["api_key"] * 2, limits["api_key"] * 2, limits["chatgpt"] * 2],
+        )
         self.assertTrue(observed[0][0].closed and observed[2][0].closed)
 
     async def test_rate_limit_early_exit_cancels_tasks_writes_deferred_and_reuses_session(self):
@@ -304,6 +307,208 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(sess.get_url, "http://backend.test/memories/emails/9")
         self.assertIn(full_body.strip(), seen_posts[0][1]["content"])
+
+    async def test_process_item_releases_llm_semaphore_before_update_memory(self):
+        llm_sem = asyncio.Semaphore(1)
+        backend_sem = asyncio.Semaphore(2)
+        item1_in_update = asyncio.Event()
+        item2_started_llm = asyncio.Event()
+        release_updates = asyncio.Event()
+        settings = self._base_settings()
+        runtime = enrich_memory.WorkerRuntime()
+
+        async def fake_enrich(_session, _runtime, item, _settings):
+            if item["id"] == 2:
+                item2_started_llm.set()
+            return {"summary": f"summary {item['id']}"}
+
+        async def fake_update(_session, memory_id, *_args, **_kwargs):
+            if memory_id == 1:
+                item1_in_update.set()
+                await release_updates.wait()
+            return True
+
+        items = [
+            {"id": 1, "category": "emails", "content": "one", "metadata": {}},
+            {"id": 2, "category": "emails", "content": "two", "metadata": {}},
+        ]
+
+        with (
+            patch.object(enrich_memory, "enrich_with_connection", side_effect=fake_enrich),
+            patch.object(enrich_memory, "update_memory", side_effect=fake_update),
+        ):
+            t1 = asyncio.create_task(
+                enrich_memory.process_item(object(), llm_sem, items[0], settings, runtime, backend_sem)
+            )
+            await asyncio.wait_for(item1_in_update.wait(), timeout=2.0)
+
+            t2 = asyncio.create_task(
+                enrich_memory.process_item(object(), llm_sem, items[1], settings, runtime, backend_sem)
+            )
+            # Item 2 must be able to acquire the single LLM slot while item 1 is still in update_memory.
+            await asyncio.wait_for(item2_started_llm.wait(), timeout=2.0)
+
+            release_updates.set()
+            results = await asyncio.gather(t1, t2)
+
+        self.assertEqual(results, ["SUCCESS", "SUCCESS"])
+        self.assertEqual(llm_sem._value, 1)
+        self.assertEqual(backend_sem._value, 2)
+
+    async def test_backend_semaphore_bounds_concurrent_updates(self):
+        llm_sem = asyncio.Semaphore(6)
+        backend_sem = asyncio.Semaphore(2)
+        settings = self._base_settings()
+        runtime = enrich_memory.WorkerRuntime()
+        active_updates = 0
+        peak_updates = 0
+        reached_cap = asyncio.Event()
+
+        async def fake_enrich(_session, _runtime, item, _settings):
+            return {"summary": f"summary {item['id']}"}
+
+        async def fake_update(_session, _memory_id, *_args, **_kwargs):
+            nonlocal active_updates, peak_updates
+            active_updates += 1
+            peak_updates = max(peak_updates, active_updates)
+            if active_updates == 2:
+                reached_cap.set()
+            try:
+                await asyncio.sleep(0.02)
+                return True
+            finally:
+                active_updates -= 1
+
+        items = [
+            {"id": i, "category": "emails", "content": f"body {i}", "metadata": {}}
+            for i in range(1, 7)
+        ]
+
+        with (
+            patch.object(enrich_memory, "enrich_with_connection", side_effect=fake_enrich),
+            patch.object(enrich_memory, "update_memory", side_effect=fake_update),
+        ):
+            results = await asyncio.gather(
+                *(
+                    enrich_memory.process_item(object(), llm_sem, item, settings, runtime, backend_sem)
+                    for item in items
+                )
+            )
+
+        self.assertEqual(results, ["SUCCESS"] * 6)
+        self.assertTrue(reached_cap.is_set())
+        self.assertEqual(peak_updates, 2)
+        self.assertEqual(active_updates, 0)
+        self.assertEqual(backend_sem._value, 2)
+
+    async def test_process_item_without_backend_semaphore_stays_compatible(self):
+        llm_sem = asyncio.Semaphore(1)
+        settings = self._base_settings()
+        runtime = enrich_memory.WorkerRuntime()
+        item = {"id": 42, "category": "emails", "content": "hello", "metadata": {}}
+
+        with (
+            patch.object(enrich_memory, "enrich_with_connection", AsyncMock(return_value={"summary": "ok"})),
+            patch.object(enrich_memory, "update_memory", AsyncMock(return_value=True)),
+        ):
+            result = await enrich_memory.process_item(object(), llm_sem, item, settings, runtime)
+
+        self.assertEqual(result, "SUCCESS")
+        self.assertEqual(llm_sem._value, 1)
+
+    async def test_rate_limit_cancels_in_flight_backend_update(self):
+        item1_in_update = asyncio.Event()
+        item1_cancelled = asyncio.Event()
+        never_set = asyncio.Event()
+        statuses = []
+
+        async def fake_fetch(_session, _settings, **_kwargs):
+            return [
+                {"id": 1, "category": "emails", "content": "a", "metadata": {}},
+                {"id": 2, "category": "emails", "content": "b", "metadata": {}},
+            ]
+
+        async def fake_enrich(_session, _runtime, item, _settings):
+            if item["id"] == 1:
+                return {"summary": "s1"}
+            await item1_in_update.wait()
+            return "RATE_LIMIT"
+
+        async def fake_update(_session, memory_id, *_args, **_kwargs):
+            if memory_id == 1:
+                item1_in_update.set()
+                try:
+                    await never_set.wait()
+                except asyncio.CancelledError:
+                    item1_cancelled.set()
+                    raise
+            return True
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch.object(enrich_memory, "STATUS_PATH", str(Path(tmpdir) / "status.json")),
+                patch.object(enrich_memory, "load_settings", return_value=self._base_settings()),
+                patch.object(enrich_memory, "fetch_pending_memories", side_effect=fake_fetch),
+                patch.object(enrich_memory, "enrich_with_connection", side_effect=fake_enrich),
+                patch.object(enrich_memory, "update_memory", side_effect=fake_update),
+                patch.object(enrich_memory, "save_status", side_effect=statuses.append),
+            ):
+                processed = await enrich_memory.enrich_batch()
+
+        self.assertFalse(processed)
+        self.assertTrue(item1_cancelled.is_set())
+        self.assertEqual(statuses[-1].get("status"), "deferred")
+
+    async def test_cancellation_cancels_tasks_in_both_llm_and_backend_stages(self):
+        item1_in_update = asyncio.Event()
+        item2_in_llm = asyncio.Event()
+        cancelled_stages = []
+        never_set = asyncio.Event()
+
+        async def fake_fetch(_session, _settings, **_kwargs):
+            return [
+                {"id": 1, "category": "emails", "content": "a", "metadata": {}},
+                {"id": 2, "category": "emails", "content": "b", "metadata": {}},
+            ]
+
+        async def fake_enrich(_session, _runtime, item, _settings):
+            if item["id"] == 1:
+                return {"summary": "s1"}
+            item2_in_llm.set()
+            try:
+                await never_set.wait()
+            except asyncio.CancelledError:
+                cancelled_stages.append("llm")
+                raise
+
+        async def fake_update(_session, _memory_id, *_args, **_kwargs):
+            item1_in_update.set()
+            try:
+                await never_set.wait()
+            except asyncio.CancelledError:
+                cancelled_stages.append("backend")
+                raise
+
+        runtime = enrich_memory.WorkerRuntime()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch.object(enrich_memory, "STATUS_PATH", str(Path(tmpdir) / "status.json")),
+                patch.object(enrich_memory, "load_settings", return_value=self._base_settings()),
+                patch.object(enrich_memory, "fetch_pending_memories", side_effect=fake_fetch),
+                patch.object(enrich_memory, "enrich_with_connection", side_effect=fake_enrich),
+                patch.object(enrich_memory, "update_memory", side_effect=fake_update),
+            ):
+                batch_task = asyncio.create_task(enrich_memory.enrich_batch(runtime))
+                await asyncio.wait_for(
+                    asyncio.gather(item1_in_update.wait(), item2_in_llm.wait()),
+                    timeout=2.0,
+                )
+                batch_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(batch_task, timeout=2.0)
+                await runtime.close()
+
+        self.assertCountEqual(cancelled_stages, ["llm", "backend"])
 
 
 if __name__ == "__main__":
