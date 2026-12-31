@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -1502,4 +1503,350 @@ test("requeue recovers claims left by a dead PID (ESRCH) and rejects claims when
     category: "agent",
   }));
   assert.equal(replay.result.outcomes[0].status, "sent");
+});
+
+async function spawnDeadPid() {
+  const child = execFile(process.execPath, ["-e", ""]);
+  const deadPid = child.pid;
+  await new Promise((resolve) => child.once("exit", resolve));
+  return deadPid;
+}
+
+test("requeue recovers stale unowned mid-claim crashes and legacy claims after 60s grace window", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-unowned-claim-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-unowned" };
+  const dir = scopedQueueDir(root, config);
+
+  // 1. Mid-claim crash: old .queued.json renamed to .claimed.json before claimed_at/claim_pid are written.
+  process.env.MEMOREX_OFFLINE = "1";
+  const midClaim = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: "mid-claim crash on old queued item", category: "agent" },
+    config,
+  );
+  delete process.env.MEMOREX_OFFLINE;
+
+  const midQueuedPath = path.join(dir, `${midClaim.id}.queued.json`);
+  const midClaimedPath = path.join(dir, `${midClaim.id}.claimed.json`);
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  const midQueuedItem = JSON.parse(await readFile(midQueuedPath, "utf8"));
+  midQueuedItem.created_at = thirtyDaysAgo.toISOString();
+  await writeFile(midQueuedPath, JSON.stringify(midQueuedItem, null, 2), { mode: 0o600 });
+  await utimes(midQueuedPath, thirtyDaysAgo, thirtyDaysAgo);
+  // POSIX rename updates ctimeMs even though mtime and created_at are 30 days old.
+  await rename(midQueuedPath, midClaimedPath);
+
+  // Within the 60s grace window, requeue must treat the unowned claim as in flight.
+  await assert.rejects(
+    handleOfflineCommand(["offline", "requeue", midClaim.id, "--confirm"], config),
+    /in flight/,
+  );
+
+  // Once past STALE_UNOWNED_CLAIM_MS (60s), requeue recovers the mid-claim crash.
+  const originalNow = Date.now;
+  Date.now = () => originalNow() + 61_000;
+  try {
+    const requeued = await handleOfflineCommand(["offline", "requeue", midClaim.id, "--confirm"], config);
+    assert.deepEqual(requeued.result, { requeued: midClaim.id });
+  } finally {
+    Date.now = originalNow;
+  }
+
+  const replayMid = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => ({
+    id: "mem-mid-recovered",
+    category: "agent",
+  }));
+  assert.equal(replayMid.result.outcomes[0].status, "sent");
+
+  // 2. Legacy pre-PR-#586 claims with claimed_at but no claim_pid or failed_at.
+  process.env.MEMOREX_OFFLINE = "1";
+  const legacyRecent = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: "recent unowned legacy claim", category: "agent" },
+    config,
+  );
+  const legacyOld = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: "30-day-old legacy claim", category: "agent" },
+    config,
+  );
+  delete process.env.MEMOREX_OFFLINE;
+
+  const recentQueued = JSON.parse(await readFile(path.join(dir, `${legacyRecent.id}.queued.json`), "utf8"));
+  await rm(path.join(dir, `${legacyRecent.id}.queued.json`));
+  await writeFile(
+    path.join(dir, `${legacyRecent.id}.claimed.json`),
+    JSON.stringify({ ...recentQueued, claimed_at: new Date().toISOString() }, null, 2),
+    { mode: 0o600 },
+  );
+
+  const oldQueued = JSON.parse(await readFile(path.join(dir, `${legacyOld.id}.queued.json`), "utf8"));
+  await rm(path.join(dir, `${legacyOld.id}.queued.json`));
+  await writeFile(
+    path.join(dir, `${legacyOld.id}.claimed.json`),
+    JSON.stringify({ ...oldQueued, claimed_at: thirtyDaysAgo.toISOString() }, null, 2),
+    { mode: 0o600 },
+  );
+
+  await assert.rejects(
+    handleOfflineCommand(["offline", "requeue", legacyRecent.id, "--confirm"], config),
+    /in flight/,
+  );
+
+  const requeuedOld = await handleOfflineCommand(["offline", "requeue", legacyOld.id, "--confirm"], config);
+  assert.deepEqual(requeuedOld.result, { requeued: legacyOld.id });
+});
+
+test("replay records failed_at on pre-persist writeJsonAtomic failure without clobbering another claim_token", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-pre-persist-fail-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-pre-persist" };
+  const dir = scopedQueueDir(root, config);
+
+  process.env.MEMOREX_OFFLINE = "1";
+  const first = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: "fails before claim_token persist", category: "agent" },
+    config,
+  );
+  delete process.env.MEMOREX_OFFLINE;
+
+  // Fail writeJsonAtomic once before claim_token is written; catch block should record failed_at.
+  const originalStringify = JSON.stringify;
+  let injected = false;
+  JSON.stringify = (value, ...rest) => {
+    if (!injected && value && typeof value === "object" && value.id === first.id && value.claim_token && !value.failed_at) {
+      injected = true;
+      throw new Error("simulated pre-persist write failure");
+    }
+    return originalStringify(value, ...rest);
+  };
+  let replay;
+  try {
+    replay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, assert.fail);
+  } finally {
+    JSON.stringify = originalStringify;
+  }
+
+  assert.equal(injected, true);
+  assert.equal(replay.result.outcomes[0].status, "quarantined");
+  assert.match(replay.result.outcomes[0].error, /simulated pre-persist write failure/);
+
+  const claimedDisk = JSON.parse(await readFile(path.join(dir, `${first.id}.claimed.json`), "utf8"));
+  assert.ok(claimedDisk.failed_at);
+  assert.equal(claimedDisk.last_error, "simulated pre-persist write failure");
+
+  // Because failed_at was persisted, requeue succeeds immediately without waiting 60s.
+  const requeued = await handleOfflineCommand(["offline", "requeue", first.id, "--confirm"], config);
+  assert.deepEqual(requeued.result, { requeued: first.id });
+
+  const recoveredReplay = await handleOfflineCommand(["offline", "replay", "--confirm"], config, async () => ({
+    id: "mem-pre-persist-recovered",
+    category: "agent",
+  }));
+  assert.equal(recoveredReplay.result.outcomes[0].status, "sent");
+
+  // If another owner already wrote a different claim_token before catch runs, do not overwrite it.
+  process.env.MEMOREX_OFFLINE = "1";
+  const second = await createOfflineRequest(assert.fail)(
+    "/v1/memories",
+    "POST",
+    { content: "owned by another claim_token", category: "agent" },
+    config,
+  );
+  delete process.env.MEMOREX_OFFLINE;
+
+  const secondClaimedPath = path.join(dir, `${second.id}.claimed.json`);
+  const foreignToken = randomUUID();
+  let injectedForeign = false;
+  JSON.stringify = (value, ...rest) => {
+    if (!injectedForeign && value && typeof value === "object" && value.id === second.id && value.claim_token && !value.failed_at) {
+      injectedForeign = true;
+      const foreignClaim = { ...value, claim_token: foreignToken };
+      writeFileSync(secondClaimedPath, originalStringify(foreignClaim, null, 2), { mode: 0o600 });
+      throw new Error("simulated pre-persist race");
+    }
+    return originalStringify(value, ...rest);
+  };
+  try {
+    await handleOfflineCommand(["offline", "replay", "--confirm"], config, assert.fail);
+  } finally {
+    JSON.stringify = originalStringify;
+  }
+
+  const secondDisk = JSON.parse(await readFile(secondClaimedPath, "utf8"));
+  assert.equal(secondDisk.claim_token, foreignToken);
+  assert.equal(secondDisk.failed_at, undefined);
+});
+
+test("orphaned .requeue files are recovered for dead PIDs and preserved for live PIDs across commands", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-requeue-orphan-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_QUEUE_DIR"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_QUEUE_DIR = root;
+  const config = { url: "https://hub.example", token: "token-orphan-requeue" };
+  const dir = scopedQueueDir(root, config);
+  const deadPid = await spawnDeadPid();
+
+  const enqueueAndStage = async (content, pid, extraClaimFields = {}) => {
+    process.env.MEMOREX_OFFLINE = "1";
+    const { id } = await createOfflineRequest(assert.fail)("/v1/memories", "POST", { content, category: "agent" }, config);
+    delete process.env.MEMOREX_OFFLINE;
+    const queuedPath = path.join(dir, `${id}.queued.json`);
+    const item = JSON.parse(await readFile(queuedPath, "utf8"));
+    await rm(queuedPath);
+    const claim = {
+      ...item,
+      claimed_at: new Date().toISOString(),
+      claim_token: randomUUID(),
+      claim_pid: deadPid,
+      failed_at: new Date().toISOString(),
+      last_error: "timeout",
+      ...extraClaimFields,
+    };
+    const stagingName = `${id}.claimed.json.${pid}.${randomUUID()}.requeue`;
+    await writeFile(path.join(dir, stagingName), JSON.stringify(claim, null, 2), { mode: 0o600 });
+    return { id, item, claim, stagingName };
+  };
+
+  // 1. status recovers dead-PID .requeue and leaves live-PID .requeue alone.
+  const forStatus = await enqueueAndStage("recover via status", deadPid);
+  const liveItem = await enqueueAndStage("active requeue in progress", process.pid);
+
+  const status = (await handleOfflineCommand(["offline", "status"], config)).result;
+  assert.deepEqual(status.quarantined, [forStatus.id]);
+  const filesAfterStatus = await readdir(dir);
+  assert.ok(filesAfterStatus.includes(`${forStatus.id}.claimed.json`));
+  assert.ok(!filesAfterStatus.includes(forStatus.stagingName));
+  assert.ok(filesAfterStatus.includes(liveItem.stagingName));
+  assert.ok(!filesAfterStatus.includes(`${liveItem.id}.claimed.json`));
+
+  // EPERM on embedded PID is also treated as alive and skipped.
+  const epermItem = await enqueueAndStage("eperm requeue", deadPid);
+  const originalKill = process.kill;
+  process.kill = (pid, signal) => {
+    if (pid === deadPid && signal === 0) {
+      const err = new Error("operation not permitted");
+      err.code = "EPERM";
+      throw err;
+    }
+    return originalKill.call(process, pid, signal);
+  };
+  try {
+    await assert.rejects(
+      handleOfflineCommand(["offline", "inspect", epermItem.id], config),
+      /not found/,
+    );
+    assert.ok((await readdir(dir)).includes(epermItem.stagingName));
+  } finally {
+    process.kill = originalKill;
+  }
+
+  // 2. inspect recovers dead-PID .requeue (now with real process.kill returning ESRCH).
+  const inspected = (await handleOfflineCommand(["offline", "inspect", epermItem.id], config)).result;
+  assert.equal(inspected.state, "quarantined");
+  assert.equal(inspected.id, epermItem.id);
+  assert.ok(!(await readdir(dir)).includes(epermItem.stagingName));
+
+  // 3. requeue recovers dead-PID .requeue and moves item to .queued.json.
+  const forRequeue = await enqueueAndStage("recover via requeue", deadPid);
+  const requeued = (await handleOfflineCommand(["offline", "requeue", forRequeue.id, "--confirm"], config)).result;
+  assert.deepEqual(requeued, { requeued: forRequeue.id });
+  assert.ok((await readdir(dir)).includes(`${forRequeue.id}.queued.json`));
+  assert.ok(!(await readdir(dir)).includes(forRequeue.stagingName));
+
+  // 4. discard recovers dead-PID .requeue and removes the restored claim.
+  const forDiscard = await enqueueAndStage("recover via discard", deadPid);
+  const discarded = (await handleOfflineCommand(["offline", "discard", forDiscard.id], config)).result;
+  assert.deepEqual(discarded, { discarded: forDiscard.id });
+  const filesAfterDiscard = await readdir(dir);
+  assert.ok(!filesAfterDiscard.includes(forDiscard.stagingName));
+  assert.ok(!filesAfterDiscard.includes(`${forDiscard.id}.claimed.json`));
+
+  // 5. replay recovers dead-PID .requeue to .claimed.json without auto-replaying it,
+  //    while still replaying genuinely queued items.
+  const forReplay = await enqueueAndStage("recover via replay", deadPid);
+  let sentIds = [];
+  const replay = (await handleOfflineCommand(["offline", "replay", "--confirm"], config, async (_p, _m, body) => {
+    sentIds.push(body.metadata.offline_queue_id);
+    return { id: `mem-${body.metadata.offline_queue_id}`, category: "agent" };
+  })).result;
+  assert.deepEqual(sentIds, [forRequeue.id]);
+  assert.equal(replay.outcomes.length, 1);
+  assert.equal(replay.outcomes[0].id, forRequeue.id);
+  assert.ok((await readdir(dir)).includes(`${forReplay.id}.claimed.json`));
+  assert.ok(!(await readdir(dir)).includes(forReplay.stagingName));
+
+  // 6. .sent.json precedence: dead-PID .requeue is deleted without restoring .claimed.json.
+  const sentOrphan = await enqueueAndStage("sent precedence", deadPid);
+  await writeFile(
+    path.join(dir, `${sentOrphan.id}.sent.json`),
+    JSON.stringify({ id: sentOrphan.id, completed_at: new Date().toISOString(), memory_id: "mem-sent" }, null, 2),
+    { mode: 0o600 },
+  );
+  const inspectedSent = (await handleOfflineCommand(["offline", "inspect", sentOrphan.id], config)).result;
+  assert.equal(inspectedSent.state, "completed");
+  const filesAfterSent = await readdir(dir);
+  assert.ok(!filesAfterSent.includes(sentOrphan.stagingName));
+  assert.ok(!filesAfterSent.includes(`${sentOrphan.id}.claimed.json`));
+
+  // 7. .queued.json precedence: dead-PID .requeue is deleted without restoring .claimed.json.
+  const queuedOrphan = await enqueueAndStage("queued precedence", deadPid);
+  await writeFile(
+    path.join(dir, `${queuedOrphan.id}.queued.json`),
+    JSON.stringify(queuedOrphan.item, null, 2),
+    { mode: 0o600 },
+  );
+  const inspectedQueued = (await handleOfflineCommand(["offline", "inspect", queuedOrphan.id], config)).result;
+  assert.equal(inspectedQueued.state, "queued");
+  const filesAfterQueued = await readdir(dir);
+  assert.ok(!filesAfterQueued.includes(queuedOrphan.stagingName));
+  assert.ok(!filesAfterQueued.includes(`${queuedOrphan.id}.claimed.json`));
+
+  // 8. Existing .claimed.json is never clobbered (EEXIST) and concurrent recovery does not fail.
+  const existingClaimItem = await enqueueAndStage("orphan should not clobber", deadPid);
+  const newerClaim = { ...existingClaimItem.claim, last_error: "newer claim preserved" };
+  await writeFile(
+    path.join(dir, `${existingClaimItem.id}.claimed.json`),
+    JSON.stringify(newerClaim, null, 2),
+    { mode: 0o600 },
+  );
+  const concurrentItem = await enqueueAndStage("concurrent recovery", deadPid);
+  await Promise.all([
+    handleOfflineCommand(["offline", "status"], config),
+    handleOfflineCommand(["offline", "status"], config),
+    handleOfflineCommand(["offline", "inspect", concurrentItem.id], config),
+  ]);
+  const preservedClaim = JSON.parse(await readFile(path.join(dir, `${existingClaimItem.id}.claimed.json`), "utf8"));
+  assert.equal(preservedClaim.last_error, "newer claim preserved");
+  const filesAfterConcurrent = await readdir(dir);
+  assert.ok(!filesAfterConcurrent.includes(existingClaimItem.stagingName));
+  assert.ok(filesAfterConcurrent.includes(`${concurrentItem.id}.claimed.json`));
+  assert.ok(!filesAfterConcurrent.includes(concurrentItem.stagingName));
+  // Live-PID staging file is still untouched.
+  assert.ok(filesAfterConcurrent.includes(liveItem.stagingName));
 });
