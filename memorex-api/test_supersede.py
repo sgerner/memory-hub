@@ -1277,7 +1277,7 @@ class SupersedeTests(unittest.TestCase):
                     previous_id="7",
                     content="new corrected fact",
                     category="agent",
-                    metadata={"lifecycle_status": "active", "supersedes_id": "7"},
+                    metadata={"lifecycle_status": "active"},
                     previous_metadata={
                         "lifecycle_status": "archived",
                         "archive_reason": "outdated",
@@ -1327,7 +1327,7 @@ class SupersedeTests(unittest.TestCase):
                     previous_id="5",
                     content="agent summary",
                     category="agent",
-                    metadata={"lifecycle_status": "active", "supersedes_id": "5"},
+                    metadata={"lifecycle_status": "active"},
                     previous_metadata={"lifecycle_status": "archived"},
                 ),
                 token="test",
@@ -1363,6 +1363,193 @@ class SupersedeTests(unittest.TestCase):
         self.assertEqual(db.ensured_tables, [])
         self.assertEqual(db.committed_tables, {})
         invalidate.assert_not_called()
+
+    def test_remember_rejects_supersession_link_keys_and_variants(self):
+        from fastapi.testclient import TestClient
+
+        link_keys = (
+            "supersedes_id",
+            "supersedes_category",
+            "superseded_by_id",
+            "superseded_by_category",
+        )
+        test_values = (None, "", "   ", "999", "documents")
+
+        for key in link_keys:
+            for value in test_values:
+                with self.subTest(key=key, value=value):
+                    db = FakeTransactionalDB(tables={})
+                    with (
+                        patch.object(api, "get_db_connection", side_effect=db.connection) as get_conn,
+                        patch.object(api, "_ensure_table", side_effect=db.ensure_table) as ensure_table,
+                        patch.object(api, "invalidate_search_cache") as invalidate,
+                    ):
+                        with self.assertRaises(api.HTTPException) as ctx:
+                            api.remember(
+                                api.MemoryCreate(
+                                    content="forged memory",
+                                    category="agent",
+                                    metadata={key: value, "tag": "unrelated"},
+                                ),
+                                token="test",
+                            )
+
+                    self.assertEqual(ctx.exception.status_code, 422)
+                    self.assertIn(key, str(ctx.exception.detail))
+                    get_conn.assert_not_called()
+                    ensure_table.assert_not_called()
+                    self.assertEqual(db.connections, [])
+                    self.assertEqual(db.ensured_tables, [])
+                    self.assertEqual(db.committed_tables, {})
+                    invalidate.assert_not_called()
+
+        variants = [
+            ("SUPERSEDED_BY_ID", "superseded_by_id"),
+            ("superseded-by-id", "superseded_by_id"),
+            ("superseded_by_id!", "superseded_by_id"),
+            ("Superseded-By-Category", "superseded_by_category"),
+            ("SUPERSEDES_ID", "supersedes_id"),
+            ("supersedes-id", "supersedes_id"),
+            ("Supersedes.Category", "supersedes_category"),
+        ]
+        client = TestClient(api.app)
+        for raw_key, canonical_key in variants:
+            with self.subTest(raw_key=raw_key):
+                db = FakeTransactionalDB(tables={})
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection) as get_conn,
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table) as ensure_table,
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    resp = client.post(
+                        "/remember",
+                        headers={"Authorization": "Bearer test"},
+                        json={
+                            "content": "forged memory",
+                            "category": "agent",
+                            "metadata": {raw_key: "42"},
+                        },
+                    )
+
+                self.assertEqual(resp.status_code, 422)
+                self.assertIn(canonical_key, str(resp.json().get("detail", "")))
+                get_conn.assert_not_called()
+                ensure_table.assert_not_called()
+                self.assertEqual(db.committed_tables, {})
+                invalidate.assert_not_called()
+
+    def test_remember_preserves_http_422_on_invalid_category(self):
+        from fastapi.testclient import TestClient
+
+        client = TestClient(api.app)
+        for invalid_category in ("nonexistent_category", "invalid;category"):
+            with self.subTest(category=invalid_category):
+                db = FakeTransactionalDB(tables={})
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection) as get_conn,
+                    patch.object(api, "_ensure_table", side_effect=db.ensure_table) as ensure_table,
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    resp = client.post(
+                        "/remember",
+                        headers={"Authorization": "Bearer test"},
+                        json={"content": "hello", "category": invalid_category},
+                    )
+
+                self.assertEqual(resp.status_code, 422)
+                self.assertIn("Category is not enabled", str(resp.json().get("detail", "")))
+                get_conn.assert_not_called()
+                ensure_table.assert_not_called()
+                invalidate.assert_not_called()
+
+    def test_supersede_rejects_supersession_link_keys_and_variants_in_both_metadata_payloads(self):
+        from fastapi.testclient import TestClient
+
+        active_row = {
+            "id": 7,
+            "document": "active fact",
+            "lifecycle_status": "active",
+            "supersedes_id": "1",
+            "supersedes_category": "agent",
+        }
+        link_keys = (
+            "supersedes_id",
+            "supersedes_category",
+            "superseded_by_id",
+            "superseded_by_category",
+        )
+        test_values = (None, "", "   ", "999", "documents")
+
+        for field_name in ("metadata", "previous_metadata"):
+            for key in link_keys:
+                for value in test_values:
+                    with self.subTest(field=field_name, key=key, value=value):
+                        db = FakeTransactionalDB(tables={"memory_agent": {7: copy.deepcopy(active_row)}})
+                        kwargs = {
+                            "previous_category": "agent",
+                            "previous_id": "7",
+                            "content": "replacement fact",
+                            "category": "agent",
+                            "metadata": {"lifecycle_status": "active"},
+                            "previous_metadata": {"lifecycle_status": "archived"},
+                        }
+                        kwargs[field_name][key] = value
+                        with (
+                            patch.object(api, "get_db_connection", side_effect=db.connection) as get_conn,
+                            patch.object(api, "_ensure_table", side_effect=db.ensure_table) as ensure_table,
+                            patch.object(api, "invalidate_search_cache") as invalidate,
+                        ):
+                            with self.assertRaises(api.HTTPException) as ctx:
+                                api.supersede(api.MemorySupersede(**kwargs), token="test")
+
+                        self.assertEqual(ctx.exception.status_code, 422)
+                        self.assertIn(key, str(ctx.exception.detail))
+                        get_conn.assert_not_called()
+                        ensure_table.assert_not_called()
+                        self.assertEqual(db.connections, [])
+                        self.assertEqual(db.ensured_tables, [])
+                        self.assertEqual(db.committed_tables["memory_agent"][7], active_row)
+                        invalidate.assert_not_called()
+
+        variants = [
+            ("SUPERSEDES_ID", "supersedes_id"),
+            ("supersedes-id", "supersedes_id"),
+            ("Supersedes.Category", "supersedes_category"),
+            ("SUPERSEDED_BY_ID", "superseded_by_id"),
+            ("superseded-by-id", "superseded_by_id"),
+            ("Superseded-By-Category", "superseded_by_category"),
+        ]
+        client = TestClient(api.app)
+        for field_name in ("metadata", "previous_metadata"):
+            for raw_key, canonical_key in variants:
+                with self.subTest(http_field=field_name, raw_key=raw_key):
+                    db = FakeTransactionalDB(tables={"memory_agent": {7: copy.deepcopy(active_row)}})
+                    body = {
+                        "previous_category": "agent",
+                        "previous_id": "7",
+                        "content": "replacement fact",
+                        "category": "agent",
+                        "metadata": {"lifecycle_status": "active"},
+                        "previous_metadata": {"lifecycle_status": "archived"},
+                    }
+                    body[field_name][raw_key] = None if field_name == "previous_metadata" else "999"
+                    with (
+                        patch.object(api, "get_db_connection", side_effect=db.connection) as get_conn,
+                        patch.object(api, "_ensure_table", side_effect=db.ensure_table) as ensure_table,
+                        patch.object(api, "invalidate_search_cache") as invalidate,
+                    ):
+                        resp = client.post(
+                            "/supersede",
+                            headers={"Authorization": "Bearer test"},
+                            json=body,
+                        )
+
+                    self.assertEqual(resp.status_code, 422)
+                    self.assertIn(canonical_key, str(resp.json().get("detail", "")))
+                    get_conn.assert_not_called()
+                    ensure_table.assert_not_called()
+                    self.assertEqual(db.committed_tables["memory_agent"][7], active_row)
+                    invalidate.assert_not_called()
 
     def test_supersede_missing_target_row_returns_404_and_skips_insert(self):
         db = FakeTransactionalDB(
