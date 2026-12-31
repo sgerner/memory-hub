@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { hookPolicy } from "../bin/agents.js";
 
 const CLI = fileURLToPath(new URL("../bin/memorex.js", import.meta.url));
 const SECRET = "fake-secret-token-123";
@@ -35,8 +36,9 @@ async function fixture(t, respond) {
     await fs.writeFile(target, typeof content === "string" ? content : JSON.stringify(content), { mode });
   };
   const install = (...commands) => Promise.all(commands.map((name) => write(`bin/${name}`, "#!/bin/sh\n", 0o755)));
-  const run = (env = {}, args = ["doctor", "--agents"]) => new Promise((resolve) => {
+  const run = (env = {}, args = ["doctor", "--agents"], { cwd } = {}) => new Promise((resolve) => {
     execFile(process.execPath, [CLI, ...args], {
+      ...(cwd ? { cwd } : {}),
       env: {
         HOME: root,
         PATH: path.join(root, "bin"),
@@ -305,4 +307,174 @@ test("doctor --agents normalizes epoch second and millisecond timestamps and ign
   assert.equal(lines.find((line) => line.agent === "codex").last_memory, "2024-01-01");
   assert.equal(lines.find((line) => line.agent === "agy").last_memory, "2024-02-01");
   assert.equal(lines.find((line) => line.agent === "opencode").last_memory, null);
+});
+
+test("doctor --agents surfaces MEMORY_HUB_HOOK_MODE overrides and fail-closed values without leaking secrets", async (t) => {
+  const f = await fixture(t);
+  await wireEverything(f);
+  const workdir = path.join(f.root, "workspace");
+  await fs.mkdir(workdir, { recursive: true });
+
+  // Explicit auto and whitespace-only values preserve default healthy NDJSON output.
+  for (const mode of ["auto", "  AUTO  ", "   "]) {
+    const { code, lines } = await f.run({ MEMORY_HUB_HOOK_MODE: mode }, ["doctor", "--agents"], { cwd: workdir });
+    assert.equal(code, 0);
+    assert.deepEqual(lines, [
+      { agent: "claude", hook: "ok", mcp: true, last_memory: null },
+      { agent: "codex", hook: "ok", mcp: true, last_memory: null },
+      { agent: "agy", hook: "ok", mcp: true, last_memory: null },
+      { agent: "opencode", hook: "unsupported", mcp: true, last_memory: null },
+    ]);
+  }
+
+  // Valid non-auto modes attach hook_mode, hook_opt_out, and fix to hook-capable agents only.
+  for (const [raw, expectedMode, fixPattern] of [
+    ["off", "off", /MEMORY_HUB_HOOK_MODE=off disables automatic hooks/],
+    ["RECALL-ONLY", "recall-only", /MEMORY_HUB_HOOK_MODE=recall-only disables automatic memory saves/],
+    [" save-only ", "save-only", /MEMORY_HUB_HOOK_MODE=save-only disables automatic recall/],
+  ]) {
+    const { code, lines } = await f.run({ MEMORY_HUB_HOOK_MODE: raw }, ["doctor", "--agents"], { cwd: workdir });
+    assert.equal(code, 0);
+    for (const agent of ["claude", "codex", "agy"]) {
+      const report = lines.find((line) => line.agent === agent);
+      assert.equal(report.hook, "ok");
+      assert.equal(report.hook_mode, expectedMode);
+      assert.equal(report.hook_opt_out, "env");
+      assert.equal(report.ignore_file, undefined);
+      assert.match(report.fix, fixPattern);
+    }
+    assert.deepEqual(lines.find((line) => line.agent === "opencode"), {
+      agent: "opencode", hook: "unsupported", mcp: true, last_memory: null,
+    });
+  }
+
+  // Unrecognized value fails closed to off without echoing the raw secret-bearing env value.
+  const failClosed = await f.run({ MEMORY_HUB_HOOK_MODE: `bogus-${SECRET}` }, ["doctor", "--agents"], { cwd: workdir });
+  assert.equal(failClosed.code, 0);
+  for (const agent of ["claude", "codex", "agy"]) {
+    const report = failClosed.lines.find((line) => line.agent === agent);
+    assert.equal(report.hook, "ok");
+    assert.equal(report.hook_mode, "off");
+    assert.equal(report.hook_opt_out, "invalid_hook_mode");
+    assert.match(report.fix, /unrecognized value \(failed closed to off\)/);
+  }
+  assert.deepEqual(failClosed.lines.find((line) => line.agent === "opencode"), {
+    agent: "opencode", hook: "unsupported", mcp: true, last_memory: null,
+  });
+
+  // Higher-priority wiring errors keep their wiring fix while still surfacing opt-out fields.
+  await f.write(`.codex/${CACHE}`, "stale-copy");
+  const withWiringError = await f.run({ MEMORY_HUB_HOOK_MODE: "off" }, ["doctor", "--agents"], { cwd: workdir });
+  const codex = withWiringError.lines.find((line) => line.agent === "codex");
+  assert.equal(codex.hook, "stale");
+  assert.equal(codex.hook_mode, "off");
+  assert.equal(codex.hook_opt_out, "env");
+  assert.match(codex.fix, /Reinstall the memory-hub plugin in Codex/);
+});
+
+test("doctor --agents detects ancestor .memory-hub-ignore files and respects .git boundaries", async (t) => {
+  const f = await fixture(t);
+  await wireEverything(f);
+
+  // Ancestor .memory-hub-ignore file (with a secret inside to verify contents are never read).
+  const repo = path.join(f.root, "repo");
+  const nested = path.join(repo, "packages", "app");
+  await fs.mkdir(nested, { recursive: true });
+  await f.write("repo/.memory-hub-ignore", `${SECRET}\n`);
+  const expectedIgnore = path.join(await fs.realpath(repo), ".memory-hub-ignore");
+
+  const ancestorRun = await f.run({}, ["doctor", "--agents"], { cwd: nested });
+  assert.equal(ancestorRun.code, 0);
+  for (const agent of ["claude", "codex", "agy"]) {
+    const report = ancestorRun.lines.find((line) => line.agent === agent);
+    assert.equal(report.hook, "ok");
+    assert.equal(report.hook_mode, "off");
+    assert.equal(report.hook_opt_out, "ignore_file");
+    assert.equal(report.ignore_file, expectedIgnore);
+    assert.match(report.fix, /\.memory-hub-ignore opts this workspace out/);
+  }
+  assert.deepEqual(ancestorRun.lines.find((line) => line.agent === "opencode"), {
+    agent: "opencode", hook: "unsupported", mcp: true, last_memory: null,
+  });
+
+  // .memory-hub-ignore overrides recall-only to effective mode off.
+  const combinedRun = await f.run({ MEMORY_HUB_HOOK_MODE: "recall-only" }, ["doctor", "--agents"], { cwd: nested });
+  const claudeCombined = combinedRun.lines.find((line) => line.agent === "claude");
+  assert.equal(claudeCombined.hook_mode, "off");
+  assert.equal(claudeCombined.hook_opt_out, "ignore_file");
+  assert.equal(claudeCombined.ignore_file, expectedIgnore);
+
+  // A directory named .memory-hub-ignore is ignored and does not trigger opt-out.
+  const dirIgnoreRepo = path.join(f.root, "dir-ignore-repo");
+  await fs.mkdir(path.join(dirIgnoreRepo, ".git"), { recursive: true });
+  await fs.mkdir(path.join(dirIgnoreRepo, ".memory-hub-ignore"), { recursive: true });
+  const dirIgnoreSub = path.join(dirIgnoreRepo, "sub");
+  await fs.mkdir(dirIgnoreSub, { recursive: true });
+  const dirIgnoreRun = await f.run({}, ["doctor", "--agents"], { cwd: dirIgnoreSub });
+  assert.deepEqual(dirIgnoreRun.lines.find((line) => line.agent === "claude"), {
+    agent: "claude", hook: "ok", mcp: true, last_memory: null,
+  });
+
+  // A .git directory stops the upward walk before reaching a parent .memory-hub-ignore.
+  const parentWithIgnore = path.join(f.root, "parent-ignore");
+  await f.write("parent-ignore/.memory-hub-ignore", "");
+  const childGitDir = path.join(parentWithIgnore, "child-repo", "src");
+  await fs.mkdir(path.join(parentWithIgnore, "child-repo", ".git"), { recursive: true });
+  await fs.mkdir(childGitDir, { recursive: true });
+  const gitDirStopRun = await f.run({}, ["doctor", "--agents"], { cwd: childGitDir });
+  assert.deepEqual(gitDirStopRun.lines.find((line) => line.agent === "claude"), {
+    agent: "claude", hook: "ok", mcp: true, last_memory: null,
+  });
+
+  // A .git file (used by Git worktrees) also stops the upward walk,
+  // while .memory-hub-ignore in the same directory as .git is still detected.
+  const worktree = path.join(parentWithIgnore, "worktree");
+  const worktreeSub = path.join(worktree, "nested");
+  await fs.mkdir(worktreeSub, { recursive: true });
+  await f.write("parent-ignore/worktree/.git", "gitdir: ../child-repo/.git/worktrees/worktree\n");
+  const worktreeStopRun = await f.run({}, ["doctor", "--agents"], { cwd: worktreeSub });
+  assert.deepEqual(worktreeStopRun.lines.find((line) => line.agent === "claude"), {
+    agent: "claude", hook: "ok", mcp: true, last_memory: null,
+  });
+
+  await f.write("parent-ignore/worktree/.memory-hub-ignore", "");
+  const worktreeSameDirRun = await f.run({}, ["doctor", "--agents"], { cwd: worktreeSub });
+  const worktreeClaude = worktreeSameDirRun.lines.find((line) => line.agent === "claude");
+  assert.equal(worktreeClaude.hook_mode, "off");
+  assert.equal(worktreeClaude.hook_opt_out, "ignore_file");
+  assert.equal(worktreeClaude.ignore_file, path.join(await fs.realpath(worktree), ".memory-hub-ignore"));
+});
+
+test("doctor --agents and hookPolicy handle symlinked working directories and broken symlinks safely", async (t) => {
+  const f = await fixture(t);
+  await wireEverything(f);
+
+  const realParent = path.join(f.root, "real-parent");
+  const realTarget = path.join(realParent, "target-project", "sub");
+  await fs.mkdir(realTarget, { recursive: true });
+  await f.write("real-parent/.memory-hub-ignore", "");
+
+  const linkDir = path.join(f.root, "links");
+  await fs.mkdir(linkDir, { recursive: true });
+  const symlinkedProject = path.join(linkDir, "linked-project");
+  await fs.symlink(path.join(realParent, "target-project"), symlinkedProject);
+
+  // CLI invoked with cwd inside a symlinked working directory finds the marker on its real path.
+  const cliRun = await f.run({}, ["doctor", "--agents"], { cwd: path.join(symlinkedProject, "sub") });
+  const claude = cliRun.lines.find((line) => line.agent === "claude");
+  assert.equal(claude.hook_mode, "off");
+  assert.equal(claude.hook_opt_out, "ignore_file");
+  assert.equal(claude.ignore_file, path.join(await fs.realpath(realParent), ".memory-hub-ignore"));
+
+  // Direct hookPolicy check with a logical symlink path (before realpath resolution) finds the real-path marker.
+  const realPathPolicy = await hookPolicy(path.join(symlinkedProject, "sub"), {});
+  assert.equal(realPathPolicy.mode, "off");
+  assert.equal(realPathPolicy.optOut, "ignore_file");
+  assert.equal(realPathPolicy.ignoreFile, path.join(await fs.realpath(realParent), ".memory-hub-ignore"));
+
+  // Broken symlink path does not throw and defaults cleanly to auto.
+  const brokenLink = path.join(linkDir, "broken-link");
+  await fs.symlink(path.join(f.root, "does-not-exist"), brokenLink);
+  const brokenPolicy = await hookPolicy(brokenLink, {});
+  assert.deepEqual(brokenPolicy, { mode: "auto" });
 });
