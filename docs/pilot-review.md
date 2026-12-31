@@ -75,10 +75,13 @@ event before changing prompts or extraction.
 ## Decide what earned its cost
 
 Compare matched tasks with compact recall and without automatic recall,
-keeping the model and task fixed. Include coding decisions, mail follow-ups,
-document questions and unrelated requests. Use [replay](replay.md) on the
-same private cases before and after ranking changes. Replay measures search,
-while the task comparison measures the assistant's outcome.
+keeping the model and task fixed (set `MEMORY_HUB_HOOK_MODE=off` for the
+no-recall baseline without changing global hook configs, or place a
+`.memory-hub-ignore` file in a sensitive repository to opt it out). Include
+coding decisions, mail follow-ups, document questions and unrelated requests.
+Use [replay](replay.md) on the same private cases before and after ranking
+changes. Replay measures search, while the task comparison measures the
+assistant's outcome.
 
 Report counts with denominators, including errors and unknown outcomes.
 Track correct completions, owner corrections, repeated explanations,

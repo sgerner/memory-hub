@@ -563,6 +563,12 @@ To enforce a category boundary, set `MEMORY_GATEWAY_CATEGORIES=agent,code` on a 
 
 The [CLI and Node MCP clients](memorex-cli/README.md) return compact results by default. OpenCode exposes recall as an explicit tool and avoids idle queue polling. For coding, use `MEMORY_HUB_PROJECT=owner/repo` when a directory basename is ambiguous. Use an email-only gateway and `MEMORY_HUB_PROFILE=email` for a mail agent. Clear any inherited coding project when switching contexts. Update the gateway before clients, then reinstall clients from the merged source.
 
+Automatic hooks for Claude, Codex, and Antigravity support per-session and per-repository opt-out controls:
+
+- `MEMORY_HUB_HOOK_MODE`: controls automatic hook behavior for the session. Valid values are `auto` (default when unset or empty: recall on prompt submission and auto-save durable turns on stop), `off` (skip `agent.env` reload, skip `/v1/recall`, skip turn-state writes, and skip `/v1/memories`), `recall-only` (inject recall hits without writing turn state or posting to `/v1/memories`), and `save-only` (skip `/v1/recall` while still saving eligible durable turns on stop under the `coding` profile). Any unrecognized non-empty value fails closed to `off`.
+- `.memory-hub-ignore`: place an empty `.memory-hub-ignore` file at a repository root or subdirectory to opt that directory tree out of automatic recall, turn-state writes, and `/v1/memories` saves. Hooks check for the file starting at the hook working directory and walk up to the git repository root (or filesystem root outside a git repository) without reading its contents.
+- Claude `agent.env` note: `scripts/install-agent-plugins.sh` registers Claude hooks to source `~/.config/memory-hub/agent.env` before invoking `memory-hub-hook.mjs`. If you set a default `MEMORY_HUB_HOOK_MODE` in `agent.env`, use shell default assignment (`MEMORY_HUB_HOOK_MODE="${MEMORY_HUB_HOOK_MODE:-recall-only}"`) so per-session overrides such as `MEMORY_HUB_HOOK_MODE=off` are preserved.
+
 ### Host configuration and updater recovery
 
 For Docker socket deployments, set MEMORY_HUB_HOST_DIR in .env to the absolute
