@@ -47,7 +47,7 @@ function usage() {
   memorex patch <category> <id> [--content <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex supersede <category> <id> <content> [--project <name>] [--new-category <category>] [--kind fact] [--importance 0.5] [--confidence 0.8] [--retention normal] [--reason <text>] [--agent <name>] [--meta key=value] [--related-to <id1,id2>]
   memorex archive <category> <id> --reason <text> [--agent <name>]
-  memorex forget <category> <id> --reason <text> [--agent <name>]
+  memorex forget <category> <id> --reason <text> [--agent <name>] [--archive-derived-syntheses]
   memorex restore <category> <id> --reason <text> [--agent <name>]
   memorex mail <list|draft|archive|move|flag|history|undo|preview> [--profile personal|email|all] [--account <name>] [--request-id <id>] [--folder <name>] [--limit <number>] [--before-uid <positive-int|gmail:cursor>] [--to <one address>] [--subject <text>] [--body <text>] [--reply-to-id <memory id>] [--draft-id <id>] [--memory-id <id>] [--flag seen|flagged] [--enabled true|false] [--action-id <id>]
 
@@ -93,6 +93,7 @@ const BOOLEAN_OPTIONS = new Set([
   "diff",
   "check-similar",
   "dry-run",
+  "archive-derived-syntheses",
 ]);
 const REPEATABLE_OPTIONS = new Set(["category", "meta", "filter", "filter-json"]);
 
@@ -162,7 +163,7 @@ export const COMMAND_OPTIONS = Object.freeze({
     "related-to",
   ]),
   archive: new Set([...GLOBAL_OPTIONS, "reason", "agent"]),
-  forget: new Set([...GLOBAL_OPTIONS, "reason", "agent"]),
+  forget: new Set([...GLOBAL_OPTIONS, "reason", "agent", "archive-derived-syntheses"]),
   restore: new Set([...GLOBAL_OPTIONS, "reason", "agent"]),
   mail: new Set([
     ...GLOBAL_OPTIONS,
@@ -1182,12 +1183,21 @@ async function runMemory(args, { positional, options, filterArgs }) {
       if (!positional[0] || !positional[1] || !options.reason) {
         throw new Error(`${command} requires category, id, and --reason`);
       }
-      result = await request(
-        `/v1/memories/${encodeURIComponent(positional[0])}/${encodeURIComponent(positional[1])}/${command}`,
-        "POST",
-        { reason: options.reason, source_agent: options.agent ?? process.env.MEMOREX_AGENT },
-        config,
-      );
+      {
+        const payload = {
+          reason: options.reason,
+          source_agent: options.agent ?? process.env.MEMOREX_AGENT,
+        };
+        if (command === "forget" && options["archive-derived-syntheses"] === true) {
+          payload.archive_derived_syntheses = true;
+        }
+        result = await request(
+          `/v1/memories/${encodeURIComponent(positional[0])}/${encodeURIComponent(positional[1])}/${command}`,
+          "POST",
+          payload,
+          config,
+        );
+      }
       break;
     case "mail": {
       // Opt-in only: personal/email/all profile plus the separate mail token.

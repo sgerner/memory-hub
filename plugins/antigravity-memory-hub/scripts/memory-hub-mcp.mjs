@@ -812,27 +812,34 @@ server.registerTool(
 server.registerTool(
   "memory_forget",
   {
-    description: "Soft-delete a memory from normal recall.",
+    description:
+      "Soft-delete a memory from normal recall. For agent memories, returns active derived syntheses referencing the note and optionally archives them when archiveDerivedSyntheses is true.",
     inputSchema: z.object({
       category: z.string(),
       memoryId: z.string(),
       reason: z.string(),
       sourceAgent: z.string().optional(),
+      archiveDerivedSyntheses: z.boolean().optional(),
     }),
   },
-  async ({ category, memoryId, reason, sourceAgent }) =>
-    textResult(
+  async ({ category, memoryId, reason, sourceAgent, archiveDerivedSyntheses }) => {
+    const body = {
+      reason,
+      source_agent: resolveSourceAgent(sourceAgent),
+    };
+    if (archiveDerivedSyntheses !== undefined) {
+      body.archive_derived_syntheses = archiveDerivedSyntheses;
+    }
+    return textResult(
       await gatewayRequest(
         `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/forget`,
         {
           method: "POST",
-          body: {
-            reason,
-            source_agent: resolveSourceAgent(sourceAgent),
-          },
+          body,
         }
       )
-    )
+    );
+  }
 );
 
 server.registerTool(

@@ -732,4 +732,57 @@ describe('memory reader route +layout.server.ts and +page.server.ts load', () =>
 		assert.equal(compareData.comparePrevious, true);
 		assert.ok(requested.includes('http://gateway.test/v1/memories/emails/e-prev'));
 	});
+
+	it('returns plain warning with derived synthesis count and IDs on forget and default message when empty', async () => {
+		const makeForgetRequest = (reason = '') =>
+			new Request('http://localhost/memories/agent/42?/forget', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ reason }).toString()
+			});
+
+		// Empty derived_syntheses returns plain "Memory forgotten."
+		globalThis.fetch = (async () =>
+			json({
+				category: 'agent',
+				id: '42',
+				status: 'forgotten',
+				success: true,
+				derived_syntheses: [],
+				derived_syntheses_truncated: false
+			})) as typeof fetch;
+
+		const emptyResult = await actions.forget({
+			params: { category: 'agent', id: '42' },
+			request: makeForgetRequest('Stale note')
+		});
+		assert.equal(emptyResult.operation, 'forget');
+		assert.equal(emptyResult.error, false);
+		assert.equal(emptyResult.message, 'Memory forgotten.');
+
+		// Non-empty derived_syntheses returns plain warning naming count and synthesis IDs.
+		globalThis.fetch = (async () =>
+			json({
+				category: 'agent',
+				id: '42',
+				status: 'forgotten',
+				success: true,
+				derived_syntheses: [
+					{ category: 'agent', id: '99', document: 'Synthesis A', lifecycle_status: 'active' },
+					{ category: 'agent', id: '104', document: 'Synthesis B', lifecycle_status: 'active' }
+				],
+				derived_syntheses_truncated: true
+			})) as typeof fetch;
+
+		const warnResult = await actions.forget({
+			params: { category: 'agent', id: '42' },
+			request: makeForgetRequest('Sensitive info')
+		});
+		assert.equal(warnResult.operation, 'forget');
+		assert.equal(warnResult.error, false);
+		assert.match(String(warnResult.message), /^Memory forgotten\. Warning: 2 active derived syntheses/);
+		assert.match(String(warnResult.message), /agent\/99/);
+		assert.match(String(warnResult.message), /agent\/104/);
+		assert.match(String(warnResult.message), /more may exist/);
+	});
 });

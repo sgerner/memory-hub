@@ -2347,3 +2347,77 @@ test("render clips content hits and >1024-char summary hits in results envelopes
   assert.equal(omittedAll.omitted_count, 1);
   assert.equal(omittedAll.explanation.dropped.token_budget, 1);
 });
+
+test("textOutput formats forget responses with derived synthesis warnings, archive results, and lookup unavailability", async () => {
+  const warnText = await render(
+    {
+      category: "agent",
+      id: "42",
+      status: "forgotten",
+      success: true,
+      derived_syntheses: [
+        { category: "agent", id: "99", document: "Theme summary A", lifecycle_status: "active" },
+        { category: "agent", id: "100", document: "Theme summary B", lifecycle_status: "active" },
+      ],
+      derived_syntheses_truncated: true,
+    },
+    "text",
+  );
+  assert.match(warnText, /^Forgotten \[agent\/42\]/);
+  assert.match(warnText, /Warning: 2 active derived syntheses still reference this note:/);
+  assert.match(warnText, /\[agent\/99\].*Theme summary A/);
+  assert.match(warnText, /\[agent\/100\].*Theme summary B/);
+  assert.match(warnText, /\[truncated: more derived syntheses may exist\]/);
+
+  const partialArchiveText = await render(
+    {
+      category: "agent",
+      id: "42",
+      status: "forgotten",
+      success: true,
+      derived_syntheses: [
+        { category: "agent", id: "99", document: "Theme summary A", lifecycle_status: "active" },
+        { category: "agent", id: "100", document: "Theme summary B", lifecycle_status: "active" },
+      ],
+      derived_syntheses_truncated: false,
+      archived_derived_syntheses: [
+        { category: "agent", id: "99", document: "Theme summary A", lifecycle_status: "archived" },
+      ],
+      failed_derived_syntheses: [
+        { category: "agent", id: "100", error: "Memory backend unavailable" },
+      ],
+    },
+    "text",
+  );
+  assert.match(partialArchiveText, /Archived 1 derived synthesis:/);
+  assert.match(partialArchiveText, /Warning: failed to archive 1 derived synthesis:/);
+  assert.match(partialArchiveText, /\[agent\/100\] Memory backend unavailable/);
+
+  const unavailableText = await render(
+    {
+      category: "agent",
+      id: "42",
+      status: "forgotten",
+      success: true,
+      derived_syntheses: [],
+      derived_syntheses_truncated: false,
+      derived_syntheses_lookup_unavailable: true,
+    },
+    "text",
+  );
+  assert.match(unavailableText, /^Forgotten \[agent\/42\]/);
+  assert.match(unavailableText, /Warning: derived synthesis lookup was unavailable/);
+
+  const cleanText = await render(
+    {
+      category: "agent",
+      id: "42",
+      status: "forgotten",
+      success: true,
+      derived_syntheses: [],
+      derived_syntheses_truncated: false,
+    },
+    "text",
+  );
+  assert.equal(cleanText, "Forgotten [agent/42]");
+});
