@@ -424,8 +424,14 @@ Restore order:
    install -m 0600 /path/to/restored/mail-actions.json "$MEMORY_MAIL_CONFIG"
    docker compose stop mail-actions
    docker compose run --rm --no-deps --entrypoint /bin/sh \
-     -v "$MEMORY_DATA_DIR/backups/mail-journal:/restore:ro" mail-actions -c \
-     'umask 077 && test ! -e /journal/actions.sqlite-wal && test ! -e /journal/actions.sqlite-shm && install -m 0600 /restore/actions.sqlite /journal/actions.sqlite'
+     -v "$MEMORY_DATA_DIR/backups/mail-journal:/restore:ro" mail-actions -c '
+       umask 077
+       if [ -e /journal/actions.sqlite-wal ] || [ -e /journal/actions.sqlite-shm ]; then
+         echo "Refusing to overwrite /journal/actions.sqlite while WAL sidecars (-wal/-shm) exist; ensure mail-actions is stopped, then back up or remove stale /journal/actions.sqlite-wal and /journal/actions.sqlite-shm (or use a fresh mail-journal volume) before retrying." >&2
+         exit 1
+       fi
+       install -m 0600 /restore/actions.sqlite /journal/actions.sqlite
+     '
    ```
 7. Restore or reconnect any remote source-mount services such as rclone or OneDrive, restore `/etc/fuse.conf` if you use FUSE-backed mounts, then run the restore helper to recreate the Docker networks and bring the stack up.
 8. Confirm the backend, gateway, dashboard, and workers are healthy.

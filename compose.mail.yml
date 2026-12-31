@@ -20,6 +20,7 @@ services:
   mail-actions:
     build: ./email-worker
     command: ["python", "mail_actions.py"]
+    init: true
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; s = socket.create_connection(('127.0.0.1', 3121), 2); s.close()"]
