@@ -147,8 +147,53 @@ class FakeCursor:
             for_update = where_part.endswith(" FOR UPDATE")
             where_sql = where_part[:-len(" FOR UPDATE")].strip() if for_update else where_part.strip()
 
-            if where_sql == "id = %s":
+            def _eval_and_clauses(clause_sql: str, val_iter) -> bool:
+                matched = True
+                for clause in clause_sql.split(" AND "):
+                    clause = clause.strip()
+                    if clause == "lower(btrim(coalesce(message_id, ''), ' <>')) = %s":
+                        expected = next(val_iter)
+                        if api._mail_message_key(row_ref["row"].get("message_id")) != expected:
+                            matched = False
+                    elif clause == "btrim(coalesce(message_id, ''), ' <>') = ''":
+                        if api._mail_message_key(row_ref["row"].get("message_id")) != "":
+                            matched = False
+                    elif clause == "btrim(coalesce(message_id, ''), ' <>') <> ''":
+                        if api._mail_message_key(row_ref["row"].get("message_id")) == "":
+                            matched = False
+                    else:
+                        field = clause.split(" = ", 1)[0].strip()
+                        expected = next(val_iter)
+                        if row_ref["row"].get(field) != expected:
+                            matched = False
+                return matched
+
+            def _row_matches(row: dict, expr_sql: str = where_sql, expr_values=values) -> bool:
+                row_ref["row"] = row
+                sql_expr = expr_sql.strip()
+                if sql_expr.startswith("(") and sql_expr.endswith(")"):
+                    sql_expr = sql_expr[1:-1].strip()
+                val_iter = iter(expr_values)
+                if ") OR (" in sql_expr:
+                    branches = sql_expr.split(") OR (")
+                    any_match = False
+                    for idx, branch in enumerate(branches):
+                        b = branch.strip()
+                        if idx == 0 and b.startswith("("):
+                            b = b[1:].strip()
+                        if idx == len(branches) - 1 and b.endswith(")"):
+                            b = b[:-1].strip()
+                        if _eval_and_clauses(b, val_iter):
+                            any_match = True
+                    return any_match
+                return _eval_and_clauses(sql_expr, val_iter)
+
+            row_ref: dict = {"row": {}}
+
+            if where_sql == "id = %s" or where_sql.startswith("id = %s AND "):
                 row_id = values[0]
+                extra_sql = where_sql[len("id = %s AND "):].strip() if where_sql.startswith("id = %s AND ") else None
+                extra_values = values[1:] if extra_sql else ()
                 if for_update:
                     lock = self.conn.db.row_lock(table_name, row_id)
                     lock.acquire()
@@ -162,34 +207,13 @@ class FakeCursor:
                         self.conn.db.on_row_locked(table_name, row_id)
                 table = self.conn.working_tables.get(table_name, {})
                 row = table.get(row_id)
-                if row is not None:
+                if row is not None and (extra_sql is None or _row_matches(row, extra_sql, extra_values)):
                     self._result = {col: row.get(col) for col in cols}
                     self.rowcount = 1
                 else:
                     self._result = None
                     self.rowcount = 0
                 return
-
-            def _row_matches(row: dict) -> bool:
-                clauses = where_sql.split(" AND ")
-                val_iter = iter(values)
-                for clause in clauses:
-                    if clause == "lower(btrim(coalesce(message_id, ''), ' <>')) = %s":
-                        expected = next(val_iter)
-                        if api._mail_message_key(row.get("message_id")) != expected:
-                            return False
-                    elif clause == "btrim(coalesce(message_id, ''), ' <>') = ''":
-                        if api._mail_message_key(row.get("message_id")) != "":
-                            return False
-                    elif clause == "btrim(coalesce(message_id, ''), ' <>') <> ''":
-                        if api._mail_message_key(row.get("message_id")) == "":
-                            return False
-                    else:
-                        field = clause.split(" = ", 1)[0].strip()
-                        expected = next(val_iter)
-                        if row.get(field) != expected:
-                            return False
-                return True
 
             table = self.conn.working_tables.get(table_name, {})
             candidate_ids = [rid for rid, row in sorted(table.items()) if _row_matches(row)]
@@ -4439,6 +4463,200 @@ class DeleteEmailSupersessionRepairTests(unittest.TestCase):
             )
         self.assertEqual(res_all, {"success": True, "deleted_count": 0, "deleted_ids": []})
         invalidate.assert_not_called()
+
+    def test_delete_email_revalidates_predicate_after_rollback_and_preserves_changed_row_and_neighbors(self):
+        # Sub-case 1: Concurrent identity changes (account, uidvalidity, message_id) in the
+        # rollback gap fail closed so neither the target email nor its neighbors are altered.
+        cases = (
+            (
+                "account_changed",
+                api.EmailDelete(account="mine", folder="Spam", uid="42", uidvalidity="7"),
+                {"account": "other"},
+            ),
+            (
+                "uidvalidity_changed",
+                api.EmailDelete(account="mine", folder="Spam", uid="42", uidvalidity="7"),
+                {"uidvalidity": "8"},
+            ),
+            (
+                "message_id_changed",
+                api.EmailDelete(account="mine", message_id="<target@example.com>"),
+                {"message_id": "<rebound@example.com>"},
+            ),
+        )
+        for label, payload, mutation in cases:
+            with self.subTest(case=label):
+                mutated = {"done": False}
+
+                def on_row_locked(table_name: str, row_id: int, _mut=mutation, _flag=mutated):
+                    # In canonical order, memory_documents/1 is locked before memory_emails/2.
+                    if not _flag["done"] and table_name == "memory_documents" and row_id == 1:
+                        _flag["done"] = True
+                        with db._meta_lock:
+                            db.committed_tables["memory_emails"][2].update(_mut)
+
+                db = FakeTransactionalDB(
+                    tables={
+                        "memory_documents": {
+                            1: {
+                                "id": 1,
+                                "document": "doc v1",
+                                "lifecycle_status": "superseded",
+                                "supersedes_category": None,
+                                "supersedes_id": None,
+                                "superseded_by_category": "emails",
+                                "superseded_by_id": "2",
+                            }
+                        },
+                        "memory_emails": {
+                            2: self._email_row(
+                                2,
+                                account="mine",
+                                message_id="<target@example.com>",
+                                folder="Spam",
+                                uid="42",
+                                uidvalidity="7",
+                                lifecycle_status="superseded",
+                                pred_cat="documents",
+                                pred_id=1,
+                                succ_cat="agent",
+                                succ_id=3,
+                            )
+                        },
+                        "memory_agent": {
+                            3: {
+                                "id": 3,
+                                "document": "agent v3",
+                                "lifecycle_status": "active",
+                                "supersedes_category": "emails",
+                                "supersedes_id": "2",
+                                "superseded_by_category": None,
+                                "superseded_by_id": None,
+                            }
+                        },
+                    },
+                    on_row_locked=on_row_locked,
+                )
+                with (
+                    patch.object(api, "get_db_connection", side_effect=db.connection),
+                    patch.object(api, "invalidate_search_cache") as invalidate,
+                ):
+                    res = api.delete_email(payload, token="test")
+
+                self.assertEqual(res, {"success": True, "deleted_count": 0, "deleted_ids": []})
+                self.assertIn(2, db.committed_tables["memory_emails"])
+                target = db.committed_tables["memory_emails"][2]
+                for key, expected in mutation.items():
+                    self.assertEqual(target[key], expected)
+                self.assertEqual(target["supersedes_category"], "documents")
+                self.assertEqual(target["supersedes_id"], "1")
+                self.assertEqual(target["superseded_by_category"], "agent")
+                self.assertEqual(target["superseded_by_id"], "3")
+                pred = db.committed_tables["memory_documents"][1]
+                self.assertEqual(pred["superseded_by_category"], "emails")
+                self.assertEqual(pred["superseded_by_id"], "2")
+                self.assertEqual(pred["lifecycle_status"], "superseded")
+                succ = db.committed_tables["memory_agent"][3]
+                self.assertEqual(succ["supersedes_category"], "emails")
+                self.assertEqual(succ["supersedes_id"], "2")
+                invalidate.assert_not_called()
+
+        # Sub-case 2: Fallback purge fails closed if a concurrent legacy email binding sets
+        # message_id after the rollback; both the legacy email and its predecessor survive.
+        bound = {"done": False}
+
+        def on_legacy_bind(table_name: str, row_id: int):
+            if not bound["done"] and table_name == "memory_emails" and row_id == 1:
+                bound["done"] = True
+                with db_fallback._meta_lock:
+                    db_fallback.committed_tables["memory_emails"][2]["message_id"] = "<bound@example.com>"
+
+        db_fallback = FakeTransactionalDB(
+            tables={
+                "memory_emails": {
+                    1: self._email_row(
+                        1,
+                        message_id="<v1@example.com>",
+                        lifecycle_status="superseded",
+                        succ_cat="emails",
+                        succ_id=2,
+                    ),
+                    2: self._email_row(
+                        2,
+                        message_id=None,
+                        lifecycle_status="active",
+                        pred_cat="emails",
+                        pred_id=1,
+                    ),
+                }
+            },
+            on_row_locked=on_legacy_bind,
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_fallback.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res_fb = api.delete_email(
+                api.EmailDelete(
+                    account="mine",
+                    subject="Subject 2",
+                    sender="sender@example.com",
+                ),
+                token="test",
+            )
+        self.assertEqual(res_fb, {"success": True, "deleted_count": 0, "deleted_ids": []})
+        self.assertIn(2, db_fallback.committed_tables["memory_emails"])
+        self.assertEqual(
+            db_fallback.committed_tables["memory_emails"][2]["message_id"],
+            "<bound@example.com>",
+        )
+        pred_fb = db_fallback.committed_tables["memory_emails"][1]
+        self.assertEqual(pred_fb["superseded_by_id"], "2")
+        self.assertEqual(pred_fb["lifecycle_status"], "superseded")
+        invalidate.assert_not_called()
+
+        # Sub-case 3: Multi-row adjacent chain where target 2's identity changes concurrently
+        # while target 3 still matches -> target 2 survives and is re-locked as a neighbor so
+        # deleting target 3 repairs 2 <-> 4 cleanly without leaving a dangling link on 2.
+        changed_one = {"done": False}
+
+        def on_partial_change(table_name: str, row_id: int):
+            if not changed_one["done"] and table_name == "memory_emails" and row_id == 1:
+                changed_one["done"] = True
+                with db_partial._meta_lock:
+                    db_partial.committed_tables["memory_emails"][2]["message_id"] = "<other@example.com>"
+
+        db_partial = FakeTransactionalDB(
+            tables={
+                "memory_emails": {
+                    1: self._email_row(1, message_id="<v1@example.com>", lifecycle_status="superseded", succ_cat="emails", succ_id=2),
+                    2: self._email_row(2, message_id="<hit@example.com>", folder="INBOX", uid="10", uidvalidity="11", lifecycle_status="superseded", pred_cat="emails", pred_id=1, succ_cat="emails", succ_id=3),
+                    3: self._email_row(3, message_id=None, folder="Spam", uid="42", uidvalidity="12", lifecycle_status="superseded", pred_cat="emails", pred_id=2, succ_cat="emails", succ_id=4),
+                    4: self._email_row(4, message_id="<v4@example.com>", lifecycle_status="active", pred_cat="emails", pred_id=3),
+                }
+            },
+            on_row_locked=on_partial_change,
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_partial.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res_partial = api.delete_email(
+                api.EmailDelete(
+                    account="mine",
+                    message_id="<hit@example.com>",
+                    folder="Spam",
+                    uid="42",
+                    uidvalidity="12",
+                ),
+                token="test",
+            )
+        self.assertEqual(res_partial, {"success": True, "deleted_count": 1, "deleted_ids": [3]})
+        self.assertEqual(set(db_partial.committed_tables["memory_emails"].keys()), {1, 2, 4})
+        self.assertEqual(db_partial.committed_tables["memory_emails"][2]["superseded_by_id"], "4")
+        self.assertEqual(db_partial.committed_tables["memory_emails"][4]["supersedes_id"], "2")
+        self.assertEqual(db_partial.committed_tables["memory_emails"][1]["superseded_by_id"], "2")
+        invalidate.assert_called_once_with(["emails"])
 
 
 if __name__ == "__main__":

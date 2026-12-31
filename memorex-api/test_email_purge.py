@@ -740,7 +740,10 @@ class PurgeTests(unittest.TestCase):
             if sql.startswith("SELECT ") and " FROM memory_emails WHERE account = %s" in sql:
                 cursor.fetchall.return_value = [dict(tables["memory_emails"][2])] if 2 in tables["memory_emails"] else []
                 return
-            if sql.startswith("SELECT ") and " WHERE id = %s FOR UPDATE" in sql:
+            if sql.startswith("SELECT ") and (
+                " WHERE id = %s FOR UPDATE" in sql
+                or (" WHERE id = %s AND (" in sql and sql.endswith(" FOR UPDATE"))
+            ):
                 tname = sql.split(" FROM ", 1)[1].split(" WHERE ", 1)[0].strip()
                 row = tables.get(tname, {}).get(vals[0])
                 cursor.fetchone.return_value = dict(row) if row is not None else None

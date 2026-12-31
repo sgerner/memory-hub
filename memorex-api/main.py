@@ -6648,6 +6648,7 @@ def _delete_rows_with_supersession_repair(
     initial_rows: list[dict[str, Any]],
     *,
     require_existing: bool = True,
+    target_predicates: Optional[dict[int, list[tuple[str, list[Any]]]]] = None,
 ) -> tuple[list[int], list[str]]:
     """Transactionally repair supersession links and delete one or more rows.
 
@@ -6708,6 +6709,7 @@ def _delete_rows_with_supersession_repair(
             neighbor_tables = {}
             neighbor_cols_map = {table_name: cols}
             locked_target_rows = {}
+            checked_neighbor_keys: set[tuple[str, int]] = set()
 
             active_target_key_set = {(table_name, row_id) for row_id in active_target_ids}
             lock_targets: dict[tuple[str, int], str] = {
@@ -6719,14 +6721,33 @@ def _delete_rows_with_supersession_repair(
                     if ref is not None:
                         lock_targets.setdefault((ref[1], ref[2]), ref[0])
             ordered_targets = sorted(lock_targets.items(), key=lambda item: item[0])
-            attempted_lock_keys = set(lock_targets.keys())
 
             for (row_table, row_id), row_cat in ordered_targets:
                 if (row_table, row_id) in active_target_key_set:
-                    cur.execute(
-                        f"SELECT {', '.join(link_cols)} FROM {table_name} WHERE id = %s FOR UPDATE",
-                        (row_id,),
-                    )
+                    predicates = target_predicates.get(row_id) if target_predicates else None
+                    if predicates:
+                        if len(predicates) == 1:
+                            pred_sql, pred_values = predicates[0]
+                            select_sql = (
+                                f"SELECT {', '.join(link_cols)} FROM {table_name} "
+                                f"WHERE id = %s AND ({pred_sql}) FOR UPDATE"
+                            )
+                            select_params: tuple[Any, ...] | list[Any] = [row_id, *pred_values]
+                        else:
+                            or_sql = " OR ".join(f"({pred_sql})" for pred_sql, _ in predicates)
+                            flat_values = [val for _, pred_values in predicates for val in pred_values]
+                            select_sql = (
+                                f"SELECT {', '.join(link_cols)} FROM {table_name} "
+                                f"WHERE id = %s AND ({or_sql}) FOR UPDATE"
+                            )
+                            select_params = [row_id, *flat_values]
+                    else:
+                        select_sql = (
+                            f"SELECT {', '.join(link_cols)} FROM {table_name} "
+                            f"WHERE id = %s FOR UPDATE"
+                        )
+                        select_params = (row_id,)
+                    cur.execute(select_sql, select_params)
                     locked_row = cur.fetchone()
                     if not locked_row:
                         if require_existing:
@@ -6741,6 +6762,7 @@ def _delete_rows_with_supersession_repair(
                     table_exists_cache[row_table] = bool(n_reg and n_reg["to_regclass"])
                 if not table_exists_cache[row_table]:
                     neighbor_exists[(row_cat, row_id)] = False
+                    checked_neighbor_keys.add((row_table, row_id))
                     continue
                 if row_table not in neighbor_cols_map:
                     neighbor_cols_map[row_table] = existing_columns(cur, row_table)
@@ -6760,6 +6782,7 @@ def _delete_rows_with_supersession_repair(
                     (row_id,),
                 )
                 neighbor_row = cur.fetchone()
+                checked_neighbor_keys.add((row_table, row_id))
                 if neighbor_row is not None:
                     neighbor_exists[(row_cat, row_id)] = True
                     neighbor_rows[(row_cat, row_id)] = neighbor_row
@@ -6771,6 +6794,10 @@ def _delete_rows_with_supersession_repair(
             active_target_ids = surviving_target_ids
             if not active_target_ids:
                 return [], []
+
+            locked_or_checked_keys = {
+                (table_name, row_id) for row_id in active_target_ids
+            } | checked_neighbor_keys
 
             required_keys: set[tuple[str, int]] = set()
             next_target_refs: dict[
@@ -6800,7 +6827,7 @@ def _delete_rows_with_supersession_repair(
                         required_keys.add((ref[1], ref[2]))
 
             target_refs = next_target_refs
-            if required_keys.issubset(attempted_lock_keys):
+            if required_keys.issubset(locked_or_checked_keys):
                 locked_consistent = True
                 break
 
@@ -7063,6 +7090,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                     select_cols = ", ".join(["id", *link_cols])
                     matched_rows_by_id: dict[int, dict[str, Any]] = {}
                     matched_order: list[int] = []
+                    matched_predicates_by_id: dict[int, list[tuple[str, list[Any]]]] = {}
 
                     def _collect_matches(where_sql: str, values: list[Any]) -> None:
                         cur.execute(
@@ -7074,6 +7102,9 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                             if row_id not in matched_rows_by_id:
                                 matched_rows_by_id[row_id] = row
                                 matched_order.append(row_id)
+                            matched_predicates_by_id.setdefault(row_id, []).append(
+                                (where_sql, list(values))
+                            )
 
                     for where_sql, values in exact_attempts:
                         _collect_matches(where_sql, values)
@@ -7091,6 +7122,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                             link_cols,
                             [matched_rows_by_id[row_id] for row_id in matched_order],
                             require_existing=False,
+                            target_predicates=matched_predicates_by_id,
                         )
                 else:
                     for where_sql, values in exact_attempts:
