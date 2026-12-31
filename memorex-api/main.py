@@ -4327,9 +4327,9 @@ def resolve_embedding_source(content: Optional[str], embedding_text: Optional[st
 
 
 def email_identity(metadata: Dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    account = sanitize(metadata.get("account")) if metadata else None
-    folder = sanitize(metadata.get("folder")) if metadata else None
-    uid = sanitize(metadata.get("uid")) if metadata else None
+    account = normalize_metadata_value(metadata.get("account")) if metadata else None
+    folder = normalize_metadata_value(metadata.get("folder")) if metadata else None
+    uid = normalize_metadata_value(metadata.get("uid")) if metadata else None
     return account, folder, uid
 
 def email_message_id(metadata: Dict[str, Any]) -> Optional[str]:
@@ -4375,6 +4375,7 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
         metadata = data.metadata or {}
         if data.related_to:
             metadata["related_to"] = json.dumps(data.related_to)
+        sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
         with get_db_connection() as conn:
             _ensure_table(conn, data.category, metadata)
             table_name = table_for(data.category)
@@ -4382,9 +4383,9 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
             for attempt in range(2):
                 try:
                     if data.category == "emails":
-                        account, folder, uid = email_identity(metadata)
-                        message_key = _mail_message_key(metadata.get("message_id"))
-                        uidvalidity = normalize_uidvalidity(metadata.get("uidvalidity"))
+                        account, folder, uid = email_identity(sanitized_metadata)
+                        message_key = _mail_message_key(sanitized_metadata.get("message_id"))
+                        uidvalidity = normalize_uidvalidity(sanitized_metadata.get("uidvalidity"))
                         lock_keys = []
                         if account and message_key:
                             lock_keys.append(json.dumps([account, message_key]))
@@ -4450,9 +4451,9 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                                     }
 
                                 claimed = bind_legacy_mail(
-                                    cur, metadata, clean_content,
+                                    cur, sanitized_metadata, clean_content,
                                     "lifecycle_status" in existing_columns(cur, table_name)
-                                    if metadata.get("date") else False,
+                                    if sanitized_metadata.get("date") else False,
                                 )
                                 if claimed is not None:
                                     conn.commit()
@@ -4491,7 +4492,6 @@ def remember(data: MemoryCreate, token: str = Depends(verify_token)):
                         None,
                     ]
 
-                    sanitized_metadata = sanitize_metadata_columns(metadata, category=data.category)
                     for safe_key, val in sanitized_metadata.items():
                         cols.append(safe_key)
                         vals.append(val)
