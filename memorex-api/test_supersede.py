@@ -138,31 +138,80 @@ class FakeCursor:
             self._results = [{"column_name": col} for col in sorted(cols)]
             return
 
-        if normalized.startswith("SELECT ") and " FROM " in normalized and " WHERE id = %s" in normalized:
+        if normalized.startswith("SELECT ") and " FROM " in normalized and " WHERE " in normalized:
             select_part = normalized[len("SELECT "):normalized.index(" FROM ")]
             cols = [c.strip() for c in select_part.split(",")]
             after_from = normalized[normalized.index(" FROM ") + len(" FROM "):]
-            table_name = after_from.split(" WHERE ", 1)[0].strip()
-            row_id = values[0]
-            if normalized.endswith(" FOR UPDATE"):
-                lock = self.conn.db.row_lock(table_name, row_id)
-                lock.acquire()
-                self.conn._held_locks.append(lock)
-                self.conn.tx_events.append(("LOCK", (table_name, row_id)))
-                # Emulate PostgreSQL READ COMMITTED visibility after acquiring FOR UPDATE.
-                with self.conn.db._meta_lock:
-                    self.conn.working_tables = copy.deepcopy(self.conn.db.committed_tables)
-                    self.conn.working_next_id = self.conn.db.next_id
-                if self.conn.db.on_row_locked is not None:
-                    self.conn.db.on_row_locked(table_name, row_id)
+            table_name, where_part = after_from.split(" WHERE ", 1)
+            table_name = table_name.strip()
+            for_update = where_part.endswith(" FOR UPDATE")
+            where_sql = where_part[:-len(" FOR UPDATE")].strip() if for_update else where_part.strip()
+
+            if where_sql == "id = %s":
+                row_id = values[0]
+                if for_update:
+                    lock = self.conn.db.row_lock(table_name, row_id)
+                    lock.acquire()
+                    self.conn._held_locks.append(lock)
+                    self.conn.tx_events.append(("LOCK", (table_name, row_id)))
+                    # Emulate PostgreSQL READ COMMITTED visibility after acquiring FOR UPDATE.
+                    with self.conn.db._meta_lock:
+                        self.conn.working_tables = copy.deepcopy(self.conn.db.committed_tables)
+                        self.conn.working_next_id = self.conn.db.next_id
+                    if self.conn.db.on_row_locked is not None:
+                        self.conn.db.on_row_locked(table_name, row_id)
+                table = self.conn.working_tables.get(table_name, {})
+                row = table.get(row_id)
+                if row is not None:
+                    self._result = {col: row.get(col) for col in cols}
+                    self.rowcount = 1
+                else:
+                    self._result = None
+                    self.rowcount = 0
+                return
+
+            def _row_matches(row: dict) -> bool:
+                clauses = where_sql.split(" AND ")
+                val_iter = iter(values)
+                for clause in clauses:
+                    if clause == "lower(btrim(coalesce(message_id, ''), ' <>')) = %s":
+                        expected = next(val_iter)
+                        if api._mail_message_key(row.get("message_id")) != expected:
+                            return False
+                    elif clause == "btrim(coalesce(message_id, ''), ' <>') = ''":
+                        if api._mail_message_key(row.get("message_id")) != "":
+                            return False
+                    elif clause == "btrim(coalesce(message_id, ''), ' <>') <> ''":
+                        if api._mail_message_key(row.get("message_id")) == "":
+                            return False
+                    else:
+                        field = clause.split(" = ", 1)[0].strip()
+                        expected = next(val_iter)
+                        if row.get(field) != expected:
+                            return False
+                return True
+
             table = self.conn.working_tables.get(table_name, {})
-            row = table.get(row_id)
-            if row is not None:
-                self._result = {col: row.get(col) for col in cols}
-                self.rowcount = 1
-            else:
-                self._result = None
-                self.rowcount = 0
+            candidate_ids = [rid for rid, row in sorted(table.items()) if _row_matches(row)]
+            matched_results: list[dict] = []
+            for row_id in candidate_ids:
+                if for_update:
+                    lock = self.conn.db.row_lock(table_name, row_id)
+                    if lock not in self.conn._held_locks:
+                        lock.acquire()
+                        self.conn._held_locks.append(lock)
+                    self.conn.tx_events.append(("LOCK", (table_name, row_id)))
+                    with self.conn.db._meta_lock:
+                        self.conn.working_tables = copy.deepcopy(self.conn.db.committed_tables)
+                        self.conn.working_next_id = self.conn.db.next_id
+                    if self.conn.db.on_row_locked is not None:
+                        self.conn.db.on_row_locked(table_name, row_id)
+                refreshed = self.conn.working_tables.get(table_name, {}).get(row_id)
+                if refreshed is not None and _row_matches(refreshed):
+                    matched_results.append({col: refreshed.get(col) for col in cols})
+            self._results = matched_results
+            self._result = matched_results[0] if matched_results else None
+            self.rowcount = len(matched_results)
             return
 
         if normalized.startswith("UPDATE "):
@@ -3947,6 +3996,449 @@ class SupersedeLifecycleNormalizationTests(unittest.TestCase):
             self.assertEqual(res, {"success": True, "embedding_queued": False})
             self.assertEqual(db.committed_tables["memory_agent"][1]["lifecycle_status"], "forgotten")
             invalidate.assert_called_once_with("agent")
+
+
+class DeleteEmailSupersessionRepairTests(unittest.TestCase):
+    def setUp(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+
+    def tearDown(self):
+        with api.schema_cache_lock:
+            api.schema_cache.clear()
+
+    @staticmethod
+    def _email_row(
+        row_id: int,
+        *,
+        account: str = "mine",
+        message_id: str | None = None,
+        folder: str = "INBOX",
+        uid: str | None = None,
+        uidvalidity: str = "10",
+        lifecycle_status: str = "active",
+        pred_cat: str | None = None,
+        pred_id: int | None = None,
+        succ_cat: str | None = None,
+        succ_id: int | None = None,
+    ) -> dict:
+        return {
+            "id": row_id,
+            "document": f"email {row_id}",
+            "account": account,
+            "message_id": message_id,
+            "folder": folder,
+            "uid": uid if uid is not None else str(100 + row_id),
+            "uidvalidity": uidvalidity,
+            "subject": f"Subject {row_id}",
+            "sender": "sender@example.com",
+            "receiver": "me@example.com",
+            "date": "2026-03-01",
+            "lifecycle_status": lifecycle_status,
+            "supersedes_category": pred_cat,
+            "supersedes_id": str(pred_id) if pred_id is not None else None,
+            "superseded_by_category": succ_cat,
+            "superseded_by_id": str(succ_id) if succ_id is not None else None,
+        }
+
+    def test_delete_email_head_demotes_superseded_predecessor_and_unblocks_mutations(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_emails": {
+                    1: self._email_row(
+                        1,
+                        message_id="<v1@example.com>",
+                        lifecycle_status="superseded",
+                        succ_cat="emails",
+                        succ_id=2,
+                    ),
+                    2: self._email_row(
+                        2,
+                        message_id="<v2@example.com>",
+                        folder="Spam",
+                        uid="202",
+                        lifecycle_status="active",
+                        pred_cat="emails",
+                        pred_id=1,
+                    ),
+                }
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "_ensure_table", side_effect=db.ensure_table),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res = api.delete_email(
+                api.EmailDelete(account="mine", message_id="<v2@example.com>"),
+                token="test",
+            )
+            self.assertEqual(res, {"success": True, "deleted_count": 1, "deleted_ids": [2]})
+            self.assertNotIn(2, db.committed_tables["memory_emails"])
+            pred = db.committed_tables["memory_emails"][1]
+            self.assertIsNone(pred["superseded_by_id"])
+            self.assertIsNone(pred["superseded_by_category"])
+            self.assertEqual(pred["lifecycle_status"], "archived")
+            invalidate.assert_called_once_with(["emails"])
+
+            # Predecessor is no longer stuck behind HTTP 409 on /update or /supersede.
+            upd = api.update(
+                api.MemoryUpdate(
+                    id="1",
+                    category="emails",
+                    metadata={"lifecycle_status": "active"},
+                ),
+                token="test",
+            )
+            self.assertEqual(upd, {"success": True, "embedding_queued": False})
+            self.assertEqual(db.committed_tables["memory_emails"][1]["lifecycle_status"], "active")
+
+            sup = api.supersede(
+                api.MemorySupersede(
+                    previous_id="1",
+                    previous_category="emails",
+                    category="emails",
+                    content="replacement email v3",
+                ),
+                token="test",
+            )
+            new_id = sup["memory"]["id"]
+            self.assertEqual(db.committed_tables["memory_emails"][1]["superseded_by_id"], str(new_id))
+
+    def test_delete_email_middle_splices_cross_category_chain_and_invalidates_all_categories(self):
+        db = FakeTransactionalDB(
+            tables={
+                "memory_documents": {
+                    1: {
+                        "id": 1,
+                        "document": "doc v1",
+                        "lifecycle_status": "superseded",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "emails",
+                        "superseded_by_id": "2",
+                    }
+                },
+                "memory_emails": {
+                    2: self._email_row(
+                        2,
+                        message_id="<middle@example.com>",
+                        folder="Spam",
+                        uid="42",
+                        uidvalidity="7",
+                        lifecycle_status="superseded",
+                        pred_cat="documents",
+                        pred_id=1,
+                        succ_cat="agent",
+                        succ_id=3,
+                    )
+                },
+                "memory_agent": {
+                    3: {
+                        "id": 3,
+                        "document": "agent v3",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "emails",
+                        "supersedes_id": "2",
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    }
+                },
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res = api.delete_email(
+                api.EmailDelete(account="mine", folder="Spam", uid="42", uidvalidity="7"),
+                token="test",
+            )
+
+        self.assertEqual(res, {"success": True, "deleted_count": 1, "deleted_ids": [2]})
+        self.assertNotIn(2, db.committed_tables["memory_emails"])
+        doc = db.committed_tables["memory_documents"][1]
+        self.assertEqual(doc["superseded_by_category"], "agent")
+        self.assertEqual(doc["superseded_by_id"], "3")
+        self.assertEqual(doc["lifecycle_status"], "superseded")
+        agent = db.committed_tables["memory_agent"][3]
+        self.assertEqual(agent["supersedes_category"], "documents")
+        self.assertEqual(agent["supersedes_id"], "1")
+        invalidate.assert_called_once()
+        self.assertEqual(set(invalidate.call_args.args[0]), {"emails", "documents", "agent"})
+
+    def test_delete_email_multi_row_adjacent_chain_locks_canonically_and_splices_both(self):
+        # Sub-case 1: Delete adjacent middle emails 2 and 3 in one call, splicing documents/1 <-> agent/4.
+        db_splice = FakeTransactionalDB(
+            tables={
+                "memory_documents": {
+                    1: {
+                        "id": 1,
+                        "document": "doc v1",
+                        "lifecycle_status": "superseded",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "emails",
+                        "superseded_by_id": "2",
+                    }
+                },
+                "memory_emails": {
+                    2: self._email_row(
+                        2,
+                        message_id="<hit@example.com>",
+                        folder="INBOX",
+                        uid="10",
+                        uidvalidity="11",
+                        lifecycle_status="superseded",
+                        pred_cat="documents",
+                        pred_id=1,
+                        succ_cat="emails",
+                        succ_id=3,
+                    ),
+                    3: self._email_row(
+                        3,
+                        message_id=None,
+                        folder="Spam",
+                        uid="42",
+                        uidvalidity="12",
+                        lifecycle_status="superseded",
+                        pred_cat="emails",
+                        pred_id=2,
+                        succ_cat="agent",
+                        succ_id=4,
+                    ),
+                },
+                "memory_agent": {
+                    4: {
+                        "id": 4,
+                        "document": "agent v4",
+                        "lifecycle_status": "active",
+                        "supersedes_category": "emails",
+                        "supersedes_id": "3",
+                        "superseded_by_category": None,
+                        "superseded_by_id": None,
+                    }
+                },
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_splice.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res = api.delete_email(
+                api.EmailDelete(
+                    account="mine",
+                    message_id="<hit@example.com>",
+                    folder="Spam",
+                    uid="42",
+                    uidvalidity="12",
+                ),
+                token="test",
+            )
+        self.assertEqual(res, {"success": True, "deleted_count": 2, "deleted_ids": [2, 3]})
+        self.assertEqual(db_splice.committed_tables["memory_emails"], {})
+        self.assertEqual(db_splice.committed_tables["memory_documents"][1]["superseded_by_category"], "agent")
+        self.assertEqual(db_splice.committed_tables["memory_documents"][1]["superseded_by_id"], "4")
+        self.assertEqual(db_splice.committed_tables["memory_agent"][4]["supersedes_category"], "documents")
+        self.assertEqual(db_splice.committed_tables["memory_agent"][4]["supersedes_id"], "1")
+        invalidate.assert_called_once()
+        self.assertEqual(set(invalidate.call_args.args[0]), {"emails", "documents", "agent"})
+
+        conn = db_splice.connections[0]
+        lock_and_rb = [ev for ev in conn.tx_events if ev[0] in ("LOCK", "ROLLBACK")]
+        rb_idx = lock_and_rb.index(("ROLLBACK", None))
+        canonical_locks = [ev[1] for ev in lock_and_rb[rb_idx + 1:] if ev[0] == "LOCK"]
+        self.assertEqual(
+            canonical_locks,
+            [
+                ("memory_agent", 4),
+                ("memory_documents", 1),
+                ("memory_emails", 2),
+                ("memory_emails", 3),
+            ],
+        )
+
+        # Sub-case 2: Delete adjacent middle + head emails 2 and 3 in one call,
+        # demoting surviving root documents/1 from superseded to archived.
+        db_demote = FakeTransactionalDB(
+            tables={
+                "memory_documents": {
+                    1: {
+                        "id": 1,
+                        "document": "doc v1",
+                        "lifecycle_status": "superseded",
+                        "supersedes_category": None,
+                        "supersedes_id": None,
+                        "superseded_by_category": "emails",
+                        "superseded_by_id": "2",
+                    }
+                },
+                "memory_emails": {
+                    2: self._email_row(
+                        2,
+                        message_id="<hit@example.com>",
+                        folder="INBOX",
+                        uid="10",
+                        uidvalidity="11",
+                        lifecycle_status="superseded",
+                        pred_cat="documents",
+                        pred_id=1,
+                        succ_cat="emails",
+                        succ_id=3,
+                    ),
+                    3: self._email_row(
+                        3,
+                        message_id=None,
+                        folder="Spam",
+                        uid="42",
+                        uidvalidity="12",
+                        lifecycle_status="active",
+                        pred_cat="emails",
+                        pred_id=2,
+                    ),
+                },
+            }
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_demote.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res2 = api.delete_email(
+                api.EmailDelete(
+                    account="mine",
+                    message_id="<hit@example.com>",
+                    folder="Spam",
+                    uid="42",
+                    uidvalidity="12",
+                ),
+                token="test",
+            )
+        self.assertEqual(res2, {"success": True, "deleted_count": 2, "deleted_ids": [2, 3]})
+        self.assertEqual(db_demote.committed_tables["memory_emails"], {})
+        doc = db_demote.committed_tables["memory_documents"][1]
+        self.assertIsNone(doc["superseded_by_id"])
+        self.assertIsNone(doc["superseded_by_category"])
+        self.assertEqual(doc["lifecycle_status"], "archived")
+        invalidate.assert_called_once()
+        self.assertEqual(set(invalidate.call_args.args[0]), {"emails", "documents"})
+
+        # Sub-case 3: Concurrent link mutation during multi-row /delete-email triggers retry
+        # before any deletion runs, so neither row is lost and the final splice is consistent.
+        mutated = {"done": False}
+
+        def on_row_locked(table_name: str, row_id: int):
+            if not mutated["done"] and table_name == "memory_emails" and row_id == 2:
+                mutated["done"] = True
+                with db_retry._meta_lock:
+                    db_retry.committed_tables["memory_emails"].pop(2, None)
+                    db_retry.committed_tables["memory_emails"][1]["superseded_by_id"] = "3"
+                    db_retry.committed_tables["memory_emails"][3]["supersedes_id"] = "1"
+
+        db_retry = FakeTransactionalDB(
+            tables={
+                "memory_emails": {
+                    1: self._email_row(1, message_id="<v1@example.com>", lifecycle_status="superseded", succ_cat="emails", succ_id=2),
+                    2: self._email_row(2, message_id="<v2@example.com>", lifecycle_status="superseded", pred_cat="emails", pred_id=1, succ_cat="emails", succ_id=3),
+                    3: self._email_row(3, message_id="<target@example.com>", folder="INBOX", uid="30", uidvalidity="5", lifecycle_status="superseded", pred_cat="emails", pred_id=2, succ_cat="emails", succ_id=4),
+                    4: self._email_row(4, message_id=None, folder="Spam", uid="40", uidvalidity="5", lifecycle_status="superseded", pred_cat="emails", pred_id=3, succ_cat="emails", succ_id=5),
+                    5: self._email_row(5, message_id="<v5@example.com>", lifecycle_status="active", pred_cat="emails", pred_id=4),
+                }
+            },
+            on_row_locked=on_row_locked,
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_retry.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res3 = api.delete_email(
+                api.EmailDelete(
+                    account="mine",
+                    message_id="<target@example.com>",
+                    folder="Spam",
+                    uid="40",
+                    uidvalidity="5",
+                ),
+                token="test",
+            )
+        self.assertEqual(res3, {"success": True, "deleted_count": 2, "deleted_ids": [3, 4]})
+        self.assertEqual(set(db_retry.committed_tables["memory_emails"].keys()), {1, 5})
+        self.assertEqual(db_retry.committed_tables["memory_emails"][1]["superseded_by_id"], "5")
+        self.assertEqual(db_retry.committed_tables["memory_emails"][5]["supersedes_id"], "1")
+        self.assertEqual(db_retry.connections[0].rollback_count, 2)
+        invalidate.assert_called_once_with(["emails"])
+
+    def test_delete_email_omits_concurrently_deleted_target_without_404(self):
+        # Sub-case 1: One of two matched targets disappears before canonical re-lock.
+        vanished_one = {"done": False}
+
+        def on_lock_partial(table_name: str, row_id: int):
+            if not vanished_one["done"] and table_name == "memory_emails" and row_id == 1:
+                vanished_one["done"] = True
+                with db_partial._meta_lock:
+                    db_partial.committed_tables["memory_emails"].pop(2, None)
+                    db_partial.committed_tables["memory_emails"][1]["superseded_by_id"] = None
+                    db_partial.committed_tables["memory_emails"][1]["superseded_by_category"] = None
+                    db_partial.committed_tables["memory_emails"][1]["lifecycle_status"] = "archived"
+
+        db_partial = FakeTransactionalDB(
+            tables={
+                "memory_emails": {
+                    1: self._email_row(1, message_id="<v1@example.com>", lifecycle_status="superseded", succ_cat="emails", succ_id=2),
+                    2: self._email_row(2, message_id="<hit@example.com>", folder="INBOX", uid="10", uidvalidity="11", lifecycle_status="active", pred_cat="emails", pred_id=1),
+                    3: self._email_row(3, message_id=None, folder="Spam", uid="42", uidvalidity="12", lifecycle_status="active"),
+                }
+            },
+            on_row_locked=on_lock_partial,
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_partial.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res_partial = api.delete_email(
+                api.EmailDelete(
+                    account="mine",
+                    message_id="<hit@example.com>",
+                    folder="Spam",
+                    uid="42",
+                    uidvalidity="12",
+                ),
+                token="test",
+            )
+        self.assertEqual(res_partial, {"success": True, "deleted_count": 1, "deleted_ids": [3]})
+        self.assertEqual(set(db_partial.committed_tables["memory_emails"].keys()), {1})
+        invalidate.assert_called_once_with(["emails"])
+
+        # Sub-case 2: All matched targets disappear before canonical re-lock -> zero deletes, no cache invalidation.
+        vanished_all = {"done": False}
+
+        def on_lock_all(table_name: str, row_id: int):
+            if not vanished_all["done"] and table_name == "memory_emails" and row_id == 1:
+                vanished_all["done"] = True
+                with db_all._meta_lock:
+                    db_all.committed_tables["memory_emails"].pop(2, None)
+                    db_all.committed_tables["memory_emails"][1]["superseded_by_id"] = None
+                    db_all.committed_tables["memory_emails"][1]["superseded_by_category"] = None
+                    db_all.committed_tables["memory_emails"][1]["lifecycle_status"] = "archived"
+
+        db_all = FakeTransactionalDB(
+            tables={
+                "memory_emails": {
+                    1: self._email_row(1, message_id="<v1@example.com>", lifecycle_status="superseded", succ_cat="emails", succ_id=2),
+                    2: self._email_row(2, message_id="<hit@example.com>", lifecycle_status="active", pred_cat="emails", pred_id=1),
+                }
+            },
+            on_row_locked=on_lock_all,
+        )
+        with (
+            patch.object(api, "get_db_connection", side_effect=db_all.connection),
+            patch.object(api, "invalidate_search_cache") as invalidate,
+        ):
+            res_all = api.delete_email(
+                api.EmailDelete(account="mine", message_id="<hit@example.com>"),
+                token="test",
+            )
+        self.assertEqual(res_all, {"success": True, "deleted_count": 0, "deleted_ids": []})
+        invalidate.assert_not_called()
 
 
 if __name__ == "__main__":

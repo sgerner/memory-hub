@@ -6626,6 +6626,321 @@ def _parse_supersession_link_ref(
 
 
 DELETE_LINK_LOCK_MAX_ATTEMPTS = 5
+SUPERSESSION_LINK_COLUMNS = (
+    "supersedes_category",
+    "supersedes_id",
+    "superseded_by_category",
+    "superseded_by_id",
+)
+
+
+def _supersession_link_columns(cols: set[str]) -> list[str]:
+    return [col for col in SUPERSESSION_LINK_COLUMNS if col in cols]
+
+
+def _delete_rows_with_supersession_repair(
+    conn,
+    cur,
+    category: str,
+    table_name: str,
+    cols: set[str],
+    link_cols: list[str],
+    initial_rows: list[dict[str, Any]],
+    *,
+    require_existing: bool = True,
+) -> tuple[list[int], list[str]]:
+    """Transactionally repair supersession links and delete one or more rows.
+
+    Expects ``initial_rows`` to contain ``id`` plus ``link_cols`` from rows
+    already locked ``FOR UPDATE`` in ``table_name``. If any target row carries
+    supersession pointers, all targets and their referenced neighbours are
+    re-locked together in canonical ``(table_name, row_id)`` order before any
+    links are spliced or rows deleted.
+    """
+    active_target_ids: list[int] = []
+    target_refs: dict[int, tuple[Optional[tuple[str, str, int]], Optional[tuple[str, str, int]]]] = {}
+    has_any_links = False
+
+    for row in initial_rows:
+        row_id = row["id"]
+        if row_id in target_refs:
+            continue
+        active_target_ids.append(row_id)
+        self_key = (category, row_id)
+        pred_ref = _parse_supersession_link_ref(
+            row,
+            "supersedes_category",
+            "supersedes_id",
+            category,
+            self_key,
+        )
+        succ_ref = _parse_supersession_link_ref(
+            row,
+            "superseded_by_category",
+            "superseded_by_id",
+            category,
+            self_key,
+        )
+        target_refs[row_id] = (pred_ref, succ_ref)
+        if pred_ref is not None or succ_ref is not None:
+            has_any_links = True
+
+    if not active_target_ids:
+        return [], []
+
+    touched_categories: list[str] = []
+
+    if has_any_links:
+        neighbor_exists: dict[tuple[str, int], bool] = {}
+        neighbor_rows: dict[tuple[str, int], dict[str, Any]] = {}
+        neighbor_tables: dict[tuple[str, int], str] = {}
+        neighbor_cols_map: dict[str, set[str]] = {table_name: cols}
+        locked_target_rows: dict[int, dict[str, Any]] = {}
+        locked_consistent = False
+
+        for _ in range(DELETE_LINK_LOCK_MAX_ATTEMPTS):
+            # Release the initial (or stale) target locks before acquiring
+            # multi-row locks in canonical (table_name, row_id) order.
+            conn.rollback()
+            table_exists_cache: dict[str, bool] = {table_name: True}
+            neighbor_exists = {}
+            neighbor_rows = {}
+            neighbor_tables = {}
+            neighbor_cols_map = {table_name: cols}
+            locked_target_rows = {}
+
+            active_target_key_set = {(table_name, row_id) for row_id in active_target_ids}
+            lock_targets: dict[tuple[str, int], str] = {
+                (table_name, row_id): category for row_id in active_target_ids
+            }
+            for row_id in active_target_ids:
+                pred_ref, succ_ref = target_refs[row_id]
+                for ref in (pred_ref, succ_ref):
+                    if ref is not None:
+                        lock_targets.setdefault((ref[1], ref[2]), ref[0])
+            ordered_targets = sorted(lock_targets.items(), key=lambda item: item[0])
+            attempted_lock_keys = set(lock_targets.keys())
+
+            for (row_table, row_id), row_cat in ordered_targets:
+                if (row_table, row_id) in active_target_key_set:
+                    cur.execute(
+                        f"SELECT {', '.join(link_cols)} FROM {table_name} WHERE id = %s FOR UPDATE",
+                        (row_id,),
+                    )
+                    locked_row = cur.fetchone()
+                    if not locked_row:
+                        if require_existing:
+                            raise HTTPException(status_code=404, detail="Memory not found")
+                        continue
+                    locked_target_rows[row_id] = locked_row
+                    continue
+
+                if row_table not in table_exists_cache:
+                    cur.execute("SELECT to_regclass(%s)", (row_table,))
+                    n_reg = cur.fetchone()
+                    table_exists_cache[row_table] = bool(n_reg and n_reg["to_regclass"])
+                if not table_exists_cache[row_table]:
+                    neighbor_exists[(row_cat, row_id)] = False
+                    continue
+                if row_table not in neighbor_cols_map:
+                    neighbor_cols_map[row_table] = existing_columns(cur, row_table)
+                back_cols = [
+                    col
+                    for col in (
+                        "supersedes_category",
+                        "supersedes_id",
+                        "superseded_by_category",
+                        "superseded_by_id",
+                        "lifecycle_status",
+                    )
+                    if col in neighbor_cols_map[row_table]
+                ]
+                cur.execute(
+                    f"SELECT {', '.join(['id', *back_cols])} FROM {row_table} WHERE id = %s FOR UPDATE",
+                    (row_id,),
+                )
+                neighbor_row = cur.fetchone()
+                if neighbor_row is not None:
+                    neighbor_exists[(row_cat, row_id)] = True
+                    neighbor_rows[(row_cat, row_id)] = neighbor_row
+                    neighbor_tables[(row_cat, row_id)] = row_table
+                else:
+                    neighbor_exists[(row_cat, row_id)] = False
+
+            surviving_target_ids = [row_id for row_id in active_target_ids if row_id in locked_target_rows]
+            active_target_ids = surviving_target_ids
+            if not active_target_ids:
+                return [], []
+
+            required_keys: set[tuple[str, int]] = set()
+            next_target_refs: dict[
+                int,
+                tuple[Optional[tuple[str, str, int]], Optional[tuple[str, str, int]]],
+            ] = {}
+            for row_id in active_target_ids:
+                self_key = (category, row_id)
+                locked_row = locked_target_rows[row_id]
+                current_pred_ref = _parse_supersession_link_ref(
+                    locked_row,
+                    "supersedes_category",
+                    "supersedes_id",
+                    category,
+                    self_key,
+                )
+                current_succ_ref = _parse_supersession_link_ref(
+                    locked_row,
+                    "superseded_by_category",
+                    "superseded_by_id",
+                    category,
+                    self_key,
+                )
+                next_target_refs[row_id] = (current_pred_ref, current_succ_ref)
+                for ref in (current_pred_ref, current_succ_ref):
+                    if ref is not None:
+                        required_keys.add((ref[1], ref[2]))
+
+            target_refs = next_target_refs
+            if required_keys.issubset(attempted_lock_keys):
+                locked_consistent = True
+                break
+
+        if not locked_consistent:
+            raise RuntimeError(
+                "Concurrent supersession link updates prevented delete lock acquisition"
+            )
+
+        surviving_target_keys = {(category, row_id) for row_id in active_target_ids}
+        all_rows: dict[tuple[str, int], dict[str, Any]] = {
+            (category, row_id): dict(locked_target_rows[row_id])
+            for row_id in active_target_ids
+        }
+        for n_key, n_row in neighbor_rows.items():
+            if n_key not in all_rows:
+                all_rows[n_key] = dict(n_row)
+
+        dirty_updates: dict[tuple[str, int], dict[str, Any]] = {}
+
+        def _points_back(
+            ref: tuple[str, str, int],
+            category_key: str,
+            id_key: str,
+            expected_key: tuple[str, int],
+        ) -> bool:
+            ref_key = (ref[0], ref[2])
+            ref_row = all_rows.get(ref_key)
+            if ref_row is None:
+                return False
+            back = _parse_supersession_link_ref(ref_row, category_key, id_key, ref[0], ref_key)
+            return back is not None and (back[0], back[2]) == expected_key
+
+        def _record_row_updates(row_key: tuple[str, int], updates: dict[str, Any]) -> None:
+            all_rows[row_key].update(updates)
+            if row_key not in surviving_target_keys:
+                dirty_updates.setdefault(row_key, {}).update(updates)
+
+        for row_id in active_target_ids:
+            self_key = (category, row_id)
+            target_state = all_rows.get(self_key)
+            if target_state is None:
+                continue
+
+            pred_ref = _parse_supersession_link_ref(
+                target_state,
+                "supersedes_category",
+                "supersedes_id",
+                category,
+                self_key,
+            )
+            succ_ref = _parse_supersession_link_ref(
+                target_state,
+                "superseded_by_category",
+                "superseded_by_id",
+                category,
+                self_key,
+            )
+
+            pred = pred_ref if pred_ref is not None and (pred_ref[0], pred_ref[2]) in all_rows else None
+            succ = succ_ref if succ_ref is not None and (succ_ref[0], succ_ref[2]) in all_rows else None
+
+            # Only rewrite a neighbour pointer that names the deleted record. A stray
+            # one-sided link on the target must not erase the neighbour's real link.
+            if pred is not None and _points_back(pred, "superseded_by_category", "superseded_by_id", self_key):
+                pred_cat, pred_table, pred_id = pred
+                pred_key = (pred_cat, pred_id)
+                pred_cols = neighbor_cols_map.get(pred_table, set())
+                new_forward = succ if (succ is not None and (succ[0], succ[2]) != pred_key) else None
+                if (
+                    new_forward is not None
+                    and new_forward[0] != pred_cat
+                    and "superseded_by_category" not in pred_cols
+                ):
+                    new_forward = None
+                pred_updates: dict[str, Any] = {}
+                if "superseded_by_id" in pred_cols:
+                    pred_updates["superseded_by_id"] = str(new_forward[2]) if new_forward is not None else None
+                if "superseded_by_category" in pred_cols:
+                    pred_updates["superseded_by_category"] = new_forward[0] if new_forward is not None else None
+                if (
+                    new_forward is None
+                    and pred_key not in surviving_target_keys
+                    and "lifecycle_status" in pred_cols
+                    and normalize_lifecycle_status_write_value(
+                        all_rows[pred_key].get("lifecycle_status")
+                    )
+                    == "superseded"
+                ):
+                    pred_updates["lifecycle_status"] = "archived"
+                if pred_updates:
+                    _record_row_updates(pred_key, pred_updates)
+
+            if succ is not None and _points_back(succ, "supersedes_category", "supersedes_id", self_key):
+                succ_cat, succ_table, succ_id = succ
+                succ_key = (succ_cat, succ_id)
+                succ_cols = neighbor_cols_map.get(succ_table, set())
+                new_backward = pred if (pred is not None and (pred[0], pred[2]) != succ_key) else None
+                if (
+                    new_backward is not None
+                    and new_backward[0] != succ_cat
+                    and "supersedes_category" not in succ_cols
+                ):
+                    new_backward = None
+                succ_updates: dict[str, Any] = {}
+                if "supersedes_id" in succ_cols:
+                    succ_updates["supersedes_id"] = str(new_backward[2]) if new_backward is not None else None
+                if "supersedes_category" in succ_cols:
+                    succ_updates["supersedes_category"] = new_backward[0] if new_backward is not None else None
+                if succ_updates:
+                    _record_row_updates(succ_key, succ_updates)
+
+            all_rows.pop(self_key, None)
+
+        touched_categories.append(category)
+        for (n_cat, n_id), updates in dirty_updates.items():
+            n_table = neighbor_tables.get((n_cat, n_id)) or table_for(n_cat)
+            set_clauses = [f"{col} = %s" for col in updates]
+            set_vals = [*updates.values(), n_id]
+            cur.execute(
+                f"UPDATE {n_table} SET {', '.join(set_clauses)} WHERE id = %s",
+                set_vals,
+            )
+            if n_cat not in touched_categories:
+                touched_categories.append(n_cat)
+
+    deleted_ids: list[int] = []
+    for row_id in active_target_ids:
+        cur.execute(f"DELETE FROM {table_name} WHERE id = %s", (row_id,))
+        if cur.rowcount == 0:
+            if require_existing:
+                raise HTTPException(status_code=404, detail="Memory not found")
+            continue
+        deleted_ids.append(row_id)
+
+    if deleted_ids and category not in touched_categories:
+        touched_categories.insert(0, category)
+    if not deleted_ids and not has_any_links:
+        touched_categories = []
+
+    return deleted_ids, touched_categories
 
 
 @app.post("/delete")
@@ -6642,16 +6957,7 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                     raise HTTPException(status_code=404, detail="Memory not found")
 
                 cols = existing_columns(cur, table_name)
-                link_cols = [
-                    col
-                    for col in (
-                        "supersedes_category",
-                        "supersedes_id",
-                        "superseded_by_category",
-                        "superseded_by_id",
-                    )
-                    if col in cols
-                ]
+                link_cols = _supersession_link_columns(cols)
 
                 if link_cols:
                     cur.execute(
@@ -6661,205 +6967,22 @@ def delete_item(data: MemoryDelete, token: str = Depends(verify_token)):
                     target_row = cur.fetchone()
                     if not target_row:
                         raise HTTPException(status_code=404, detail="Memory not found")
-
-                    self_key = (data.category, memory_id)
-                    target_lock_key = (table_name, memory_id)
-                    pred_ref = _parse_supersession_link_ref(
-                        target_row,
-                        "supersedes_category",
-                        "supersedes_id",
+                    target_row_with_id = dict(target_row)
+                    target_row_with_id["id"] = memory_id
+                    _, touched_categories = _delete_rows_with_supersession_repair(
+                        conn,
+                        cur,
                         data.category,
-                        self_key,
+                        table_name,
+                        cols,
+                        link_cols,
+                        [target_row_with_id],
+                        require_existing=True,
                     )
-                    succ_ref = _parse_supersession_link_ref(
-                        target_row,
-                        "superseded_by_category",
-                        "superseded_by_id",
-                        data.category,
-                        self_key,
-                    )
-
-                    if pred_ref is not None or succ_ref is not None:
-                        neighbor_exists: dict[tuple[str, int], bool] = {}
-                        neighbor_rows: dict[tuple[str, int], dict] = {}
-                        neighbor_cols_map: dict[str, set[str]] = {table_name: cols}
-                        locked_consistent = False
-
-                        for _ in range(DELETE_LINK_LOCK_MAX_ATTEMPTS):
-                            # Release the initial (or stale) target lock before acquiring
-                            # multi-row locks in canonical (table_name, row_id) order.
-                            conn.rollback()
-                            table_exists_cache: dict[str, bool] = {table_name: True}
-                            neighbor_exists = {}
-                            neighbor_rows = {}
-                            neighbor_cols_map = {table_name: cols}
-
-                            lock_targets: dict[tuple[str, int], str] = {target_lock_key: data.category}
-                            for ref in (pred_ref, succ_ref):
-                                if ref is not None:
-                                    lock_targets.setdefault((ref[1], ref[2]), ref[0])
-                            ordered_targets = sorted(lock_targets.items(), key=lambda item: item[0])
-                            attempted_lock_keys = set(lock_targets.keys())
-
-                            locked_target_row = None
-                            for (row_table, row_id), row_cat in ordered_targets:
-                                if (row_table, row_id) == target_lock_key:
-                                    cur.execute(
-                                        f"SELECT {', '.join(link_cols)} FROM {table_name} WHERE id = %s FOR UPDATE",
-                                        (memory_id,),
-                                    )
-                                    locked_target_row = cur.fetchone()
-                                    if not locked_target_row:
-                                        raise HTTPException(status_code=404, detail="Memory not found")
-                                    continue
-
-                                if row_table not in table_exists_cache:
-                                    cur.execute("SELECT to_regclass(%s)", (row_table,))
-                                    n_reg = cur.fetchone()
-                                    table_exists_cache[row_table] = bool(n_reg and n_reg["to_regclass"])
-                                if not table_exists_cache[row_table]:
-                                    neighbor_exists[(row_cat, row_id)] = False
-                                    continue
-                                if row_table not in neighbor_cols_map:
-                                    neighbor_cols_map[row_table] = existing_columns(cur, row_table)
-                                back_cols = [
-                                    col
-                                    for col in (
-                                        "supersedes_category",
-                                        "supersedes_id",
-                                        "superseded_by_category",
-                                        "superseded_by_id",
-                                        "lifecycle_status",
-                                    )
-                                    if col in neighbor_cols_map[row_table]
-                                ]
-                                cur.execute(
-                                    f"SELECT {', '.join(['id', *back_cols])} FROM {row_table} WHERE id = %s FOR UPDATE",
-                                    (row_id,),
-                                )
-                                neighbor_row = cur.fetchone()
-                                if neighbor_row is not None:
-                                    neighbor_exists[(row_cat, row_id)] = True
-                                    neighbor_rows[(row_cat, row_id)] = neighbor_row
-                                else:
-                                    neighbor_exists[(row_cat, row_id)] = False
-
-                            current_pred_ref = _parse_supersession_link_ref(
-                                locked_target_row,
-                                "supersedes_category",
-                                "supersedes_id",
-                                data.category,
-                                self_key,
-                            )
-                            current_succ_ref = _parse_supersession_link_ref(
-                                locked_target_row,
-                                "superseded_by_category",
-                                "superseded_by_id",
-                                data.category,
-                                self_key,
-                            )
-                            required_keys = {
-                                (ref[1], ref[2])
-                                for ref in (current_pred_ref, current_succ_ref)
-                                if ref is not None
-                            }
-                            pred_ref = current_pred_ref
-                            succ_ref = current_succ_ref
-                            if required_keys.issubset(attempted_lock_keys):
-                                locked_consistent = True
-                                break
-
-                        if not locked_consistent:
-                            raise RuntimeError(
-                                "Concurrent supersession link updates prevented delete lock acquisition"
-                            )
-
-                        pred = (
-                            pred_ref
-                            if pred_ref is not None and neighbor_exists.get((pred_ref[0], pred_ref[2]), False)
-                            else None
-                        )
-                        succ = (
-                            succ_ref
-                            if succ_ref is not None and neighbor_exists.get((succ_ref[0], succ_ref[2]), False)
-                            else None
-                        )
-
-                        # Only rewrite a neighbour pointer that names the deleted record. A stray
-                        # one-sided link on the target must not erase the neighbour's real link.
-                        def points_back(ref: tuple[str, str, int], category_key: str, id_key: str) -> bool:
-                            back = _parse_supersession_link_ref(
-                                neighbor_rows[(ref[0], ref[2])], category_key, id_key, ref[0], (ref[0], ref[2])
-                            )
-                            return back is not None and (back[0], back[2]) == self_key
-
-                        if pred is not None and points_back(pred, "superseded_by_category", "superseded_by_id"):
-                            pred_cat, pred_table, pred_id = pred
-                            pred_cols = neighbor_cols_map.get(pred_table, set())
-                            new_forward = succ if (succ is not None and (succ[0], succ[2]) != (pred_cat, pred_id)) else None
-                            if (
-                                new_forward is not None
-                                and new_forward[0] != pred_cat
-                                and "superseded_by_category" not in pred_cols
-                            ):
-                                new_forward = None
-                            pred_sets: list[str] = []
-                            pred_vals: list[Any] = []
-                            if "superseded_by_id" in pred_cols:
-                                pred_sets.append("superseded_by_id = %s")
-                                pred_vals.append(str(new_forward[2]) if new_forward is not None else None)
-                            if "superseded_by_category" in pred_cols:
-                                pred_sets.append("superseded_by_category = %s")
-                                pred_vals.append(new_forward[0] if new_forward is not None else None)
-                            if (
-                                new_forward is None
-                                and "lifecycle_status" in pred_cols
-                                and normalize_lifecycle_status_write_value(
-                                    neighbor_rows[(pred_cat, pred_id)].get("lifecycle_status")
-                                )
-                                == "superseded"
-                            ):
-                                pred_sets.append("lifecycle_status = %s")
-                                pred_vals.append("archived")
-                            if pred_sets:
-                                pred_vals.append(pred_id)
-                                cur.execute(
-                                    f"UPDATE {pred_table} SET {', '.join(pred_sets)} WHERE id = %s",
-                                    pred_vals,
-                                )
-                                if pred_cat not in touched_categories:
-                                    touched_categories.append(pred_cat)
-
-                        if succ is not None and points_back(succ, "supersedes_category", "supersedes_id"):
-                            succ_cat, succ_table, succ_id = succ
-                            succ_cols = neighbor_cols_map.get(succ_table, set())
-                            new_backward = pred if (pred is not None and (pred[0], pred[2]) != (succ_cat, succ_id)) else None
-                            if (
-                                new_backward is not None
-                                and new_backward[0] != succ_cat
-                                and "supersedes_category" not in succ_cols
-                            ):
-                                new_backward = None
-                            succ_sets: list[str] = []
-                            succ_vals: list[Any] = []
-                            if "supersedes_id" in succ_cols:
-                                succ_sets.append("supersedes_id = %s")
-                                succ_vals.append(str(new_backward[2]) if new_backward is not None else None)
-                            if "supersedes_category" in succ_cols:
-                                succ_sets.append("supersedes_category = %s")
-                                succ_vals.append(new_backward[0] if new_backward is not None else None)
-                            if succ_sets:
-                                succ_vals.append(succ_id)
-                                cur.execute(
-                                    f"UPDATE {succ_table} SET {', '.join(succ_sets)} WHERE id = %s",
-                                    succ_vals,
-                                )
-                                if succ_cat not in touched_categories:
-                                    touched_categories.append(succ_cat)
-
-                cur.execute(f"DELETE FROM {table_name} WHERE id = %s", (memory_id,))
-                if cur.rowcount == 0:
-                    raise HTTPException(status_code=404, detail="Memory not found")
+                else:
+                    cur.execute(f"DELETE FROM {table_name} WHERE id = %s", (memory_id,))
+                    if cur.rowcount == 0:
+                        raise HTTPException(status_code=404, detail="Memory not found")
             conn.commit()
         invalidate_search_cache(touched_categories)
         return {"success": True}
@@ -6893,6 +7016,7 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
             raise HTTPException(status_code=422, detail="Need message_id or folder+uid or at least two fallback fields")
 
         table_name = table_for("emails")
+        touched_categories: list[str] = []
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 existing_cols = _mail_columns(cur, table_name)
@@ -6933,16 +7057,54 @@ def delete_email(data: EmailDelete, token: str = Depends(verify_token)):
                 if not exact_attempts and fallback_attempt is None:
                     return {"success": True, "deleted_count": 0, "deleted_ids": []}
 
+                link_cols = _supersession_link_columns(existing_cols)
                 deleted_ids: list[int] = []
-                for where_sql, values in exact_attempts:
-                    cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
-                    deleted_ids.extend(row["id"] for row in cur.fetchall())
-                if not deleted_ids and fallback_attempt is not None:
-                    where_sql, values = fallback_attempt
-                    cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
-                    deleted_ids.extend(row["id"] for row in cur.fetchall())
+                if link_cols:
+                    select_cols = ", ".join(["id", *link_cols])
+                    matched_rows_by_id: dict[int, dict[str, Any]] = {}
+                    matched_order: list[int] = []
+
+                    def _collect_matches(where_sql: str, values: list[Any]) -> None:
+                        cur.execute(
+                            f"SELECT {select_cols} FROM {table_name} WHERE {where_sql} FOR UPDATE",
+                            values,
+                        )
+                        for row in cur.fetchall():
+                            row_id = row["id"]
+                            if row_id not in matched_rows_by_id:
+                                matched_rows_by_id[row_id] = row
+                                matched_order.append(row_id)
+
+                    for where_sql, values in exact_attempts:
+                        _collect_matches(where_sql, values)
+                    if not matched_order and fallback_attempt is not None:
+                        where_sql, values = fallback_attempt
+                        _collect_matches(where_sql, values)
+
+                    if matched_order:
+                        deleted_ids, touched_categories = _delete_rows_with_supersession_repair(
+                            conn,
+                            cur,
+                            "emails",
+                            table_name,
+                            existing_cols,
+                            link_cols,
+                            [matched_rows_by_id[row_id] for row_id in matched_order],
+                            require_existing=False,
+                        )
+                else:
+                    for where_sql, values in exact_attempts:
+                        cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
+                        deleted_ids.extend(row["id"] for row in cur.fetchall())
+                    if not deleted_ids and fallback_attempt is not None:
+                        where_sql, values = fallback_attempt
+                        cur.execute(f"DELETE FROM {table_name} WHERE {where_sql} RETURNING id", values)
+                        deleted_ids.extend(row["id"] for row in cur.fetchall())
+                    if deleted_ids:
+                        touched_categories = ["emails"]
             conn.commit()
-        invalidate_search_cache("emails")
+        if deleted_ids:
+            invalidate_search_cache(touched_categories)
         return {"success": True, "deleted_count": len(deleted_ids), "deleted_ids": deleted_ids}
     except HTTPException:
         raise

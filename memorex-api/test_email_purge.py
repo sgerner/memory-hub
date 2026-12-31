@@ -621,5 +621,204 @@ class PurgeTests(unittest.TestCase):
             with api.schema_cache_lock:
                 api.schema_cache.clear()
 
+    def test_delete_email_with_supersession_columns_deduplicates_exact_matches_and_skips_fallback(self):
+        rows = [
+            dict(
+                id=1,
+                account="mine",
+                folder="Spam",
+                uid="42",
+                uidvalidity="12",
+                message_id="<dup@example.com>",
+                subject="Offer",
+                sender="spam@example.com",
+                receiver="me@example.com",
+                date="2026-03-01",
+                supersedes_category=None,
+                supersedes_id=None,
+                superseded_by_category=None,
+                superseded_by_id=None,
+            ),
+            dict(
+                id=2,
+                account="mine",
+                folder="INBOX",
+                uid="99",
+                uidvalidity="12",
+                message_id=None,
+                subject="Offer",
+                sender="spam@example.com",
+                receiver="me@example.com",
+                date="2026-03-01",
+                supersedes_category=None,
+                supersedes_id=None,
+                superseded_by_category=None,
+                superseded_by_id=None,
+            ),
+        ]
+        executed_sql = []
+        cursor = MagicMock()
+
+        def execute(sql, values=None):
+            if "to_regclass" in sql:
+                cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
+                return
+            executed_sql.append((sql, list(values or [])))
+            if sql.startswith("SELECT ") and sql.endswith(" FOR UPDATE"):
+                if "message_id" in sql or "uidvalidity" in sql:
+                    cursor.fetchall.return_value = [dict(rows[0])]
+                else:
+                    cursor.fetchall.return_value = [dict(rows[1])]
+            elif sql.startswith("DELETE FROM memory_emails WHERE id = %s"):
+                target_id = values[0]
+                before = len(rows)
+                rows[:] = [r for r in rows if r["id"] != target_id]
+                cursor.rowcount = before - len(rows)
+
+        cursor.execute.side_effect = execute
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        cols = set(rows[0].keys())
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", return_value=cols), \
+             patch.object(api, "invalidate_search_cache") as inv:
+            db.return_value.__enter__.return_value = conn
+            result = api.delete_email(
+                api.EmailDelete(
+                    account="mine",
+                    message_id="<dup@example.com>",
+                    folder="Spam",
+                    uid="42",
+                    uidvalidity="12",
+                    subject="Offer",
+                    sender="spam@example.com",
+                    receiver="me@example.com",
+                    date="2026-03-01",
+                )
+            )
+
+        self.assertEqual(result, {"success": True, "deleted_count": 1, "deleted_ids": [1]})
+        self.assertEqual([r["id"] for r in rows], [2])
+        self.assertTrue(all("subject = %s" not in sql for sql, _ in executed_sql))
+        delete_stmts = [sql for sql, _ in executed_sql if sql.startswith("DELETE FROM ")]
+        self.assertEqual(len(delete_stmts), 1)
+        inv.assert_called_once_with(["emails"])
+
+    def test_delete_email_with_supersession_columns_demotes_cross_category_predecessor_and_invalidates_both(self):
+        tables = {
+            "memory_agent": {
+                1: {
+                    "id": 1,
+                    "lifecycle_status": "superseded",
+                    "supersedes_category": None,
+                    "supersedes_id": None,
+                    "superseded_by_category": "emails",
+                    "superseded_by_id": "2",
+                }
+            },
+            "memory_emails": {
+                2: {
+                    "id": 2,
+                    "account": "mine",
+                    "message_id": "<head@example.com>",
+                    "lifecycle_status": "active",
+                    "supersedes_category": "agent",
+                    "supersedes_id": "1",
+                    "superseded_by_category": None,
+                    "superseded_by_id": None,
+                }
+            },
+        }
+        cursor = MagicMock()
+
+        def execute(sql, values=None):
+            vals = list(values or [])
+            if "to_regclass" in sql:
+                tname = vals[0]
+                cursor.fetchone.return_value = {"to_regclass": tname if tname in tables else None}
+                return
+            if sql.startswith("SELECT ") and " FROM memory_emails WHERE account = %s" in sql:
+                cursor.fetchall.return_value = [dict(tables["memory_emails"][2])] if 2 in tables["memory_emails"] else []
+                return
+            if sql.startswith("SELECT ") and " WHERE id = %s FOR UPDATE" in sql:
+                tname = sql.split(" FROM ", 1)[1].split(" WHERE ", 1)[0].strip()
+                row = tables.get(tname, {}).get(vals[0])
+                cursor.fetchone.return_value = dict(row) if row is not None else None
+                return
+            if sql.startswith("UPDATE "):
+                tname = sql.split()[1]
+                set_part = sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
+                set_cols = [c.split(" = ")[0].strip() for c in set_part.split(",")]
+                row = tables[tname][vals[-1]]
+                for col, val in zip(set_cols, vals[:-1]):
+                    row[col] = val
+                cursor.rowcount = 1
+                return
+            if sql.startswith("DELETE FROM "):
+                tname = sql.split()[2]
+                removed = tables[tname].pop(vals[0], None)
+                cursor.rowcount = 1 if removed is not None else 0
+                return
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+        cursor.execute.side_effect = execute
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+
+        def fake_existing_columns(_cur, table_name):
+            if table_name == "memory_emails":
+                return {
+                    "id",
+                    "account",
+                    "message_id",
+                    "lifecycle_status",
+                    "supersedes_category",
+                    "supersedes_id",
+                    "superseded_by_category",
+                    "superseded_by_id",
+                }
+            return {
+                "id",
+                "lifecycle_status",
+                "supersedes_category",
+                "supersedes_id",
+                "superseded_by_category",
+                "superseded_by_id",
+            }
+
+        with patch.object(api, "get_db_connection") as db, \
+             patch.object(api, "existing_columns", side_effect=fake_existing_columns), \
+             patch.object(api, "invalidate_search_cache") as inv:
+            db.return_value.__enter__.return_value = conn
+            result = api.delete_email(api.EmailDelete(account="mine", message_id="<head@example.com>"))
+
+        self.assertEqual(result, {"success": True, "deleted_count": 1, "deleted_ids": [2]})
+        self.assertNotIn(2, tables["memory_emails"])
+        pred = tables["memory_agent"][1]
+        self.assertIsNone(pred["superseded_by_id"])
+        self.assertIsNone(pred["superseded_by_category"])
+        self.assertEqual(pred["lifecycle_status"], "archived")
+        inv.assert_called_once()
+        self.assertEqual(set(inv.call_args.args[0]), {"emails", "agent"})
+
+    def test_delete_email_zero_matches_skips_cache_invalidation(self):
+        for label, cols in (
+            ("without_link_cols", {"account", "message_id"}),
+            ("with_link_cols", {"account", "message_id", "supersedes_id", "superseded_by_id"}),
+        ):
+            with self.subTest(schema=label):
+                cursor = MagicMock()
+                cursor.fetchone.return_value = {"to_regclass": "memory_emails"}
+                cursor.fetchall.return_value = []
+                conn = MagicMock()
+                conn.cursor.return_value.__enter__.return_value = cursor
+                with patch.object(api, "get_db_connection") as db, \
+                     patch.object(api, "existing_columns", return_value=cols), \
+                     patch.object(api, "invalidate_search_cache") as inv:
+                    db.return_value.__enter__.return_value = conn
+                    result = api.delete_email(api.EmailDelete(account="mine", message_id="<missing@example.com>"))
+                self.assertEqual(result, {"success": True, "deleted_count": 0, "deleted_ids": []})
+                inv.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
