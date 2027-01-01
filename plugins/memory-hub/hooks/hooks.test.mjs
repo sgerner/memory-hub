@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -91,6 +92,10 @@ function runHook(harness, script, event, input, extraEnv = {}, args = []) {
     });
     child.stdin.end(JSON.stringify(input));
   });
+}
+
+function seenKey({ category, id = '', summary }) {
+  return createHash('sha256').update(`${category}\0${id}\0${summary}`).digest('hex');
 }
 
 async function writeTranscript(file, rows) {
@@ -2152,14 +2157,15 @@ test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and A
       results: [{ category: 'agent', id: 301, summary: 'Prior architecture decision for hook ledgers.' }],
     };
     const harness = await makeHarness(t, () => payload);
+    const key = seenKey(payload.results[0]);
 
-    // Pre-seed old (but still valid) timestamp 2 hours ago to verify refresh on history prompt.
-    const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+    // Pre-seed old (but still valid) timestamp 30 minutes ago to verify refresh on history prompt.
+    const halfHourAgo = Date.now() - 30 * 60 * 1000;
     const codexSeenPath = path.join(harness.pluginData, 'seen', 'sess-history.json');
     await mkdir(path.dirname(codexSeenPath), { recursive: true });
     await writeFile(
       codexSeenPath,
-      JSON.stringify({ version: 1, entries: { 'agent:301': twoHoursAgo } }),
+      JSON.stringify({ version: 1, entries: { [key]: halfHourAgo } }),
       'utf8'
     );
 
@@ -2172,13 +2178,13 @@ test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and A
     });
     assert.match(codexRes.output.hookSpecificOutput.additionalContext, /Prior architecture decision/);
     const updatedCodexLedger = JSON.parse(fs.readFileSync(codexSeenPath, 'utf8'));
-    assert.ok(updatedCodexLedger.entries['agent:301'] > twoHoursAgo);
+    assert.ok(updatedCodexLedger.entries[key] > halfHourAgo);
 
     const agSeenPath = path.join(harness.stateDir, 'seen', 'conv-history.json');
     await mkdir(path.dirname(agSeenPath), { recursive: true });
     await writeFile(
       agSeenPath,
-      JSON.stringify({ version: 1, entries: { 'agent:301': twoHoursAgo } }),
+      JSON.stringify({ version: 1, entries: { [key]: halfHourAgo } }),
       'utf8'
     );
     const transcriptPath = path.join(harness.root, 'history.jsonl');
@@ -2198,7 +2204,7 @@ test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and A
     assert.equal(agRes.output.injectSteps.length, 1);
     assert.match(agRes.output.injectSteps[0].ephemeralMessage, /Prior architecture decision/);
     const updatedAgLedger = JSON.parse(fs.readFileSync(agSeenPath, 'utf8'));
-    assert.ok(updatedAgLedger.entries['agent:301'] > twoHoursAgo);
+    assert.ok(updatedAgLedger.entries[key] > halfHourAgo);
   });
 
   await t.test('MEMORY_HUB_HOOK_DEDUP opt-out and missing session/conversation IDs skip ledger safely', async (t) => {
@@ -2282,16 +2288,17 @@ test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and A
     assert.equal(fs.existsSync(path.join(harness.stateDir, 'seen')), false);
   });
 
-  await t.test('enforces 24-hour TTL, 200-entry cap, 0o600 permissions, and corrupt JSON recovery in both hooks', async (t) => {
+  await t.test('enforces 1-hour TTL, 200-entry cap, 0o600 permissions, and corrupt JSON recovery in both hooks', async (t) => {
     const harness = await makeHarness(t, () => ({
       results: [{ category: 'code', id: 501, summary: 'Expired or recovered memory hit.' }],
     }));
 
     const now = Date.now();
-    const expiredTs = now - 24 * 60 * 60 * 1000 - 60_000;
+    const expiredTs = now - 60 * 60 * 1000 - 60_000;
+    const key = seenKey({ category: 'code', id: 501, summary: 'Expired or recovered memory hit.' });
 
-    // 1. Expired entry (>24h) is re-injected and entry cap (200) prunes oldest entries.
-    const capEntries = { 'code:501': expiredTs };
+    // 1. Expired entry (>1h) is re-injected and entry cap (200) prunes oldest entries.
+    const capEntries = { [key]: expiredTs };
     for (let i = 1; i <= 205; i += 1) {
       capEntries[`code:${1000 + i}`] = now - (210 - i) * 1000;
     }
@@ -2312,7 +2319,7 @@ test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and A
     const codexCapLedger = JSON.parse(fs.readFileSync(codexCapPath, 'utf8'));
     const codexKeys = Object.keys(codexCapLedger.entries);
     assert.equal(codexKeys.length, 200);
-    assert.ok(codexCapLedger.entries['code:501'] >= now);
+    assert.ok(codexCapLedger.entries[key] >= now);
     // Oldest entries (code:1001..code:1006) should have been pruned.
     assert.equal(Object.hasOwn(codexCapLedger.entries, 'code:1001'), false);
     assert.equal(Object.hasOwn(codexCapLedger.entries, 'code:1205'), true);
@@ -2339,7 +2346,7 @@ test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and A
     assert.equal(fs.statSync(agCapPath).mode & 0o777, 0o600);
     const agCapLedger = JSON.parse(fs.readFileSync(agCapPath, 'utf8'));
     assert.equal(Object.keys(agCapLedger.entries).length, 200);
-    assert.ok(agCapLedger.entries['code:501'] >= now);
+    assert.ok(agCapLedger.entries[key] >= now);
     assert.equal(Object.hasOwn(agCapLedger.entries, 'code:1001'), false);
     assert.equal(Object.hasOwn(agCapLedger.entries, 'code:1205'), true);
 
@@ -2355,7 +2362,7 @@ test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and A
     });
     assert.match(codexCorruptRes.output.hookSpecificOutput.additionalContext, /Expired or recovered memory hit/);
     const recoveredCodex = JSON.parse(fs.readFileSync(codexCorruptPath, 'utf8'));
-    assert.equal(Object.hasOwn(recoveredCodex.entries, 'code:501'), true);
+    assert.equal(Object.hasOwn(recoveredCodex.entries, key), true);
     assert.equal(fs.statSync(codexCorruptPath).mode & 0o777, 0o600);
 
     const agCorruptPath = path.join(harness.stateDir, 'seen', 'conv-corrupt.json');
@@ -2377,9 +2384,69 @@ test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and A
     assert.equal(agCorruptRes.output.injectSteps.length, 1);
     assert.match(agCorruptRes.output.injectSteps[0].ephemeralMessage, /Expired or recovered memory hit/);
     const recoveredAg = JSON.parse(fs.readFileSync(agCorruptPath, 'utf8'));
-    assert.equal(Object.hasOwn(recoveredAg.entries, 'code:501'), true);
+    assert.equal(Object.hasOwn(recoveredAg.entries, key), true);
     assert.equal(fs.statSync(agCorruptPath).mode & 0o777, 0o600);
   });
+});
+
+test('seen ledger re-injects edited memories and removes stale files in both hooks', async (t) => {
+  let summary;
+  const harness = await makeHarness(t, () => ({ results: [{ category: 'code', id: 601, summary }] }));
+  const prompt = 'Update the parser implementation in this project module';
+  const transcriptPath = path.join(harness.root, 'edited.jsonl');
+  await writeTranscript(transcriptPath, [
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${prompt}</USER_REQUEST>` },
+  ]);
+  const hooks = [
+    {
+      name: 'Codex',
+      dir: path.join(harness.pluginData, 'seen'),
+      run: async () => (await runHook(harness, codexHook, 'UserPromptSubmit', {
+        hook_event_name: 'UserPromptSubmit', prompt, cwd: harness.root, session_id: 'current',
+      })).output.hookSpecificOutput?.additionalContext || '',
+    },
+    {
+      name: 'Antigravity',
+      dir: path.join(harness.stateDir, 'seen'),
+      run: async () => {
+        // Forget the turn so the same prompt recalls again.
+        await rm(path.join(harness.stateDir, 'turns'), { recursive: true, force: true });
+        const { output } = await runHook(harness, antigravityHook, 'pre-invocation', {
+          conversationId: 'current', transcriptPath, cwd: harness.root,
+        });
+        return output.injectSteps[0]?.ephemeralMessage || '';
+      },
+    },
+  ];
+
+  for (const { name, dir, run } of hooks) {
+    await mkdir(dir, { recursive: true });
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    for (const file of ['stale.json', 'stale.json.1.abc.tmp', 'fresh.json']) {
+      await writeFile(path.join(dir, file), '{}', 'utf8');
+      if (file.startsWith('stale')) await utimes(path.join(dir, file), old, old);
+    }
+
+    summary = 'The parser rejects trailing commas.';
+    assert.match(await run(), /rejects trailing commas/, `${name}: first injection`);
+    assert.equal(await run(), '', `${name}: unchanged memory is suppressed`);
+    summary = 'The parser accepts trailing commas.';
+    assert.match(await run(), /accepts trailing commas/, `${name}: edited memory is injected again`);
+
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['current.json', 'fresh.json'], `${name}: cleanup`);
+  }
+});
+
+test('wordCount keeps the original counts for text without non-ASCII letters in both hooks', async () => {
+  const codexMod = await import('./memory-hub-hook.mjs');
+  const agMod = await import('../../antigravity-memory-hub/hooks/memory-hub-hooks.mjs');
+
+  for (const [name, { wordCount }] of [['Codex', codexMod], ['Antigravity', agMod]]) {
+    assert.equal(wordCount('fix it in app/a.js'), 6, `${name}: file path`);
+    assert.equal(wordCount('run the up-to-date check'), 4, `${name}: hyphenated word`);
+    assert.equal(wordCount('don’t touch app/a.js'), 6, `${name}: curly apostrophe`);
+    assert.equal(wordCount('fix it in app/a.js 🚀'), 6, `${name}: emoji`);
+  }
 });
 
 test('wordCount counts Unicode words accurately across scripts and ignores non-word input in both hooks', async () => {

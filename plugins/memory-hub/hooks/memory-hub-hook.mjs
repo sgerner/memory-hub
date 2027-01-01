@@ -19,7 +19,8 @@ const MAX_RECALL_RESULTS = 3;
 const STRONG_MATCH_SCORE = 0.5;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
 const SEEN_LEDGER_MAX_ENTRIES = 200;
-const SEEN_LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
+// Short, because context compaction can drop injected memories and no hook reports it.
+const SEEN_LEDGER_TTL_MS = 60 * 60 * 1000;
 // The Claude settings entry passes its agent name; Codex passes none.
 const HOOK_AGENT = process.argv[3] === 'claude' ? 'claude' : '';
 const HOOK_SOURCE = `${HOOK_AGENT || 'codex'}-hook`;
@@ -176,17 +177,25 @@ async function saveSeenLedger(pluginData, sessionId, entries, nowMs = Date.now()
       // ignore cleanup errors
     }
   }
+  await removeStaleSeenFiles(path.dirname(filePath), nowMs);
 }
 
+// Best effort: ledgers of finished sessions and orphaned .tmp files.
+async function removeStaleSeenFiles(dir, nowMs) {
+  const names = await fs.promises.readdir(dir).catch(() => []);
+  await Promise.allSettled(names.map(async (name) => {
+    const file = path.join(dir, name);
+    if (nowMs - (await fs.promises.stat(file)).mtimeMs > SEEN_LEDGER_TTL_MS) {
+      await fs.promises.unlink(file);
+    }
+  }));
+}
+
+// Includes the summary so that a memory edited in place is shown again.
 function recallMemoryKey(result) {
-  const category = recallCategory(result) || 'unknown';
-  const rawId = result?.id;
-  if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
-    return `${category}:${String(rawId).trim()}`;
-  }
-  const summary = recallSummaryText(result);
-  const digest = createHash('sha256').update(`${category}\0${summary}`).digest('hex');
-  return `${category}:sha256:${digest}`;
+  return createHash('sha256')
+    .update(`${recallCategory(result)}\0${result?.id ?? ''}\0${recallSummaryText(result)}`)
+    .digest('hex');
 }
 
 async function filterSeenRecallResults(pluginData, sessionId, prompt, results) {
@@ -461,23 +470,14 @@ function normalizeForClassification(value) {
     .trim();
 }
 
-const WORD_SEGMENTER = typeof Intl?.Segmenter === 'function'
-  ? new Intl.Segmenter('und', { granularity: 'word' })
-  : null;
-const FALLBACK_WORD_RE = /\p{Script=Han}|\p{Script=Hiragana}+|\p{Script=Katakana}+|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}])(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}_-])*/gu;
-
 export function wordCount(value) {
   const normalized = normalizeForClassification(value);
-  if (!normalized) return 0;
-  if (WORD_SEGMENTER) {
-    let count = 0;
-    for (const segment of WORD_SEGMENTER.segment(normalized)) {
-      if (segment.isWordLike) count += 1;
-    }
-    return count;
+  // Built at run time: a Node without Intl cannot parse \p{...} and must still load this file.
+  if (new RegExp('(?![a-z])\\p{L}', 'u').test(normalized)) {
+    const segments = new Intl.Segmenter('und', { granularity: 'word' }).segment(normalized);
+    return [...segments].filter((segment) => segment.isWordLike).length;
   }
-  const words = normalized.match(FALLBACK_WORD_RE);
-  return words ? words.length : 0;
+  return normalized.match(/[a-z0-9][a-z0-9_-]*/g)?.length ?? 0;
 }
 
 function isLowInformationPrompt(prompt) {
