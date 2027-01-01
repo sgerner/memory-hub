@@ -1937,3 +1937,168 @@ test('Antigravity deduplicates recall only after recall completes while preservi
     assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 1);
   });
 });
+
+test('wordCount counts Unicode words accurately across scripts and ignores non-word input in both hooks', async () => {
+  const codexMod = await import('./memory-hub-hook.mjs');
+  const agMod = await import('../../antigravity-memory-hub/hooks/memory-hub-hooks.mjs');
+
+  for (const [name, mod] of [['Codex', codexMod], ['Antigravity', agMod]]) {
+    assert.equal(mod.wordCount(''), 0, `${name}: empty`);
+    assert.equal(mod.wordCount(null), 0, `${name}: null`);
+    assert.equal(mod.wordCount(undefined), 0, `${name}: undefined`);
+    assert.equal(mod.wordCount('   \t\n  '), 0, `${name}: whitespace`);
+    assert.equal(mod.wordCount('。！？、…—「」【】.,!?:;'), 0, `${name}: punctuation-only`);
+    assert.equal(mod.wordCount('😀👍🚀✨'), 0, `${name}: emoji-only`);
+
+    // Short 1-2 word acknowledgments stay below recall (6) and assistant save (8) gates
+    assert.equal(mod.wordCount('はい'), 1, `${name}: Japanese short ack`);
+    assert.equal(mod.wordCount('ありがとう'), 1, `${name}: Japanese thanks`);
+    assert.equal(mod.wordCount('好的'), 1, `${name}: Chinese short ack`);
+    assert.equal(mod.wordCount('спасибо'), 1, `${name}: Russian thanks`);
+
+    // Substantive prompts across space-delimited and non-space-delimited scripts
+    assert.ok(mod.wordCount('Explain the project rule for retrieving code-specific decisions.') >= 6, `${name}: English`);
+    assert.ok(mod.wordCount('Explique la décision d’architecture pour résumé café naïve') >= 6, `${name}: Accented Latin`);
+    assert.ok(mod.wordCount('Проверь конфигурацию подключения к базе данных в этом проекте') >= 6, `${name}: Cyrillic`);
+    assert.ok(mod.wordCount('اشرح سبب فشل الاتصال بقاعدة البيانات في هذا المشروع') >= 6, `${name}: Arabic`);
+    assert.ok(mod.wordCount('הסבר את הסיבה לשגיאת החיבור למסד הנתונים בפרויקט') >= 6, `${name}: Hebrew`);
+    assert.ok(mod.wordCount('Εξήγησε γιατί απέτυχε η σύνδεση στη βάση δεδομένων') >= 6, `${name}: Greek`);
+    assert.ok(mod.wordCount('このプロジェクトのデータベース接続エラーの原因を調べてください') >= 6, `${name}: Japanese`);
+    assert.ok(mod.wordCount('请检查这个项目中数据库连接失败的具体原因和解决方案') >= 6, `${name}: Chinese`);
+    assert.ok(mod.wordCount('이 프로젝트의 데이터베이스 연결 오류 원인을 확인해 주세요') >= 6, `${name}: Korean`);
+    assert.ok(mod.wordCount('ช่วยตรวจสอบสาเหตุที่การเชื่อมต่อฐานข้อมูลล้มเหลวในโปรเจกต์นี้') >= 6, `${name}: Thai`);
+  }
+});
+
+test('both hooks recall substantive multilingual prompts, skip short non-ASCII acks, and save durable multilingual turns', async (t) => {
+  const hooks = [
+    { name: 'Codex', script: codexHook },
+    { name: 'Antigravity', script: antigravityHook },
+  ];
+
+  const substantivePrompts = [
+    { id: 'ja', prompt: 'このプロジェクトのデータベース接続エラーの原因を調べてください' },
+    { id: 'zh', prompt: '请检查这个项目中数据库连接失败的具体原因和解决方案' },
+    { id: 'ru', prompt: 'Проверь конфигурацию подключения к базе данных в этом проекте' },
+  ];
+  const shortAcks = ['はい', 'ありがとう', '好的', 'спасибо'];
+  const durableTurns = [
+    {
+      id: 'ja-durable',
+      prompt: 'このプロジェクトの本番デプロイで証明書エラーが出る件の対処手順をまとめてください',
+      outcome: '本番プロキシの証明書が更新されるまでの workaround としてステージングプロキシを経由し、検証設定は有効のまま維持します。',
+    },
+    {
+      id: 'zh-durable',
+      prompt: '请总结这个项目在部署时连接超时问题的排查结论以及后续处理方案',
+      outcome: '该问题的 root cause 是旧代理证书链过期，必须通过预发代理转发流量并保持生产校验开启。',
+    },
+    {
+      id: 'ru-durable',
+      prompt: 'Объясни причину ошибки подключения к базе данных при деплое этого проекта',
+      outcome: 'Временный workaround для этого сбоя заключается в использовании резервного прокси с закреплённой цепочкой сертификатов.',
+    },
+  ];
+
+  for (const hook of hooks) {
+    await t.test(hook.name, async (t) => {
+      const harness = await makeHarness(t, (req) =>
+        req.path === '/v1/recall'
+          ? { results: [{ category: 'agent', id: 701, summary: 'Multilingual recall match.' }] }
+          : { id: 702 },
+      );
+
+      // 1. Substantive Japanese, Chinese, and Russian prompts trigger /v1/recall
+      for (const { id, prompt } of substantivePrompts) {
+        const before = harness.requests.length;
+        if (hook.name === 'Codex') {
+          const { output } = await runHook(harness, hook.script, 'UserPromptSubmit', {
+            hook_event_name: 'UserPromptSubmit',
+            prompt,
+            cwd: harness.root,
+            turn_id: `ml-recall-${id}`,
+          });
+          assert.match(output.hookSpecificOutput?.additionalContext || '', /Multilingual recall match/, `${id}: recall context`);
+        } else {
+          const transcriptPath = path.join(harness.root, `ml-recall-${id}.jsonl`);
+          await writeTranscript(transcriptPath, [
+            { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${prompt}</USER_REQUEST>` },
+          ]);
+          const { output } = await runHook(harness, hook.script, 'pre-invocation', {
+            conversationId: `ml-recall-${id}`,
+            transcriptPath,
+            cwd: harness.root,
+          });
+          assert.equal(output.injectSteps.length, 1, `${id}: injectSteps`);
+          assert.match(output.injectSteps[0].ephemeralMessage, /Multilingual recall match/, `${id}: recall message`);
+        }
+        assert.equal(harness.requests.length, before + 1, `${id}: called /v1/recall`);
+        assert.equal(harness.requests[before].path, '/v1/recall');
+        assert.equal(harness.requests[before].body.min_score, 0.5);
+      }
+
+      // 2. Short 1-2 word non-ASCII acknowledgments still skip /v1/recall
+      const beforeAcks = harness.requests.length;
+      for (let i = 0; i < shortAcks.length; i += 1) {
+        const ack = shortAcks[i];
+        if (hook.name === 'Codex') {
+          const { output } = await runHook(harness, hook.script, 'UserPromptSubmit', {
+            hook_event_name: 'UserPromptSubmit',
+            prompt: ack,
+            cwd: harness.root,
+            turn_id: `ml-ack-${i}`,
+          });
+          assert.equal(output.hookSpecificOutput, undefined, `ack ${ack}: no recall`);
+        } else {
+          const transcriptPath = path.join(harness.root, `ml-ack-${i}.jsonl`);
+          await writeTranscript(transcriptPath, [
+            { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${ack}</USER_REQUEST>` },
+          ]);
+          const { output } = await runHook(harness, hook.script, 'pre-invocation', {
+            conversationId: `ml-ack-${i}`,
+            transcriptPath,
+            cwd: harness.root,
+          });
+          assert.deepEqual(output.injectSteps, [], `ack ${ack}: no recall`);
+        }
+      }
+      assert.equal(harness.requests.length, beforeAcks, 'short non-ASCII acknowledgments must not call /v1/recall');
+
+      // 3. Multilingual turns with durable lesson signals pass durableTurnMemory word-count gates
+      for (const { id, prompt, outcome } of durableTurns) {
+        const beforeMemories = harness.requests.filter((r) => r.path === '/v1/memories').length;
+        if (hook.name === 'Codex') {
+          await runHook(harness, hook.script, 'UserPromptSubmit', {
+            hook_event_name: 'UserPromptSubmit',
+            prompt,
+            cwd: harness.root,
+            turn_id: id,
+          });
+          await runHook(harness, hook.script, 'Stop', {
+            hook_event_name: 'Stop',
+            turn_id: id,
+            last_assistant_message: outcome,
+          });
+        } else {
+          const transcriptPath = path.join(harness.root, `${id}.jsonl`);
+          await writeTranscript(transcriptPath, [
+            { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>${prompt}</USER_REQUEST>` },
+            { source: 'MODEL', type: 'PLANNER_RESPONSE', content: outcome },
+          ]);
+          await runHook(harness, hook.script, 'pre-invocation', {
+            conversationId: id,
+            transcriptPath,
+            cwd: harness.root,
+          });
+          await runHook(harness, hook.script, 'stop', {
+            fullyIdle: true,
+            conversationId: id,
+            transcriptPath,
+          });
+        }
+        const memoryRequests = harness.requests.filter((r) => r.path === '/v1/memories');
+        assert.equal(memoryRequests.length, beforeMemories + 1, `${id}: saved durable multilingual turn`);
+      }
+    });
+  }
+});
