@@ -66,6 +66,7 @@ function runHook(harness, script, event, input, extraEnv = {}, args = []) {
         MEMORY_HUB_PROFILE: '',
         MEMORY_HUB_PROJECT: undefined,
         MEMORY_HUB_HOOK_MODE: undefined,
+        MEMORY_HUB_HOOK_DEDUP: undefined,
         TEST_GIT_ROOT: harness.projectRoot,
         PATH: `${harness.bin}${path.delimiter}${process.env.PATH || ''}`,
         ...extraEnv,
@@ -1935,5 +1936,448 @@ test('Antigravity deduplicates recall only after recall completes while preservi
     });
     assert.deepEqual(second.output, { injectSteps: [] });
     assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, 1);
+  });
+});
+
+test('per-session seen-ID ledger deduplicates across turns in Codex/Claude and Antigravity hooks', async (t) => {
+  const { hookDedupEnabled: codexDedupEnabled } = await import('./memory-hub-hook.mjs');
+  const { hookDedupEnabled: antigravityDedupEnabled } = await import(
+    '../../antigravity-memory-hub/hooks/memory-hub-hooks.mjs'
+  );
+
+  for (const fn of [codexDedupEnabled, antigravityDedupEnabled]) {
+    assert.equal(fn(undefined), true);
+    assert.equal(fn(''), true);
+    assert.equal(fn('1'), true);
+    assert.equal(fn('true'), true);
+    assert.equal(fn('0'), false);
+    assert.equal(fn('false'), false);
+    assert.equal(fn('FALSE'), false);
+    assert.equal(fn('off'), false);
+    assert.equal(fn(' Off '), false);
+  }
+
+  await t.test('Codex/Claude multi-turn session deduplicates seen IDs and id-less hits across turns and Stop', async (t) => {
+    let call = 0;
+    const harness = await makeHarness(t, () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          results: [
+            { category: 'code', id: 101, summary: 'Module A uses atomic writes for state files.' },
+            { category: 'agent', summary: 'ID-less memory about caching strategy.' },
+          ],
+        };
+      }
+      if (call === 2) {
+        return {
+          results: [
+            { category: 'code', id: 101, summary: 'Module A uses atomic writes for state files.' },
+            { category: 'agent', summary: 'ID-less memory about caching strategy.' },
+            { category: 'code', id: 102, summary: 'Module B validates session identifiers.' },
+          ],
+        };
+      }
+      return {
+        results: [
+          { category: 'code', id: 101, summary: 'Module A uses atomic writes for state files.' },
+          { category: 'code', id: 102, summary: 'Module B validates session identifiers.' },
+        ],
+      };
+    });
+
+    const sessionId = 'sess/multi:turn';
+    const turn1 = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'Update the state writer in module A to handle temporary files safely',
+      cwd: harness.root,
+      session_id: sessionId,
+      turn_id: 'turn-1',
+    });
+    const ctx1 = turn1.output.hookSpecificOutput.additionalContext;
+    assert.match(ctx1, /Module A uses atomic writes/);
+    assert.match(ctx1, /ID-less memory about caching strategy/);
+
+    // Stop clears turn state but must preserve seen ledger across turns.
+    await runHook(harness, codexHook, 'Stop', {
+      hook_event_name: 'Stop',
+      session_id: sessionId,
+      turn_id: 'turn-1',
+      last_assistant_message: 'Updated module A.',
+    });
+
+    const seenPath = path.join(harness.pluginData, 'seen', 'sess_multi_turn.json');
+    assert.equal(fs.existsSync(seenPath), true);
+    assert.equal(fs.statSync(seenPath).mode & 0o777, 0o600);
+    const rawLedger = fs.readFileSync(seenPath, 'utf8');
+    // Ledger must store only opaque keys and timestamps (no prompts, summaries, or tokens).
+    assert.doesNotMatch(rawLedger, /atomic writes|caching strategy|temporary files|hook-test-token/);
+
+    // Turn 2: already seen hits (code:101 and id-less agent hit) are omitted; new hit (code:102) is injected.
+    const turn2 = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'Refactor module B session validation helpers for cleaner error paths',
+      cwd: harness.root,
+      session_id: sessionId,
+      turn_id: 'turn-2',
+    });
+    const ctx2 = turn2.output.hookSpecificOutput.additionalContext;
+    assert.doesNotMatch(ctx2, /Module A uses atomic writes/);
+    assert.doesNotMatch(ctx2, /ID-less memory about caching strategy/);
+    assert.match(ctx2, /Module B validates session identifiers/);
+
+    // Turn 3: all hits already seen -> returns { continue: true } with no hookSpecificOutput.
+    const turn3 = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'Check module A and module B integration details in this workspace',
+      cwd: harness.root,
+      session_id: sessionId,
+      turn_id: 'turn-3',
+    });
+    assert.deepEqual(turn3.output, { continue: true });
+    assert.equal(Object.hasOwn(turn3.output, 'hookSpecificOutput'), false);
+  });
+
+  await t.test('Antigravity multi-turn session suppresses seen hits across stop and records recallCompleted', async (t) => {
+    let call = 0;
+    const harness = await makeHarness(t, () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          results: [{ category: 'code', id: 201, summary: 'Antigravity handler enforces strict timeout limits.' }],
+        };
+      }
+      if (call === 2) {
+        return {
+          results: [
+            { category: 'code', id: 201, summary: 'Antigravity handler enforces strict timeout limits.' },
+            { category: 'agent', id: 202, summary: 'Always keep turn files in turns subdirectory.' },
+          ],
+        };
+      }
+      return {
+        results: [
+          { category: 'code', id: 201, summary: 'Antigravity handler enforces strict timeout limits.' },
+          { category: 'agent', id: 202, summary: 'Always keep turn files in turns subdirectory.' },
+        ],
+      };
+    });
+
+    const conversationId = 'conv/multi:turn';
+    const transcript1 = path.join(harness.root, 'ag-turn-1.jsonl');
+    await writeTranscript(transcript1, [
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Update the timeout handling in the Antigravity gateway client</USER_REQUEST>',
+      },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Updated timeout handling.' },
+    ]);
+
+    const pre1 = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId,
+      invocationNum: 1,
+      transcriptPath: transcript1,
+      cwd: harness.root,
+    });
+    assert.equal(pre1.output.injectSteps.length, 1);
+    assert.match(pre1.output.injectSteps[0].ephemeralMessage, /strict timeout limits/);
+
+    // Stop removes turns/<conv>.json but must keep seen/<conv>.json intact.
+    await runHook(harness, antigravityHook, 'stop', {
+      fullyIdle: true,
+      conversationId,
+      transcriptPath: transcript1,
+    });
+    const seenPath = path.join(harness.stateDir, 'seen', 'conv_multi_turn.json');
+    assert.equal(fs.existsSync(seenPath), true);
+    assert.equal(fs.statSync(seenPath).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(path.join(harness.stateDir, 'turns', 'conv_multi_turn.json')), false);
+
+    // Turn 2 with a different prompt: code:201 is suppressed, agent:202 is injected.
+    const transcript2 = path.join(harness.root, 'ag-turn-2.jsonl');
+    await writeTranscript(transcript2, [
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Adjust local turn state layout for the Antigravity plugin hooks</USER_REQUEST>',
+      },
+    ]);
+    const pre2 = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId,
+      invocationNum: 1,
+      transcriptPath: transcript2,
+      cwd: harness.root,
+    });
+    assert.equal(pre2.output.injectSteps.length, 1);
+    assert.doesNotMatch(pre2.output.injectSteps[0].ephemeralMessage, /strict timeout limits/);
+    assert.match(pre2.output.injectSteps[0].ephemeralMessage, /turns subdirectory/);
+
+    // Turn 3 with a third prompt where all hits are already seen:
+    // records recallCompleted = true in turn state and returns { injectSteps: [] }.
+    const transcript3 = path.join(harness.root, 'ag-turn-3.jsonl');
+    await writeTranscript(transcript3, [
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Review timeout and turn state wiring in the Antigravity plugin</USER_REQUEST>',
+      },
+    ]);
+    const pre3 = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId,
+      invocationNum: 1,
+      transcriptPath: transcript3,
+      cwd: harness.root,
+    });
+    assert.deepEqual(pre3.output, { injectSteps: [] });
+
+    const turnStatePath = path.join(harness.stateDir, 'turns', 'conv_multi_turn.json');
+    const turnState = JSON.parse(fs.readFileSync(turnStatePath, 'utf8'));
+    assert.equal(turnState.recallCompleted, true);
+
+    // A second invocation of turn 3 skips /v1/recall because recallCompleted is true.
+    const recallCountBefore = harness.requests.filter((r) => r.path === '/v1/recall').length;
+    const pre3Repeat = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId,
+      invocationNum: 2,
+      transcriptPath: transcript3,
+      cwd: harness.root,
+    });
+    assert.deepEqual(pre3Repeat.output, { injectSteps: [] });
+    assert.equal(harness.requests.filter((r) => r.path === '/v1/recall').length, recallCountBefore);
+  });
+
+  await t.test('asksForHistory bypasses deduplication and refreshes timestamps in both hooks', async (t) => {
+    const payload = {
+      results: [{ category: 'agent', id: 301, summary: 'Prior architecture decision for hook ledgers.' }],
+    };
+    const harness = await makeHarness(t, () => payload);
+
+    // Pre-seed old (but still valid) timestamp 2 hours ago to verify refresh on history prompt.
+    const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+    const codexSeenPath = path.join(harness.pluginData, 'seen', 'sess-history.json');
+    await mkdir(path.dirname(codexSeenPath), { recursive: true });
+    await writeFile(
+      codexSeenPath,
+      JSON.stringify({ version: 1, entries: { 'agent:301': twoHoursAgo } }),
+      'utf8'
+    );
+
+    const codexRes = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'Recall our prior architecture decision for hook ledgers',
+      cwd: harness.root,
+      session_id: 'sess-history',
+      turn_id: 'turn-history',
+    });
+    assert.match(codexRes.output.hookSpecificOutput.additionalContext, /Prior architecture decision/);
+    const updatedCodexLedger = JSON.parse(fs.readFileSync(codexSeenPath, 'utf8'));
+    assert.ok(updatedCodexLedger.entries['agent:301'] > twoHoursAgo);
+
+    const agSeenPath = path.join(harness.stateDir, 'seen', 'conv-history.json');
+    await mkdir(path.dirname(agSeenPath), { recursive: true });
+    await writeFile(
+      agSeenPath,
+      JSON.stringify({ version: 1, entries: { 'agent:301': twoHoursAgo } }),
+      'utf8'
+    );
+    const transcriptPath = path.join(harness.root, 'history.jsonl');
+    await writeTranscript(transcriptPath, [
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Recall our prior architecture decision for hook ledgers</USER_REQUEST>',
+      },
+    ]);
+    const agRes = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-history',
+      invocationNum: 1,
+      transcriptPath,
+      cwd: harness.root,
+    });
+    assert.equal(agRes.output.injectSteps.length, 1);
+    assert.match(agRes.output.injectSteps[0].ephemeralMessage, /Prior architecture decision/);
+    const updatedAgLedger = JSON.parse(fs.readFileSync(agSeenPath, 'utf8'));
+    assert.ok(updatedAgLedger.entries['agent:301'] > twoHoursAgo);
+  });
+
+  await t.test('MEMORY_HUB_HOOK_DEDUP opt-out and missing session/conversation IDs skip ledger safely', async (t) => {
+    const payload = {
+      results: [{ category: 'code', id: 401, summary: 'Repeated hit allowed when dedup disabled.' }],
+    };
+    const harness = await makeHarness(t, () => payload);
+
+    // Codex with MEMORY_HUB_HOOK_DEDUP=0: injects on both turns and writes no seen file.
+    for (const turnId of ['optout-1', 'optout-2']) {
+      const res = await runHook(
+        harness,
+        codexHook,
+        'UserPromptSubmit',
+        {
+          hook_event_name: 'UserPromptSubmit',
+          prompt: 'Update the parser implementation in this project module',
+          cwd: harness.root,
+          session_id: 'sess-optout',
+          turn_id: turnId,
+        },
+        { MEMORY_HUB_HOOK_DEDUP: '0' }
+      );
+      assert.match(res.output.hookSpecificOutput.additionalContext, /Repeated hit allowed/);
+    }
+    assert.equal(fs.existsSync(path.join(harness.pluginData, 'seen', 'sess-optout.json')), false);
+
+    // Codex with missing session_id: injects cleanly and creates no seen ledger.
+    const noSessionRes = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'Update the parser implementation in this project module',
+      cwd: harness.root,
+      turn_id: 'no-session-turn',
+    });
+    assert.match(noSessionRes.output.hookSpecificOutput.additionalContext, /Repeated hit allowed/);
+    assert.equal(fs.existsSync(path.join(harness.pluginData, 'seen')), false);
+
+    // Antigravity with MEMORY_HUB_HOOK_DEDUP=0 across two different prompts: injects on both and writes no seen file.
+    for (const idx of [1, 2]) {
+      const transcriptPath = path.join(harness.root, `optout-ag-${idx}.jsonl`);
+      await writeTranscript(transcriptPath, [
+        {
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          content: `<USER_REQUEST>Update the parser implementation step ${idx} in this project module</USER_REQUEST>`,
+        },
+      ]);
+      const res = await runHook(
+        harness,
+        antigravityHook,
+        'pre-invocation',
+        {
+          conversationId: 'conv-optout',
+          invocationNum: 1,
+          transcriptPath,
+          cwd: harness.root,
+        },
+        { MEMORY_HUB_HOOK_DEDUP: '0' }
+      );
+      assert.equal(res.output.injectSteps.length, 1);
+      assert.match(res.output.injectSteps[0].ephemeralMessage, /Repeated hit allowed/);
+    }
+    assert.equal(fs.existsSync(path.join(harness.stateDir, 'seen', 'conv-optout.json')), false);
+
+    // Antigravity with missing conversationId: injects cleanly and creates no seen ledger.
+    const noConvTranscript = path.join(harness.root, 'no-conv.jsonl');
+    await writeTranscript(noConvTranscript, [
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Update the parser implementation without conversation id</USER_REQUEST>',
+      },
+    ]);
+    const noConvRes = await runHook(harness, antigravityHook, 'pre-invocation', {
+      invocationNum: 1,
+      transcriptPath: noConvTranscript,
+      cwd: harness.root,
+    });
+    assert.equal(noConvRes.output.injectSteps.length, 1);
+    assert.match(noConvRes.output.injectSteps[0].ephemeralMessage, /Repeated hit allowed/);
+    assert.equal(fs.existsSync(path.join(harness.stateDir, 'seen')), false);
+  });
+
+  await t.test('enforces 24-hour TTL, 200-entry cap, 0o600 permissions, and corrupt JSON recovery in both hooks', async (t) => {
+    const harness = await makeHarness(t, () => ({
+      results: [{ category: 'code', id: 501, summary: 'Expired or recovered memory hit.' }],
+    }));
+
+    const now = Date.now();
+    const expiredTs = now - 24 * 60 * 60 * 1000 - 60_000;
+
+    // 1. Expired entry (>24h) is re-injected and entry cap (200) prunes oldest entries.
+    const capEntries = { 'code:501': expiredTs };
+    for (let i = 1; i <= 205; i += 1) {
+      capEntries[`code:${1000 + i}`] = now - (210 - i) * 1000;
+    }
+
+    const codexCapPath = path.join(harness.pluginData, 'seen', 'sess-cap.json');
+    await mkdir(path.dirname(codexCapPath), { recursive: true });
+    await writeFile(codexCapPath, JSON.stringify({ version: 1, entries: capEntries }), 'utf8');
+
+    const codexCapRes = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'Inspect the cache eviction rules in this project module',
+      cwd: harness.root,
+      session_id: 'sess-cap',
+      turn_id: 'turn-cap',
+    });
+    assert.match(codexCapRes.output.hookSpecificOutput.additionalContext, /Expired or recovered memory hit/);
+    assert.equal(fs.statSync(codexCapPath).mode & 0o777, 0o600);
+    const codexCapLedger = JSON.parse(fs.readFileSync(codexCapPath, 'utf8'));
+    const codexKeys = Object.keys(codexCapLedger.entries);
+    assert.equal(codexKeys.length, 200);
+    assert.ok(codexCapLedger.entries['code:501'] >= now);
+    // Oldest entries (code:1001..code:1006) should have been pruned.
+    assert.equal(Object.hasOwn(codexCapLedger.entries, 'code:1001'), false);
+    assert.equal(Object.hasOwn(codexCapLedger.entries, 'code:1205'), true);
+
+    const agCapPath = path.join(harness.stateDir, 'seen', 'conv-cap.json');
+    await mkdir(path.dirname(agCapPath), { recursive: true });
+    await writeFile(agCapPath, JSON.stringify({ version: 1, entries: capEntries }), 'utf8');
+    const capTranscript = path.join(harness.root, 'cap.jsonl');
+    await writeTranscript(capTranscript, [
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Inspect the cache eviction rules in this project module</USER_REQUEST>',
+      },
+    ]);
+    const agCapRes = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-cap',
+      invocationNum: 1,
+      transcriptPath: capTranscript,
+      cwd: harness.root,
+    });
+    assert.equal(agCapRes.output.injectSteps.length, 1);
+    assert.match(agCapRes.output.injectSteps[0].ephemeralMessage, /Expired or recovered memory hit/);
+    assert.equal(fs.statSync(agCapPath).mode & 0o777, 0o600);
+    const agCapLedger = JSON.parse(fs.readFileSync(agCapPath, 'utf8'));
+    assert.equal(Object.keys(agCapLedger.entries).length, 200);
+    assert.ok(agCapLedger.entries['code:501'] >= now);
+    assert.equal(Object.hasOwn(agCapLedger.entries, 'code:1001'), false);
+    assert.equal(Object.hasOwn(agCapLedger.entries, 'code:1205'), true);
+
+    // 2. Corrupt JSON fails open and recovers cleanly in both hooks.
+    const codexCorruptPath = path.join(harness.pluginData, 'seen', 'sess-corrupt.json');
+    await writeFile(codexCorruptPath, '{corrupt json', 'utf8');
+    const codexCorruptRes = await runHook(harness, codexHook, 'UserPromptSubmit', {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'Inspect the cache recovery path in this project module',
+      cwd: harness.root,
+      session_id: 'sess-corrupt',
+      turn_id: 'turn-corrupt',
+    });
+    assert.match(codexCorruptRes.output.hookSpecificOutput.additionalContext, /Expired or recovered memory hit/);
+    const recoveredCodex = JSON.parse(fs.readFileSync(codexCorruptPath, 'utf8'));
+    assert.equal(Object.hasOwn(recoveredCodex.entries, 'code:501'), true);
+    assert.equal(fs.statSync(codexCorruptPath).mode & 0o777, 0o600);
+
+    const agCorruptPath = path.join(harness.stateDir, 'seen', 'conv-corrupt.json');
+    await writeFile(agCorruptPath, '{corrupt json', 'utf8');
+    const corruptTranscript = path.join(harness.root, 'corrupt.jsonl');
+    await writeTranscript(corruptTranscript, [
+      {
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Inspect the cache recovery path in this project module</USER_REQUEST>',
+      },
+    ]);
+    const agCorruptRes = await runHook(harness, antigravityHook, 'pre-invocation', {
+      conversationId: 'conv-corrupt',
+      invocationNum: 1,
+      transcriptPath: corruptTranscript,
+      cwd: harness.root,
+    });
+    assert.equal(agCorruptRes.output.injectSteps.length, 1);
+    assert.match(agCorruptRes.output.injectSteps[0].ephemeralMessage, /Expired or recovered memory hit/);
+    const recoveredAg = JSON.parse(fs.readFileSync(agCorruptPath, 'utf8'));
+    assert.equal(Object.hasOwn(recoveredAg.entries, 'code:501'), true);
+    assert.equal(fs.statSync(agCorruptPath).mode & 0o777, 0o600);
   });
 });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -17,6 +18,8 @@ const IGNORE_MARKER = '.memory-hub-ignore';
 const MAX_RECALL_RESULTS = 3;
 const STRONG_MATCH_SCORE = 0.5;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
+const SEEN_LEDGER_MAX_ENTRIES = 200;
+const SEEN_LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
 // The Claude settings entry passes its agent name; Codex passes none.
 const HOOK_AGENT = process.argv[3] === 'claude' ? 'claude' : '';
 const HOOK_SOURCE = `${HOOK_AGENT || 'codex'}-hook`;
@@ -109,6 +112,118 @@ async function deleteTurn(pluginData, turnId) {
   } catch {
     // ignore missing files
   }
+}
+
+function seenFile(pluginData, sessionId) {
+  return path.join(pluginData, 'seen', `${sanitizeSegment(sessionId)}.json`);
+}
+
+function pruneSeenEntries(entries, nowMs = Date.now()) {
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+    return {};
+  }
+  const valid = [];
+  for (const [key, ts] of Object.entries(entries)) {
+    if (
+      typeof key === 'string' &&
+      key.length > 0 &&
+      typeof ts === 'number' &&
+      Number.isFinite(ts) &&
+      ts > 0 &&
+      nowMs - ts < SEEN_LEDGER_TTL_MS
+    ) {
+      valid.push([key, ts]);
+    }
+  }
+  if (valid.length > SEEN_LEDGER_MAX_ENTRIES) {
+    valid.sort((a, b) => b[1] - a[1]);
+    valid.length = SEEN_LEDGER_MAX_ENTRIES;
+  }
+  const pruned = {};
+  for (const [key, ts] of valid) {
+    pruned[key] = ts;
+  }
+  return pruned;
+}
+
+async function loadSeenLedger(pluginData, sessionId, nowMs = Date.now()) {
+  const filePath = seenFile(pluginData, sessionId);
+  try {
+    const raw = await fs.promises.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    return pruneSeenEntries(parsed.entries, nowMs);
+  } catch {
+    return {};
+  }
+}
+
+async function saveSeenLedger(pluginData, sessionId, entries, nowMs = Date.now()) {
+  const filePath = seenFile(pluginData, sessionId);
+  const pruned = pruneSeenEntries(entries, nowMs);
+  const payload = JSON.stringify({ version: 1, entries: pruned });
+  const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await ensureDir(filePath);
+    await fs.promises.writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
+    await fs.promises.rename(tempPath, filePath);
+  } catch {
+    try {
+      await fs.promises.unlink(tempPath);
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
+function recallMemoryKey(result) {
+  const category = recallCategory(result) || 'unknown';
+  const rawId = result?.id;
+  if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
+    return `${category}:${String(rawId).trim()}`;
+  }
+  const summary = recallSummaryText(result);
+  const digest = createHash('sha256').update(`${category}\0${summary}`).digest('hex');
+  return `${category}:sha256:${digest}`;
+}
+
+async function filterSeenRecallResults(pluginData, sessionId, prompt, results) {
+  const cleanSessionId = String(sessionId || '').trim();
+  if (!results.length || !cleanSessionId || !hookDedupEnabled()) {
+    return results;
+  }
+
+  const nowMs = Date.now();
+  const seen = await loadSeenLedger(pluginData, cleanSessionId, nowMs);
+  if (asksForHistory(prompt)) {
+    for (const result of results) {
+      seen[recallMemoryKey(result)] = nowMs;
+    }
+    await saveSeenLedger(pluginData, cleanSessionId, seen, nowMs);
+    return results;
+  }
+
+  const filtered = [];
+  const seenThisTurn = new Set();
+  for (const result of results) {
+    const key = recallMemoryKey(result);
+    if (Object.hasOwn(seen, key) || seenThisTurn.has(key)) {
+      continue;
+    }
+    seenThisTurn.add(key);
+    filtered.push(result);
+  }
+
+  if (filtered.length) {
+    for (const key of seenThisTurn) {
+      seen[key] = nowMs;
+    }
+    await saveSeenLedger(pluginData, cleanSessionId, seen, nowMs);
+  }
+
+  return filtered;
 }
 
 async function gatewayRequest(pathname, { method = 'GET', body, auth = true, admin = false, timeoutMs = 4000 } = {}) {
@@ -222,6 +337,11 @@ export function hookMode(value = process.env.MEMORY_HUB_HOOK_MODE) {
   const mode = String(value ?? '').trim().toLowerCase();
   if (!mode) return 'auto';
   return HOOK_MODES.has(mode) ? mode : 'off';
+}
+
+export function hookDedupEnabled(value = process.env.MEMORY_HUB_HOOK_DEDUP) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return normalized !== '0' && normalized !== 'false' && normalized !== 'off';
 }
 
 function shouldRecall(mode) {
@@ -543,11 +663,16 @@ async function userPromptSubmit(input) {
       return { continue: true };
     }
 
+    const filtered = await filterSeenRecallResults(pluginData, input?.session_id, prompt, results);
+    if (!filtered.length) {
+      return { continue: true };
+    }
+
     return {
       continue: true,
       hookSpecificOutput: {
         hookEventName: 'UserPromptSubmit',
-        additionalContext: formatRecallResults(results),
+        additionalContext: formatRecallResults(filtered),
       },
     };
   } catch {

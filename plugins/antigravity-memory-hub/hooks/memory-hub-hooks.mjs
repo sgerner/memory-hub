@@ -19,6 +19,8 @@ const IGNORE_MARKER = '.memory-hub-ignore';
 const MAX_RECALL_RESULTS = 3;
 const STRONG_MATCH_SCORE = 0.5;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
+const SEEN_LEDGER_MAX_ENTRIES = 200;
+const SEEN_LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
 const TRANSCRIPT_TAIL_CHUNK_BYTES = 64 * 1024;
 const HOOK_SOURCE = 'antigravity-hook';
 
@@ -229,8 +231,12 @@ export function findLatestPlannerResponse(transcriptPath, options) {
   return row ? extractAssistantResponse(row.content) : '';
 }
 
+function sanitizeSegment(value) {
+  return String(value || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
 function turnStateFile(stateDir, conversationId) {
-  return path.join(stateDir, 'turns', `${String(conversationId || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_')}.json`);
+  return path.join(stateDir, 'turns', `${sanitizeSegment(conversationId)}.json`);
 }
 
 async function writeTurnState(stateDir, conversationId, payload) {
@@ -256,6 +262,118 @@ async function deleteTurnState(stateDir, conversationId) {
   } catch {
     // ignore
   }
+}
+
+function seenFile(stateDir, conversationId) {
+  return path.join(stateDir, 'seen', `${sanitizeSegment(conversationId)}.json`);
+}
+
+function pruneSeenEntries(entries, nowMs = Date.now()) {
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+    return {};
+  }
+  const valid = [];
+  for (const [key, ts] of Object.entries(entries)) {
+    if (
+      typeof key === 'string' &&
+      key.length > 0 &&
+      typeof ts === 'number' &&
+      Number.isFinite(ts) &&
+      ts > 0 &&
+      nowMs - ts < SEEN_LEDGER_TTL_MS
+    ) {
+      valid.push([key, ts]);
+    }
+  }
+  if (valid.length > SEEN_LEDGER_MAX_ENTRIES) {
+    valid.sort((a, b) => b[1] - a[1]);
+    valid.length = SEEN_LEDGER_MAX_ENTRIES;
+  }
+  const pruned = {};
+  for (const [key, ts] of valid) {
+    pruned[key] = ts;
+  }
+  return pruned;
+}
+
+async function loadSeenLedger(stateDir, conversationId, nowMs = Date.now()) {
+  const filePath = seenFile(stateDir, conversationId);
+  try {
+    const raw = await fs.promises.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    return pruneSeenEntries(parsed.entries, nowMs);
+  } catch {
+    return {};
+  }
+}
+
+async function saveSeenLedger(stateDir, conversationId, entries, nowMs = Date.now()) {
+  const filePath = seenFile(stateDir, conversationId);
+  const pruned = pruneSeenEntries(entries, nowMs);
+  const payload = JSON.stringify({ version: 1, entries: pruned });
+  const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.promises.writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
+    await fs.promises.rename(tempPath, filePath);
+  } catch {
+    try {
+      await fs.promises.unlink(tempPath);
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
+function recallMemoryKey(result) {
+  const category = recallCategory(result) || 'unknown';
+  const rawId = result?.id;
+  if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
+    return `${category}:${String(rawId).trim()}`;
+  }
+  const summary = recallSummaryText(result);
+  const digest = createHash('sha256').update(`${category}\0${summary}`).digest('hex');
+  return `${category}:sha256:${digest}`;
+}
+
+async function filterSeenRecallResults(stateDir, conversationId, prompt, results) {
+  const cleanConversationId = String(conversationId || '').trim();
+  if (!results.length || !cleanConversationId || !hookDedupEnabled()) {
+    return results;
+  }
+
+  const nowMs = Date.now();
+  const seen = await loadSeenLedger(stateDir, cleanConversationId, nowMs);
+  if (asksForHistory(prompt)) {
+    for (const result of results) {
+      seen[recallMemoryKey(result)] = nowMs;
+    }
+    await saveSeenLedger(stateDir, cleanConversationId, seen, nowMs);
+    return results;
+  }
+
+  const filtered = [];
+  const seenThisTurn = new Set();
+  for (const result of results) {
+    const key = recallMemoryKey(result);
+    if (Object.hasOwn(seen, key) || seenThisTurn.has(key)) {
+      continue;
+    }
+    seenThisTurn.add(key);
+    filtered.push(result);
+  }
+
+  if (filtered.length) {
+    for (const key of seenThisTurn) {
+      seen[key] = nowMs;
+    }
+    await saveSeenLedger(stateDir, cleanConversationId, seen, nowMs);
+  }
+
+  return filtered;
 }
 
 async function gatewayRequest(pathname, { method = 'GET', body, auth = true, admin = false, timeoutMs = 4000 } = {}) {
@@ -369,6 +487,11 @@ export function hookMode(value = process.env.MEMORY_HUB_HOOK_MODE) {
   const mode = String(value ?? '').trim().toLowerCase();
   if (!mode) return 'auto';
   return HOOK_MODES.has(mode) ? mode : 'off';
+}
+
+export function hookDedupEnabled(value = process.env.MEMORY_HUB_HOOK_DEDUP) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return normalized !== '0' && normalized !== 'false' && normalized !== 'off';
 }
 
 function shouldRecall(mode) {
@@ -708,8 +831,9 @@ async function preInvocation(input) {
     try {
       const results = await recallForPrompt(prompt, input?.cwd || process.cwd());
       recallCompleted = true;
-      if (results.length) {
-        recallText = recallSummary(results);
+      const filtered = await filterSeenRecallResults(stateDir, input?.conversationId, prompt, results);
+      if (filtered.length) {
+        recallText = recallSummary(filtered);
       }
     } catch {}
   }
