@@ -2543,6 +2543,11 @@ class MemoryService:
                 )
             return None
         if not derived_syntheses:
+            if truncated:
+                return (
+                    "Derived synthesis lookup was truncated; additional active derived syntheses "
+                    "may still reference this note."
+                )
             return None
         ids = ", ".join(f"{item['category']}/{item['id']}" for item in derived_syntheses)
         count = len(derived_syntheses)
@@ -3149,13 +3154,23 @@ async def memory_archive(
 
 @mcp.tool()
 async def memory_forget(
-    category: str, memory_id: str, reason: str, source_agent: str = "unknown"
+    category: str,
+    memory_id: str,
+    reason: str,
+    source_agent: str = "unknown",
+    archive_derived_syntheses: bool = False,
 ) -> dict[str, Any]:
-    """Soft-delete a memory from normal recall; physical purging remains administrative."""
+    """Soft-delete a memory and optionally archive its active derived syntheses."""
     require_category(category)
     require_memory_id(memory_id)
     return await service.forget(
-        category, memory_id, LifecycleReason(reason=reason, source_agent=source_agent)
+        category,
+        memory_id,
+        ForgetRequest(
+            reason=reason,
+            source_agent=source_agent,
+            archive_derived_syntheses=archive_derived_syntheses,
+        ),
     )
 
 

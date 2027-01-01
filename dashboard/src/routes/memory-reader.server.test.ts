@@ -760,6 +760,40 @@ describe('memory reader route +layout.server.ts and +page.server.ts load', () =>
 		assert.equal(emptyResult.error, false);
 		assert.equal(emptyResult.message, 'Memory forgotten.');
 
+		globalThis.fetch = (async () =>
+			json({
+				category: 'agent',
+				id: '42',
+				status: 'forgotten',
+				success: true,
+				derived_syntheses: [],
+				derived_syntheses_truncated: true
+			})) as typeof fetch;
+
+		const truncatedResult = await actions.forget({
+			params: { category: 'agent', id: '42' },
+			request: makeForgetRequest('Stale note')
+		});
+		assert.match(String(truncatedResult.message), /Warning: Derived synthesis lookup was truncated/);
+		assert.match(String(truncatedResult.message), /additional active derived syntheses may still reference this note/);
+
+		globalThis.fetch = (async () =>
+			json({
+				category: 'agent',
+				id: '42',
+				status: 'forgotten',
+				success: true,
+				derived_syntheses: [],
+				derived_syntheses_truncated: false,
+				derived_syntheses_lookup_unavailable: true
+			})) as typeof fetch;
+
+		const unavailableResult = await actions.forget({
+			params: { category: 'agent', id: '42' },
+			request: makeForgetRequest('Stale note')
+		});
+		assert.match(String(unavailableResult.message), /Warning: Derived synthesis lookup was unavailable/);
+
 		// Non-empty derived_syntheses returns plain warning naming count and synthesis IDs.
 		globalThis.fetch = (async () =>
 			json({

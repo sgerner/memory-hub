@@ -54,6 +54,8 @@ type DerivedSynthesisRef = {
 type LifecycleResponse = {
 	derived_syntheses?: DerivedSynthesisRef[];
 	derived_syntheses_truncated?: boolean;
+	derived_syntheses_lookup_unavailable?: boolean;
+	warning?: string;
 };
 
 function formatForgetMessage(response: LifecycleResponse | null): string {
@@ -69,7 +71,17 @@ function formatForgetMessage(response: LifecycleResponse | null): string {
 					)
 			)
 		: [];
+	const warning = response?.warning?.trim();
+	if (warning) {
+		return `Memory forgotten. Warning: ${warning}`;
+	}
+	if (response?.derived_syntheses_lookup_unavailable) {
+		return 'Memory forgotten. Warning: Derived synthesis lookup was unavailable; review related syntheses manually.';
+	}
 	if (syntheses.length === 0) {
+		if (response?.derived_syntheses_truncated) {
+			return 'Memory forgotten. Warning: Derived synthesis lookup was truncated; additional active derived syntheses may still reference this note.';
+		}
 		return 'Memory forgotten.';
 	}
 	const ids = syntheses.map((item) => {

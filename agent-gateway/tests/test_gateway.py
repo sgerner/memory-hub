@@ -11089,4 +11089,113 @@ def test_forget_agent_handles_related_lookup_errors_and_timeouts_fail_open(monke
             assert "unavailable" in body["warning"].lower()
 
 
+def test_forget_agent_warns_when_related_lookup_is_truncated_without_matches(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/update":
+            return httpx.Response(200, json={"success": True})
+        if request.method == "GET" and request.url.path == "/memories/agent/77/related":
+            return httpx.Response(
+                200,
+                json={"success": True, "referenced_by": [], "truncated": True},
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test", transport=httpx.MockTransport(handler)
+    )
+    module.service.backend = module.backend
+    with TestClient(module.app) as client:
+        res = client.post(
+            "/v1/memories/agent/77/forget",
+            headers=headers,
+            json={"reason": "Cleanup", "source_agent": "alice"},
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["derived_syntheses"] == []
+    assert body["derived_syntheses_truncated"] is True
+    assert "warning" in body
+    assert "truncated" in body["warning"].lower()
+    assert "additional active derived syntheses" in body["warning"]
+
+
+def test_fastmcp_memory_forget_accepts_archive_derived_syntheses(monkeypatch):
+    module = app(monkeypatch)
+
+    class DerivedBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            return {
+                "referenced_by": [
+                    {
+                        "category": "agent",
+                        "id": "99",
+                        "document": "Derived weekly synthesis.",
+                        "metadata": {
+                            "source": "reflection_worker",
+                            "lifecycle_status": "active",
+                        },
+                    }
+                ],
+                "truncated": False,
+            }
+
+    backend = DerivedBackend()
+    module.service.backend = backend
+    headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        listed = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 301, "method": "tools/list", "params": {}},
+        )
+        assert listed.status_code == 200
+        forget_tool = next(
+            tool for tool in listed.json()["result"]["tools"] if tool["name"] == "memory_forget"
+        )
+        assert forget_tool["inputSchema"]["properties"]["archive_derived_syntheses"]["type"] == "boolean"
+        assert "archive_derived_syntheses" not in forget_tool["inputSchema"].get("required", [])
+
+        called = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_forget",
+                    "arguments": {
+                        "category": "agent",
+                        "memory_id": "42",
+                        "reason": "Sensitive note",
+                        "source_agent": "codex",
+                        "archive_derived_syntheses": True,
+                    },
+                },
+            },
+        )
+        assert called.status_code == 200
+        body = called.json()["result"]
+        assert body.get("isError") is not True
+        result = module.json.loads(body["content"][0]["text"])
+        assert result["archived_derived_syntheses"][0]["id"] == "99"
+        assert result["archived_derived_syntheses"][0]["lifecycle_status"] == "archived"
+
+    assert [path for path, _ in backend.calls] == [
+        "/update",
+        "/memories/agent/42/related",
+        "/update",
+    ]
+
+
 
