@@ -1850,3 +1850,68 @@ test("orphaned .requeue files are recovered for dead PIDs and preserved for live
   // Live-PID staging file is still untouched.
   assert.ok(filesAfterConcurrent.includes(liveItem.stagingName));
 });
+
+test("POST /v1/memories/preview preserves cached reads while POST /v1/memories clears the cache", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memorex-preview-cache-test-"));
+  const env = { ...process.env };
+  t.after(async () => {
+    for (const name of ["MEMOREX_OFFLINE", "MEMOREX_CACHE_DIR", "MEMOREX_CACHE_TTL_SEC"]) {
+      if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.MEMOREX_CACHE_DIR = root;
+  process.env.MEMOREX_CACHE_TTL_SEC = "300";
+  delete process.env.MEMOREX_OFFLINE;
+
+  const config = { url: "https://hub.example", token: "token-preview" };
+  const getPath = "/v1/memories/agent/mem-preview";
+  const recallBody = { profile: "coding", compact: true, categories: ["agent"], query: "rolling updates" };
+
+  let version = 1;
+  let calls = 0;
+  const wrapped = createOfflineRequest(async (pathname, method) => {
+    calls += 1;
+    if (method === "GET") return { id: "mem-preview", version };
+    if (pathname === "/v1/recall") return { results: [{ id: "mem-preview", version }] };
+    if (pathname.startsWith("/v1/memories/preview")) {
+      return { stored: false, category: "agent", similar_memories: [], similar_check_status: "ok" };
+    }
+    return { id: "mem-new", category: "agent" };
+  });
+
+  // Populate cache with GET and compact coding recall.
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-preview", version: 1 });
+  assert.deepEqual(await wrapped("/v1/recall", "POST", recallBody, config), { results: [{ id: "mem-preview", version: 1 }] });
+  assert.equal(calls, 2);
+
+  // Read-only dry-run preview (with and without query string) must preserve cached reads.
+  version = 2;
+  const previewRes = await wrapped(
+    "/v1/memories/preview",
+    "POST",
+    { content: "draft note", category: "agent", dry_run: true },
+    config,
+  );
+  assert.equal(previewRes.stored, false);
+  await wrapped(
+    "/v1/memories/preview?check_similar=true",
+    "POST",
+    { content: "draft note", category: "agent", dry_run: true },
+    config,
+  );
+  assert.equal(calls, 4);
+
+  // Cached reads must still serve version 1 without hitting backend.
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-preview", version: 1 });
+  assert.deepEqual(await wrapped("/v1/recall", "POST", recallBody, config), { results: [{ id: "mem-preview", version: 1 }] });
+  assert.equal(calls, 4);
+
+  // Actual POST /v1/memories mutation must still clear the cache.
+  await wrapped("/v1/memories", "POST", { content: "real note", category: "agent" }, config);
+  assert.equal(calls, 5);
+
+  assert.deepEqual(await wrapped(getPath, "GET", undefined, config), { id: "mem-preview", version: 2 });
+  assert.deepEqual(await wrapped("/v1/recall", "POST", recallBody, config), { results: [{ id: "mem-preview", version: 2 }] });
+  assert.equal(calls, 7);
+});

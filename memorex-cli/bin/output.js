@@ -525,9 +525,66 @@ function textOutput(value) {
   ) {
     return formatForgetEnvelope(value);
   }
+  if (
+    isRecord(value)
+    && Array.isArray(value.similar_memories)
+  ) {
+    return formatStoreSimilarEnvelope(value);
+  }
   if (typeof value === "string") return value;
   return Object.entries(value ?? {}).map(([key, item]) =>
     `${key}: ${typeof item === "string" ? item : JSON.stringify(item)}`).join("\n");
+}
+
+function formatSimilarItemLine(row) {
+  const base = formatRelatedItemLine(row);
+  if (
+    isRecord(row)
+    && cleanText(row.category)
+    && hitRowId(row) != null
+    && typeof row.score === "number"
+    && Number.isFinite(row.score)
+  ) {
+    return `${base} (score=${formatScore(row.score)})`;
+  }
+  return base;
+}
+
+function formatStoreSimilarEnvelope(value) {
+  const category = cleanText(value.category);
+  const id = hitRowId(value);
+  let header;
+  if (value.stored === false) {
+    header = category ? `Dry run (not stored) [${category}]` : "Dry run (not stored)";
+  } else {
+    const prefix = category && id != null
+      ? `Stored [${category}/${id}]`
+      : id != null
+        ? `Stored [${id}]`
+        : category
+          ? `Stored [${category}]`
+          : "Memory stored";
+    const summary = cleanText(hitRowText(value));
+    header = summary ? `${prefix} ${summary}` : prefix;
+  }
+
+  const lines = [header];
+  const unavailable = value.similar_check_status === "unavailable";
+  if (unavailable) {
+    lines.push("Warning: similar memory lookup was unavailable.");
+  }
+
+  const similar = value.similar_memories;
+  if (similar.length > 0) {
+    lines.push(`Similar memories (${similar.length}):`);
+    for (const item of similar) {
+      lines.push(`  ${formatSimilarItemLine(item)}`);
+    }
+  } else if (!unavailable) {
+    lines.push("No similar memories found.");
+  }
+
+  return lines.join("\n");
 }
 
 function formatForgetEnvelope(value) {
