@@ -248,6 +248,141 @@ describe('home route +page.server.ts load', () => {
 		}
 	});
 
+	it('lifecycle actions format archive, restore, and forget messages including derived synthesis warnings', async () => {
+		const makeRequest = (action: 'archive' | 'forget' | 'restore', category = 'agent', id = '42') => {
+			const form = new FormData();
+			form.set('category', category);
+			form.set('id', id);
+			return new Request(`http://localhost/?/${action}`, { method: 'POST', body: form });
+		};
+
+		const mockResponse = (payload: Record<string, unknown>) => {
+			globalThis.fetch = (async () =>
+				new Response(JSON.stringify(payload), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				})) as typeof fetch;
+		};
+
+		// Archive and restore align with the memory detail route messages.
+		mockResponse({ ok: true });
+		const archiveResult = await actions.archive({ request: makeRequest('archive') });
+		assert.equal(archiveResult.operation, 'archive');
+		assert.equal(archiveResult.error, false);
+		assert.equal(archiveResult.message, 'Memory archived.');
+
+		mockResponse({ ok: true });
+		const restoreResult = await actions.restore({ request: makeRequest('restore') });
+		assert.equal(restoreResult.operation, 'restore');
+		assert.equal(restoreResult.error, false);
+		assert.equal(restoreResult.message, 'Memory restored.');
+
+		// Minimal gateway payload / non-agent category falls back cleanly to "Memory forgotten."
+		mockResponse({ ok: true });
+		const minimalForget = await actions.forget({ request: makeRequest('forget', 'emails', 'email-7') });
+		assert.equal(minimalForget.operation, 'forget');
+		assert.equal(minimalForget.error, false);
+		assert.equal(minimalForget.message, 'Memory forgotten.');
+
+		// Empty derived_syntheses returns plain "Memory forgotten."
+		mockResponse({
+			category: 'agent',
+			id: '42',
+			status: 'forgotten',
+			success: true,
+			derived_syntheses: [],
+			derived_syntheses_truncated: false
+		});
+		const emptyForget = await actions.forget({ request: makeRequest('forget') });
+		assert.equal(emptyForget.message, 'Memory forgotten.');
+
+		// Single derived synthesis ignores malformed entries and defaults missing category to agent.
+		mockResponse({
+			category: 'agent',
+			id: '42',
+			status: 'forgotten',
+			success: true,
+			derived_syntheses: [
+				null,
+				{},
+				{ category: 'agent', id: '   ' },
+				{ id: 99, document: 'Synthesis A', lifecycle_status: 'active' }
+			],
+			derived_syntheses_truncated: false
+		});
+		const singleSynthForget = await actions.forget({ request: makeRequest('forget') });
+		assert.equal(
+			singleSynthForget.message,
+			'Memory forgotten. Warning: 1 active derived synthesis still references this note (agent/99). Review or archive them if needed.'
+		);
+
+		// Multiple derived syntheses with truncation notice.
+		mockResponse({
+			category: 'agent',
+			id: '42',
+			status: 'forgotten',
+			success: true,
+			derived_syntheses: [
+				{ category: 'agent', id: '99', document: 'Synthesis A', lifecycle_status: 'active' },
+				{ category: 'agent', id: '104', document: 'Synthesis B', lifecycle_status: 'active' }
+			],
+			derived_syntheses_truncated: true
+		});
+		const multiSynthForget = await actions.forget({ request: makeRequest('forget') });
+		assert.equal(
+			multiSynthForget.message,
+			'Memory forgotten. Warning: 2 active derived syntheses still reference this note (agent/99, agent/104) (more may exist). Review or archive them if needed.'
+		);
+
+		// Truncated with empty derived_syntheses.
+		mockResponse({
+			category: 'agent',
+			id: '42',
+			status: 'forgotten',
+			success: true,
+			derived_syntheses: [],
+			derived_syntheses_truncated: true
+		});
+		const truncatedOnlyForget = await actions.forget({ request: makeRequest('forget') });
+		assert.equal(
+			truncatedOnlyForget.message,
+			'Memory forgotten. Warning: Derived synthesis lookup was truncated; additional active derived syntheses may still reference this note.'
+		);
+
+		// Lookup unavailable warning.
+		mockResponse({
+			category: 'agent',
+			id: '42',
+			status: 'forgotten',
+			success: true,
+			derived_syntheses: [],
+			derived_syntheses_truncated: false,
+			derived_syntheses_lookup_unavailable: true
+		});
+		const unavailableForget = await actions.forget({ request: makeRequest('forget') });
+		assert.equal(
+			unavailableForget.message,
+			'Memory forgotten. Warning: Derived synthesis lookup was unavailable; review related syntheses manually.'
+		);
+
+		// Explicit gateway warning takes precedence over synthesized fallback text.
+		mockResponse({
+			category: 'agent',
+			id: '42',
+			status: 'forgotten',
+			success: true,
+			derived_syntheses: [{ category: 'agent', id: '99' }],
+			derived_syntheses_truncated: true,
+			derived_syntheses_lookup_unavailable: true,
+			warning: '  Custom gateway warning text.  '
+		});
+		const explicitWarningForget = await actions.forget({ request: makeRequest('forget') });
+		assert.equal(
+			explicitWarningForget.message,
+			'Memory forgotten. Warning: Custom gateway warning text.'
+		);
+	});
+
 	it('lifecycle actions reject dot segments, malformed IDs, and unknown categories without calling gateway', async () => {
 		const invalidCases: Array<[string, string]> = [
 			['agent', ''],

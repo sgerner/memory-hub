@@ -7,6 +7,11 @@ import {
 } from '$lib/memory-reader';
 import { NO_WRITE_CATEGORY_MESSAGE, supersedeTargetCategory } from '$lib/categories';
 import { gateway, isValidMemoryCategory, isValidMemoryId } from '$lib/server/gateway';
+import {
+	formatLifecycleMessage,
+	type LifecycleAction,
+	type LifecycleResponse
+} from '$lib/server/lifecycle';
 import { loadMemoryReaderControls } from '$lib/server/memory-reader';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -43,61 +48,6 @@ export const load: PageServerLoad = async ({ params, url, request, parent, isDat
 		throw error(502, 'This memory is temporarily unavailable. Please try again in a moment.');
 	}
 };
-
-type LifecycleAction = 'archive' | 'forget' | 'restore';
-
-type DerivedSynthesisRef = {
-	category?: string;
-	id?: string | number;
-};
-
-type LifecycleResponse = {
-	derived_syntheses?: DerivedSynthesisRef[];
-	derived_syntheses_truncated?: boolean;
-	derived_syntheses_lookup_unavailable?: boolean;
-	warning?: string;
-};
-
-function formatForgetMessage(response: LifecycleResponse | null): string {
-	const syntheses = Array.isArray(response?.derived_syntheses)
-		? response.derived_syntheses.filter(
-				(item): item is DerivedSynthesisRef =>
-					Boolean(
-						item &&
-							typeof item === 'object' &&
-							item.id !== undefined &&
-							item.id !== null &&
-							String(item.id).trim()
-					)
-			)
-		: [];
-	const warning = response?.warning?.trim();
-	if (warning) {
-		return `Memory forgotten. Warning: ${warning}`;
-	}
-	if (response?.derived_syntheses_lookup_unavailable) {
-		return 'Memory forgotten. Warning: Derived synthesis lookup was unavailable; review related syntheses manually.';
-	}
-	if (syntheses.length === 0) {
-		if (response?.derived_syntheses_truncated) {
-			return 'Memory forgotten. Warning: Derived synthesis lookup was truncated; additional active derived syntheses may still reference this note.';
-		}
-		return 'Memory forgotten.';
-	}
-	const ids = syntheses.map((item) => {
-		const synthId = String(item.id).trim();
-		const synthCategory =
-			typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'agent';
-		return `${synthCategory}/${synthId}`;
-	});
-	const count = syntheses.length;
-	const noun =
-		count === 1
-			? 'active derived synthesis still references'
-			: 'active derived syntheses still reference';
-	const suffix = response?.derived_syntheses_truncated ? ' (more may exist)' : '';
-	return `Memory forgotten. Warning: ${count} ${noun} this note (${ids.join(', ')})${suffix}. Review or archive them if needed.`;
-}
 
 async function changeLifecycle(
 	params: { category: string; id: string },
@@ -146,12 +96,7 @@ async function changeLifecycle(
 	return {
 		operation: action,
 		error: false,
-		message:
-			action === 'restore'
-				? 'Memory restored.'
-				: action === 'archive'
-					? 'Memory archived.'
-					: formatForgetMessage(response)
+		message: formatLifecycleMessage(action, response)
 	};
 }
 

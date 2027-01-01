@@ -6,6 +6,11 @@ import {
 	validateRecallProject
 } from '$lib/memory-filters';
 import { MEMORY_CATEGORIES, MEMORY_ID_PATTERN, gateway } from '$lib/server/gateway';
+import {
+	formatLifecycleMessage,
+	type LifecycleAction,
+	type LifecycleResponse
+} from '$lib/server/lifecycle';
 import type { HitExplanation, RecallExplanation } from '$lib/recall-explain';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -196,21 +201,25 @@ export const actions: Actions = {
 	restore: async ({ request }) => changeLifecycle(request, 'restore')
 };
 
-async function changeLifecycle(request: Request, action: 'archive' | 'forget' | 'restore') {
+async function changeLifecycle(request: Request, action: LifecycleAction) {
 	const input = await request.formData();
 	const category = String(input.get('category') ?? '');
 	const id = String(input.get('id') ?? '');
 	if (!categories.includes(category) || !MEMORY_ID_PATTERN.test(id)) {
 		return fail(400, { operation: action, error: true, message: 'Invalid memory reference.' });
 	}
+	let response: LifecycleResponse | null = null;
 	try {
-		await gateway(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}/${action}`, {
-			method: 'POST',
-			body: JSON.stringify({
-				reason: action === 'restore' ? 'Restored from dashboard' : `Marked ${action} from dashboard`,
-				source_agent: 'dashboard'
-			})
-		});
+		response = await gateway<LifecycleResponse>(
+			`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}/${action}`,
+			{
+				method: 'POST',
+				body: JSON.stringify({
+					reason: action === 'restore' ? 'Restored from dashboard' : `Marked ${action} from dashboard`,
+					source_agent: 'dashboard'
+				})
+			}
+		);
 	} catch (cause) {
 		if (isHttpError(cause)) {
 			return fail(cause.status, {
@@ -228,6 +237,6 @@ async function changeLifecycle(request: Request, action: 'archive' | 'forget' | 
 	return {
 		operation: action,
 		error: false,
-		message: action === 'restore' ? 'Memory restored.' : `Memory marked ${action}d.`
+		message: formatLifecycleMessage(action, response)
 	};
 }
