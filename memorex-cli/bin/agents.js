@@ -274,10 +274,32 @@ async function findIgnoreMarker(cwd = process.cwd()) {
   return null;
 }
 
+// Runtime hooks source agent.env, but doctor only accepts a simple literal assignment.
+async function readLiteralAgentHookMode(env) {
+  const configDir = env.XDG_CONFIG_HOME || home(".config");
+  const text = await read(path.join(configDir, "memory-hub", "agent.env"));
+  if (text === null) return null;
+
+  let value = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (!/^\s*(?:export\s+)?MEMORY_HUB_HOOK_MODE\s*=/.test(line)) continue;
+    const match = line.match(
+      /^\s*(?:export\s+)?MEMORY_HUB_HOOK_MODE\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([A-Za-z][A-Za-z-]*))(?:[ \t]+#.*|[ \t]*)$/,
+    );
+    if (!match) return null;
+    value = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (value && !/^[A-Za-z][A-Za-z-]*$/.test(value)) return null;
+  }
+  return value;
+}
+
 // Mirrors MEMORY_HUB_HOOK_MODE and .memory-hub-ignore rules in the runtime hook scripts
 // without echoing raw env values or reading ignore-file contents.
 export async function hookPolicy(cwd = process.cwd(), env = process.env) {
-  const raw = String(env.MEMORY_HUB_HOOK_MODE ?? "").trim().toLowerCase();
+  const envRaw = String(env.MEMORY_HUB_HOOK_MODE ?? "").trim().toLowerCase();
+  const agentEnvRaw = !env.MEMORY_GATEWAY_TOKEN && !envRaw ? await readLiteralAgentHookMode(env) : null;
+  const fromAgentEnv = agentEnvRaw !== null && !env.MEMORY_GATEWAY_TOKEN && !envRaw;
+  const raw = String(envRaw || agentEnvRaw || "").trim().toLowerCase();
   const invalidMode = Boolean(raw) && !HOOK_MODES.has(raw);
   const envMode = !raw ? "auto" : invalidMode ? "off" : raw;
   const ignoreFile = await findIgnoreMarker(cwd);
@@ -289,22 +311,28 @@ export async function hookPolicy(cwd = process.cwd(), env = process.env) {
   if (invalidMode) {
     optOut = "invalid_hook_mode";
     fix = ignoreFile
-      ? `MEMORY_HUB_HOOK_MODE has an unrecognized value (failed closed to off) and ${ignoreFile} opts this workspace out; unset or fix MEMORY_HUB_HOOK_MODE and remove ${ignoreFile} to re-enable automatic hooks.`
-      : "MEMORY_HUB_HOOK_MODE has an unrecognized value (failed closed to off); unset it or set auto, off, recall-only, or save-only.";
+      ? `MEMORY_HUB_HOOK_MODE${fromAgentEnv ? " in memory-hub/agent.env" : ""} has an unrecognized value (failed closed to off) and ${ignoreFile} opts this workspace out; unset or fix it and remove ${ignoreFile} to re-enable automatic hooks.`
+      : `MEMORY_HUB_HOOK_MODE${fromAgentEnv ? " in memory-hub/agent.env" : ""} has an unrecognized value (failed closed to off); set it to auto, off, recall-only, or save-only.`;
   } else if (envMode === "off") {
-    optOut = "env";
+    optOut = fromAgentEnv ? "agent_env" : "env";
     fix = ignoreFile
-      ? `MEMORY_HUB_HOOK_MODE=off and ${ignoreFile} disable automatic hooks here; unset MEMORY_HUB_HOOK_MODE and remove ${ignoreFile} to re-enable.`
-      : "MEMORY_HUB_HOOK_MODE=off disables automatic hooks for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto to re-enable.";
+      ? `MEMORY_HUB_HOOK_MODE${fromAgentEnv ? " in memory-hub/agent.env" : "=off"} and ${ignoreFile} disable automatic hooks here; unset or set it to auto and remove ${ignoreFile} to re-enable.`
+      : fromAgentEnv
+        ? "MEMORY_HUB_HOOK_MODE in memory-hub/agent.env disables automatic hooks; set it to auto to re-enable."
+        : "MEMORY_HUB_HOOK_MODE=off disables automatic hooks for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto to re-enable.";
   } else if (ignoreFile) {
     optOut = "ignore_file";
     fix = `${ignoreFile} opts this workspace out of automatic hooks (effective mode: off); remove it to re-enable.`;
   } else if (envMode === "recall-only") {
-    optOut = "env";
-    fix = "MEMORY_HUB_HOOK_MODE=recall-only disables automatic memory saves for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto for full hooks.";
+    optOut = fromAgentEnv ? "agent_env" : "env";
+    fix = fromAgentEnv
+      ? "MEMORY_HUB_HOOK_MODE in memory-hub/agent.env disables automatic memory saves; set it to auto for full hooks."
+      : "MEMORY_HUB_HOOK_MODE=recall-only disables automatic memory saves for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto for full hooks.";
   } else {
-    optOut = "env";
-    fix = "MEMORY_HUB_HOOK_MODE=save-only disables automatic recall for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto for full hooks.";
+    optOut = fromAgentEnv ? "agent_env" : "env";
+    fix = fromAgentEnv
+      ? "MEMORY_HUB_HOOK_MODE in memory-hub/agent.env disables automatic recall; set it to auto for full hooks."
+      : "MEMORY_HUB_HOOK_MODE=save-only disables automatic recall for this session; unset it or set MEMORY_HUB_HOOK_MODE=auto for full hooks.";
   }
 
   return ignoreFile ? { mode, optOut, ignoreFile, fix } : { mode, optOut, fix };
