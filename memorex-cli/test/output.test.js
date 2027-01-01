@@ -2421,3 +2421,145 @@ test("textOutput formats forget responses with derived synthesis warnings, archi
   );
   assert.equal(cleanText, "Forgotten [agent/42]");
 });
+
+test("textOutput formats store dry-run preview and --check-similar responses with similar_memories", async () => {
+  const dryRunPayload = {
+    stored: false,
+    category: "agent",
+    similar_check_status: "ok",
+    similar_memories: [
+      {
+        category: "agent",
+        id: "a-1",
+        summary: "Switch deployments to rolling updates.",
+        recorded_at: "2026-03-01",
+        provenance: "codex",
+        score: 0.9124,
+      },
+      {
+        category: "agent",
+        id: "a-2",
+        summary: "Canary rollout checklist.",
+        score: Number.NaN,
+      },
+    ],
+  };
+
+  const dryRunText = await render(dryRunPayload, "text");
+  assert.deepEqual(dryRunText.split("\n"), [
+    "Dry run (not stored) [agent]",
+    "Similar memories (2):",
+    "  [agent/a-1] 2026-03-01 Switch deployments to rolling updates. codex (score=0.912)",
+    "  [agent/a-2] Canary rollout checklist.",
+  ]);
+  // JSON and compact output modes remain unchanged.
+  assert.equal(await render(dryRunPayload, "json"), JSON.stringify(dryRunPayload, null, 2));
+  assert.equal(await render(dryRunPayload, "compact"), JSON.stringify(dryRunPayload));
+
+  const storedPayload = {
+    category: "agent",
+    id: "new-1",
+    document: "Switch deployments\n  to rolling updates.",
+    similar_check_status: "ok",
+    similar_memories: [
+      {
+        category: "agent",
+        id: "a-1",
+        summary: "Existing rolling deploy note.",
+        score: 0.85,
+      },
+    ],
+  };
+  const storedText = await render(storedPayload, "text");
+  assert.deepEqual(storedText.split("\n"), [
+    "Stored [agent/new-1] Switch deployments to rolling updates.",
+    "Similar memories (1):",
+    "  [agent/a-1] Existing rolling deploy note. (score=0.85)",
+  ]);
+
+  const emptyDryRun = await render(
+    {
+      stored: false,
+      category: "code",
+      similar_check_status: "ok",
+      similar_memories: [],
+    },
+    "text",
+  );
+  assert.deepEqual(emptyDryRun.split("\n"), [
+    "Dry run (not stored) [code]",
+    "No similar memories found.",
+  ]);
+
+  const emptyStored = await render(
+    {
+      category: "agent",
+      id: 77,
+      summary: "Fresh decision note.",
+      similar_check_status: "ok",
+      similar_memories: [],
+    },
+    "text",
+  );
+  assert.deepEqual(emptyStored.split("\n"), [
+    "Stored [agent/77] Fresh decision note.",
+    "No similar memories found.",
+  ]);
+
+  const unavailableDryRun = await render(
+    {
+      stored: false,
+      category: "agent",
+      similar_check_status: "unavailable",
+      similar_memories: [],
+    },
+    "text",
+  );
+  assert.deepEqual(unavailableDryRun.split("\n"), [
+    "Dry run (not stored) [agent]",
+    "Warning: similar memory lookup was unavailable.",
+  ]);
+
+  const unavailableStored = await render(
+    {
+      category: "agent",
+      id: "new-2",
+      summary: "Stored despite lookup failure.",
+      similar_check_status: "unavailable",
+      similar_memories: [],
+    },
+    "text",
+  );
+  assert.deepEqual(unavailableStored.split("\n"), [
+    "Stored [agent/new-2] Stored despite lookup failure.",
+    "Warning: similar memory lookup was unavailable.",
+  ]);
+
+  // Edge cases: missing category/id and non-record items in similar_memories do not throw.
+  const edgePayload = {
+    similar_memories: [
+      null,
+      "raw-entry",
+      { summary: "missing category and id", score: 0.7 },
+      { category: "agent", id: 0, summary: "Zero ID hit.", score: 0 },
+    ],
+  };
+  const edgeText = await render(edgePayload, "text");
+  assert.deepEqual(edgeText.split("\n"), [
+    "Memory stored",
+    "Similar memories (4):",
+    "  null",
+    "  raw-entry",
+    '  {"summary":"missing category and id","score":0.7}',
+    "  [agent/0] Zero ID hit. (score=0)",
+  ]);
+
+  const dryRunNoCategory = await render(
+    { stored: false, similar_memories: [] },
+    "text",
+  );
+  assert.deepEqual(dryRunNoCategory.split("\n"), [
+    "Dry run (not stored)",
+    "No similar memories found.",
+  ]);
+});
