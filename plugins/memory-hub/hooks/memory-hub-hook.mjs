@@ -461,8 +461,22 @@ function normalizeForClassification(value) {
     .trim();
 }
 
-function wordCount(value) {
-  const words = normalizeForClassification(value).match(/[a-z0-9][a-z0-9_-]*/g);
+const WORD_SEGMENTER = typeof Intl?.Segmenter === 'function'
+  ? new Intl.Segmenter('und', { granularity: 'word' })
+  : null;
+const FALLBACK_WORD_RE = /\p{Script=Han}|\p{Script=Hiragana}+|\p{Script=Katakana}+|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}])(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[\p{L}\p{N}_-])*/gu;
+
+export function wordCount(value) {
+  const normalized = normalizeForClassification(value);
+  if (!normalized) return 0;
+  if (WORD_SEGMENTER) {
+    let count = 0;
+    for (const segment of WORD_SEGMENTER.segment(normalized)) {
+      if (segment.isWordLike) count += 1;
+    }
+    return count;
+  }
+  const words = normalized.match(FALLBACK_WORD_RE);
   return words ? words.length : 0;
 }
 
