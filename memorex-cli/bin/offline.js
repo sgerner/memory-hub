@@ -56,6 +56,7 @@ function isMemoryMutation(pathname, method) {
   if (typeof pathname !== "string" || typeof method !== "string") return false;
   const normalizedMethod = method.toUpperCase();
   if (normalizedMethod === "GET" || normalizedMethod === "HEAD" || normalizedMethod === "OPTIONS") return false;
+  if (/^\/v1\/memories\/preview(?:\?|$)/.test(pathname)) return false;
   return /^\/v1\/memories(?:\/|\?|$)/.test(pathname);
 }
 

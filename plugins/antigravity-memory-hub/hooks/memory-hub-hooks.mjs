@@ -19,6 +19,9 @@ const IGNORE_MARKER = '.memory-hub-ignore';
 const MAX_RECALL_RESULTS = 3;
 const STRONG_MATCH_SCORE = 0.5;
 const MAX_RECALL_QUERY_CODEPOINTS = 1000;
+const SEEN_LEDGER_MAX_ENTRIES = 200;
+// Short, because context compaction can drop injected memories and no hook reports it.
+const SEEN_LEDGER_TTL_MS = 60 * 60 * 1000;
 const TRANSCRIPT_TAIL_CHUNK_BYTES = 64 * 1024;
 const HOOK_SOURCE = 'antigravity-hook';
 
@@ -229,8 +232,12 @@ export function findLatestPlannerResponse(transcriptPath, options) {
   return row ? extractAssistantResponse(row.content) : '';
 }
 
+function sanitizeSegment(value) {
+  return String(value || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
 function turnStateFile(stateDir, conversationId) {
-  return path.join(stateDir, 'turns', `${String(conversationId || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_')}.json`);
+  return path.join(stateDir, 'turns', `${sanitizeSegment(conversationId)}.json`);
 }
 
 async function writeTurnState(stateDir, conversationId, payload) {
@@ -256,6 +263,126 @@ async function deleteTurnState(stateDir, conversationId) {
   } catch {
     // ignore
   }
+}
+
+function seenFile(stateDir, conversationId) {
+  return path.join(stateDir, 'seen', `${sanitizeSegment(conversationId)}.json`);
+}
+
+function pruneSeenEntries(entries, nowMs = Date.now()) {
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+    return {};
+  }
+  const valid = [];
+  for (const [key, ts] of Object.entries(entries)) {
+    if (
+      typeof key === 'string' &&
+      key.length > 0 &&
+      typeof ts === 'number' &&
+      Number.isFinite(ts) &&
+      ts > 0 &&
+      nowMs - ts < SEEN_LEDGER_TTL_MS
+    ) {
+      valid.push([key, ts]);
+    }
+  }
+  if (valid.length > SEEN_LEDGER_MAX_ENTRIES) {
+    valid.sort((a, b) => b[1] - a[1]);
+    valid.length = SEEN_LEDGER_MAX_ENTRIES;
+  }
+  const pruned = {};
+  for (const [key, ts] of valid) {
+    pruned[key] = ts;
+  }
+  return pruned;
+}
+
+async function loadSeenLedger(stateDir, conversationId, nowMs = Date.now()) {
+  const filePath = seenFile(stateDir, conversationId);
+  try {
+    const raw = await fs.promises.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    return pruneSeenEntries(parsed.entries, nowMs);
+  } catch {
+    return {};
+  }
+}
+
+async function saveSeenLedger(stateDir, conversationId, entries, nowMs = Date.now()) {
+  const filePath = seenFile(stateDir, conversationId);
+  const pruned = pruneSeenEntries(entries, nowMs);
+  const payload = JSON.stringify({ version: 1, entries: pruned });
+  const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.promises.writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
+    await fs.promises.rename(tempPath, filePath);
+  } catch {
+    try {
+      await fs.promises.unlink(tempPath);
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+  await removeStaleSeenFiles(path.dirname(filePath), nowMs);
+}
+
+// Best effort: ledgers of finished sessions and orphaned .tmp files.
+async function removeStaleSeenFiles(dir, nowMs) {
+  const names = await fs.promises.readdir(dir).catch(() => []);
+  await Promise.allSettled(names.map(async (name) => {
+    const file = path.join(dir, name);
+    if (nowMs - (await fs.promises.stat(file)).mtimeMs > SEEN_LEDGER_TTL_MS) {
+      await fs.promises.unlink(file);
+    }
+  }));
+}
+
+// Includes the summary so that a memory edited in place is shown again.
+function recallMemoryKey(result) {
+  return createHash('sha256')
+    .update(`${recallCategory(result)}\0${result?.id ?? ''}\0${recallSummaryText(result)}`)
+    .digest('hex');
+}
+
+async function filterSeenRecallResults(stateDir, conversationId, prompt, results) {
+  const cleanConversationId = String(conversationId || '').trim();
+  if (!results.length || !cleanConversationId || !hookDedupEnabled()) {
+    return results;
+  }
+
+  const nowMs = Date.now();
+  const seen = await loadSeenLedger(stateDir, cleanConversationId, nowMs);
+  if (asksForHistory(prompt)) {
+    for (const result of results) {
+      seen[recallMemoryKey(result)] = nowMs;
+    }
+    await saveSeenLedger(stateDir, cleanConversationId, seen, nowMs);
+    return results;
+  }
+
+  const filtered = [];
+  const seenThisTurn = new Set();
+  for (const result of results) {
+    const key = recallMemoryKey(result);
+    if (Object.hasOwn(seen, key) || seenThisTurn.has(key)) {
+      continue;
+    }
+    seenThisTurn.add(key);
+    filtered.push(result);
+  }
+
+  if (filtered.length) {
+    for (const key of seenThisTurn) {
+      seen[key] = nowMs;
+    }
+    await saveSeenLedger(stateDir, cleanConversationId, seen, nowMs);
+  }
+
+  return filtered;
 }
 
 async function gatewayRequest(pathname, { method = 'GET', body, auth = true, admin = false, timeoutMs = 4000 } = {}) {
@@ -369,6 +496,11 @@ export function hookMode(value = process.env.MEMORY_HUB_HOOK_MODE) {
   const mode = String(value ?? '').trim().toLowerCase();
   if (!mode) return 'auto';
   return HOOK_MODES.has(mode) ? mode : 'off';
+}
+
+export function hookDedupEnabled(value = process.env.MEMORY_HUB_HOOK_DEDUP) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return normalized !== '0' && normalized !== 'false' && normalized !== 'off';
 }
 
 function shouldRecall(mode) {
@@ -488,9 +620,14 @@ function normalizeForClassification(value) {
     .trim();
 }
 
-function wordCount(value) {
-  const words = normalizeForClassification(value).match(/[a-z0-9][a-z0-9_-]*/g);
-  return words ? words.length : 0;
+export function wordCount(value) {
+  const normalized = normalizeForClassification(value);
+  // Built at run time: a Node without Intl cannot parse \p{...} and must still load this file.
+  if (new RegExp('(?![a-z])\\p{L}', 'u').test(normalized)) {
+    const segments = new Intl.Segmenter('und', { granularity: 'word' }).segment(normalized);
+    return [...segments].filter((segment) => segment.isWordLike).length;
+  }
+  return normalized.match(/[a-z0-9][a-z0-9_-]*/g)?.length ?? 0;
 }
 
 function isLowInformationPrompt(prompt) {
@@ -708,8 +845,9 @@ async function preInvocation(input) {
     try {
       const results = await recallForPrompt(prompt, input?.cwd || process.cwd());
       recallCompleted = true;
-      if (results.length) {
-        recallText = recallSummary(results);
+      const filtered = await filterSeenRecallResults(stateDir, input?.conversationId, prompt, results);
+      if (filtered.length) {
+        recallText = recallSummary(filtered);
       }
     } catch {}
   }
