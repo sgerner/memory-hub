@@ -313,6 +313,8 @@ class MemoryStore(BaseModel):
     source_agent: str = Field(default="unknown", max_length=120)
     metadata: dict[str, Any] = Field(default_factory=dict)
     related_to: list[str] | None = Field(default=None, max_items=50)
+    check_similar: bool = False
+    dry_run: bool = False
 
     @field_validator("category")
     @classmethod
@@ -1105,6 +1107,7 @@ def _compact_history_item(row: dict[str, Any]) -> dict[str, Any]:
 
 
 RELATED_PREVIEW_CHARS = 240
+DERIVED_SYNTHESIS_LOOKUP_LIMIT = 20
 
 
 def _compact_related_item(row: dict[str, Any]) -> dict[str, Any]:
@@ -1287,6 +1290,10 @@ class LifecycleReason(BaseModel):
     source_agent: str = Field(default="unknown", max_length=120)
 
 
+class ForgetRequest(LifecycleReason):
+    archive_derived_syntheses: bool = False
+
+
 class MemorySupersede(MemoryStore):
     previous_category: str
     previous_id: str
@@ -1315,6 +1322,12 @@ class MemorySupersede(MemoryStore):
     def resolve_default_category(self) -> "MemorySupersede":
         if self.category is None:
             self.category = resolve_supersede_category(self.previous_category)
+        return self
+
+    @model_validator(mode="after")
+    def reject_store_only_options(self) -> "MemorySupersede":
+        if self.check_similar or self.dry_run:
+            raise ValueError("check_similar and dry_run are only supported for memory_store")
         return self
 
 
@@ -1487,12 +1500,54 @@ def protect_mail_identity(category: str, metadata: dict[str, Any]) -> None:
         raise HTTPException(403, "Mailbox identity is managed by ingestion")
 
 
+SIMILAR_CHECK_LIMIT = 3
+
+
 class MemoryService:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
 
+    async def _find_similar_memories(
+        self, item: MemoryStore
+    ) -> tuple[list[dict[str, Any]], Literal["ok", "unavailable"]]:
+        query = item.content.strip()[:1000] or item.content[:1000]
+        project = _extract_project_value(item.metadata)
+        try:
+            recall_result = await self.recall(
+                MemoryRecall(
+                    query=query,
+                    categories=[item.category],
+                    project=project,
+                    compact=True,
+                    limit=SIMILAR_CHECK_LIMIT,
+                    include_inactive=False,
+                )
+            )
+            hits = recall_result.get("results")
+            if not isinstance(hits, list):
+                return [], "unavailable"
+            return hits[:SIMILAR_CHECK_LIMIT], "ok"
+        except Exception as exc:
+            logger.warning(
+                "Pre-write similarity lookup unavailable for category=%s: %s",
+                item.category,
+                exc,
+            )
+            return [], "unavailable"
+
     async def store(self, item: MemoryStore) -> dict[str, Any]:
         protect_mail_identity(item.category, item.metadata)
+        similar_memories: list[dict[str, Any]] | None = None
+        similar_check_status: Literal["ok", "unavailable"] | None = None
+        if item.check_similar or item.dry_run:
+            similar_memories, similar_check_status = await self._find_similar_memories(item)
+            if item.dry_run:
+                return {
+                    "stored": False,
+                    "category": item.category,
+                    "similar_memories": similar_memories,
+                    "similar_check_status": similar_check_status,
+                }
         metadata = {
             **item.metadata,
             "source": item.metadata.get("source", "agent"),
@@ -1509,7 +1564,14 @@ class MemoryService:
         if item.related_to:
             payload["related_to"] = item.related_to
         result = await self.backend.post("/remember", payload)
-        return redact_row(item.category, {"category": item.category, **result["memory"]})
+        stored = redact_row(item.category, {"category": item.category, **result["memory"]})
+        if item.check_similar:
+            return {
+                **stored,
+                "similar_memories": similar_memories if similar_memories is not None else [],
+                "similar_check_status": similar_check_status or "unavailable",
+            }
+        return stored
 
     async def recall(self, request: MemoryRecall) -> dict[str, Any]:
         started = time.monotonic()
@@ -2452,8 +2514,55 @@ class MemoryService:
             request,
         )
 
-    async def forget(self, category: str, memory_id: str, request: LifecycleReason) -> dict[str, Any]:
-        return await self._set_lifecycle(
+    @staticmethod
+    def _format_derived_syntheses_warning(
+        derived_syntheses: list[dict[str, Any]],
+        *,
+        truncated: bool = False,
+        archived_derived_syntheses: list[dict[str, Any]] | None = None,
+        failed_derived_syntheses: list[dict[str, Any]] | None = None,
+        lookup_unavailable: bool = False,
+    ) -> str | None:
+        if lookup_unavailable:
+            return "Derived synthesis lookup was unavailable; review related syntheses manually."
+        if archived_derived_syntheses is not None or failed_derived_syntheses is not None:
+            failed = failed_derived_syntheses or []
+            if failed:
+                failed_ids = ", ".join(f"{item['category']}/{item['id']}" for item in failed)
+                count = len(failed)
+                noun = "synthesis" if count == 1 else "syntheses"
+                suffix = " (additional derived syntheses may exist)" if truncated else ""
+                return (
+                    f"Failed to archive {count} derived {noun} ({failed_ids}){suffix}. "
+                    "Review or archive them manually."
+                )
+            if truncated:
+                return (
+                    "Derived synthesis lookup was truncated; additional active derived syntheses "
+                    "may still reference this note."
+                )
+            return None
+        if not derived_syntheses:
+            if truncated:
+                return (
+                    "Derived synthesis lookup was truncated; additional active derived syntheses "
+                    "may still reference this note."
+                )
+            return None
+        ids = ", ".join(f"{item['category']}/{item['id']}" for item in derived_syntheses)
+        count = len(derived_syntheses)
+        noun = (
+            "active derived synthesis still references"
+            if count == 1
+            else "active derived syntheses still reference"
+        )
+        suffix = " (more may exist)" if truncated else ""
+        return f"{count} {noun} this note ({ids}){suffix}. Review or archive them if needed."
+
+    async def forget(
+        self, category: str, memory_id: str, request: ForgetRequest | LifecycleReason
+    ) -> dict[str, Any]:
+        result = await self._set_lifecycle(
             category,
             memory_id,
             "forgotten",
@@ -2462,6 +2571,131 @@ class MemoryService:
             "forgotten_by",
             request,
         )
+        if category != "agent":
+            return result
+
+        archive_derived = bool(getattr(request, "archive_derived_syntheses", False))
+        try:
+            related = await self.backend.get(
+                f"/memories/agent/{quote(memory_id, safe='')}/related",
+                {
+                    "categories": "agent",
+                    "limit": DERIVED_SYNTHESIS_LOOKUP_LIMIT,
+                    "document_limit": RELATED_PREVIEW_CHARS,
+                    "include_inactive": False,
+                },
+            )
+        except (HTTPException, httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "Derived synthesis lookup failed after forgetting agent/%s: %s",
+                memory_id,
+                exc,
+            )
+            response: dict[str, Any] = {
+                **result,
+                "derived_syntheses": [],
+                "derived_syntheses_truncated": False,
+                "derived_syntheses_lookup_unavailable": True,
+                "warning": self._format_derived_syntheses_warning([], lookup_unavailable=True),
+            }
+            if archive_derived:
+                response["archived_derived_syntheses"] = []
+                response["failed_derived_syntheses"] = []
+            return response
+
+        seen_ids: set[str] = set()
+        derived_syntheses: list[dict[str, Any]] = []
+        for row in related.get("referenced_by") or []:
+            if not isinstance(row, dict):
+                continue
+            if row.get("category") != "agent":
+                continue
+            if row.get("missing") or row.get("inactive"):
+                continue
+            raw_id = row.get("id")
+            if raw_id is None:
+                continue
+            row_id = str(raw_id)
+            if row_id == str(memory_id) or row_id in seen_ids:
+                continue
+            meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            if meta.get("source") != "reflection_worker":
+                continue
+            if lifecycle_status_for(row).lower() != "active":
+                continue
+            seen_ids.add(row_id)
+            derived_syntheses.append(_compact_related_item(row))
+
+        truncated = bool(related.get("truncated"))
+        response = {
+            **result,
+            "derived_syntheses": derived_syntheses,
+            "derived_syntheses_truncated": truncated,
+        }
+
+        if archive_derived:
+            archived_derived_syntheses: list[dict[str, Any]] = []
+            failed_derived_syntheses: list[dict[str, Any]] = []
+            archive_reason = _clip_text(
+                f"Source memory agent/{memory_id} forgotten: {request.reason}", 500
+            )
+            for item in derived_syntheses:
+                try:
+                    await self.backend.post(
+                        "/update",
+                        {
+                            "category": item["category"],
+                            "id": item["id"],
+                            "metadata": {
+                                "lifecycle_status": "archived",
+                                "archived_at": utc_now(),
+                                "archive_reason": archive_reason,
+                                "archived_by": request.source_agent,
+                                "modified_by": request.source_agent,
+                            },
+                        },
+                    )
+                    archived_derived_syntheses.append({**item, "lifecycle_status": "archived"})
+                except HTTPException as exc:
+                    failed_derived_syntheses.append(
+                        {
+                            "category": item["category"],
+                            "id": item["id"],
+                            "error": str(exc.detail),
+                        }
+                    )
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.warning(
+                        "Failed to archive derived synthesis %s/%s while forgetting agent/%s: %s",
+                        item["category"],
+                        item["id"],
+                        memory_id,
+                        exc,
+                    )
+                    failed_derived_syntheses.append(
+                        {
+                            "category": item["category"],
+                            "id": item["id"],
+                            "error": "Memory backend unavailable",
+                        }
+                    )
+            response["archived_derived_syntheses"] = archived_derived_syntheses
+            response["failed_derived_syntheses"] = failed_derived_syntheses
+            warning = self._format_derived_syntheses_warning(
+                derived_syntheses,
+                truncated=truncated,
+                archived_derived_syntheses=archived_derived_syntheses,
+                failed_derived_syntheses=failed_derived_syntheses,
+            )
+        else:
+            warning = self._format_derived_syntheses_warning(
+                derived_syntheses,
+                truncated=truncated,
+            )
+
+        if warning:
+            response["warning"] = warning
+        return response
 
     async def restore(self, category: str, memory_id: str, request: LifecycleReason) -> dict[str, Any]:
         memory = await self.get_memory(category, memory_id, include_document=False)
@@ -2613,6 +2847,8 @@ async def memory_store(
     source_agent: str = "unknown",
     metadata: dict[str, Any] | None = None,
     related_to: list[str] | None = None,
+    check_similar: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Store a durable agent memory: a decision, rule, cause, preference or procedure. Do not store progress, merge or cleanup reports, or summaries of a change that its diff already shows."""
     return await service.store(
@@ -2626,6 +2862,8 @@ async def memory_store(
             source_agent=source_agent,
             metadata=metadata or {},
             related_to=related_to,
+            check_similar=check_similar,
+            dry_run=dry_run,
         )
     )
 
@@ -2916,13 +3154,23 @@ async def memory_archive(
 
 @mcp.tool()
 async def memory_forget(
-    category: str, memory_id: str, reason: str, source_agent: str = "unknown"
+    category: str,
+    memory_id: str,
+    reason: str,
+    source_agent: str = "unknown",
+    archive_derived_syntheses: bool = False,
 ) -> dict[str, Any]:
-    """Soft-delete a memory from normal recall; physical purging remains administrative."""
+    """Soft-delete a memory and optionally archive its active derived syntheses."""
     require_category(category)
     require_memory_id(memory_id)
     return await service.forget(
-        category, memory_id, LifecycleReason(reason=reason, source_agent=source_agent)
+        category,
+        memory_id,
+        ForgetRequest(
+            reason=reason,
+            source_agent=source_agent,
+            archive_derived_syntheses=archive_derived_syntheses,
+        ),
     )
 
 
@@ -3198,6 +3446,11 @@ async def store_memory(item: MemoryStore) -> dict[str, Any]:
     return await service.store(item)
 
 
+@app.post("/v1/memories/preview", dependencies=[Depends(require_gateway_token)])
+async def preview_memory(item: MemoryStore) -> dict[str, Any]:
+    return await service.store(item.model_copy(update={"dry_run": True}))
+
+
 @app.post("/v1/recall", dependencies=[Depends(require_gateway_token)])
 async def recall_memory(request: MemoryRecall) -> dict[str, Any]:
     return await service.recall(request)
@@ -3304,7 +3557,7 @@ async def archive_memory(
     "/v1/memories/{category}/{memory_id}/forget", dependencies=[Depends(require_gateway_token)]
 )
 async def forget_memory(
-    category: str, memory_id: str, request: LifecycleReason
+    category: str, memory_id: str, request: ForgetRequest
 ) -> dict[str, Any]:
     require_category(category)
     require_memory_id(memory_id)

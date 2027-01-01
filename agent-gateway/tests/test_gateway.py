@@ -10483,6 +10483,319 @@ def test_supersede_treats_blank_category_as_omitted(monkeypatch):
             )
 
 
+def test_store_default_skips_similarity_lookup_and_preserves_response_shape(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Use uv for Python virtual environments.",
+                "metadata": {"project": "alpha"},
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["id"] == "new-1"
+        assert body["category"] == "agent"
+        assert "stored" not in body
+        assert "similar_memories" not in body
+        assert "similar_check_status" not in body
+
+        resp_explicit_false = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Another default write.",
+                "check_similar": False,
+                "dry_run": False,
+            },
+        )
+        assert resp_explicit_false.status_code == 200
+        body_false = resp_explicit_false.json()
+        assert "stored" not in body_false
+        assert "similar_memories" not in body_false
+        assert "similar_check_status" not in body_false
+
+    paths = [path for path, _ in module.service.backend.calls]
+    assert paths == ["/remember", "/remember"]
+
+
+def test_store_dry_run_and_check_similar_scope_active_project_and_cap_three(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class ScopedSearchBackend(FakeBackend):
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search":
+                self.calls.append((path, payload))
+                return {
+                    "results": [
+                        {
+                            "id": "a-1",
+                            "document": "Deploy with blue-green strategy.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "alpha",
+                                "recorded_at": "2026-03-01T10:00:00Z",
+                                "created_by": "codex",
+                            },
+                            "score": 0.95,
+                        },
+                        {
+                            "id": "inactive-1",
+                            "document": "Old archived deploy rule.",
+                            "metadata": {
+                                "lifecycle_status": "archived",
+                                "project": "alpha",
+                                "recorded_at": "2026-02-01T10:00:00Z",
+                            },
+                            "score": 0.94,
+                        },
+                        {
+                            "id": "other-proj-1",
+                            "document": "Deploy rule for beta.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "beta",
+                                "recorded_at": "2026-03-02T10:00:00Z",
+                            },
+                            "score": 0.93,
+                        },
+                        {
+                            "id": "a-2",
+                            "document": "Run smoke tests before switching traffic.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "alpha",
+                                "recorded_at": "2026-03-03T10:00:00Z",
+                                "created_by": "claude",
+                            },
+                            "score": 0.90,
+                        },
+                        {
+                            "id": "a-3",
+                            "document": "Keep canary metrics green for 15 minutes.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "alpha",
+                                "recorded_at": "2026-03-04T10:00:00Z",
+                            },
+                            "score": 0.88,
+                        },
+                        {
+                            "id": "a-4",
+                            "document": "Fourth match should be capped out.",
+                            "metadata": {
+                                "lifecycle_status": "active",
+                                "project": "alpha",
+                                "recorded_at": "2026-03-05T10:00:00Z",
+                            },
+                            "score": 0.85,
+                        },
+                    ]
+                }
+            return await super().post(path, payload)
+
+    backend = ScopedSearchBackend()
+    module.service.backend = backend
+
+    with TestClient(module.app) as client:
+        # 1. dry_run=True previews up to 3 active project-scoped compact hits and skips /remember.
+        dry_resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Switch deployments to rolling updates." + (" extra" * 300),
+                "category": "agent",
+                "metadata": {"project": "alpha"},
+                "dry_run": True,
+            },
+        )
+        assert dry_resp.status_code == 200
+        dry_body = dry_resp.json()
+        assert dry_body["stored"] is False
+        assert dry_body["similar_check_status"] == "ok"
+        assert [hit["id"] for hit in dry_body["similar_memories"]] == ["a-1", "a-2", "a-3"]
+        for hit in dry_body["similar_memories"]:
+            assert hit["category"] == "agent"
+            assert isinstance(hit["summary"], str) and hit["summary"]
+            assert hit["recorded_at"].startswith("2026-03-")
+            assert "provenance" in hit
+        assert [p for p, _ in backend.calls] == ["/search"]
+        search_payload = backend.calls[0][1]
+        assert search_payload["category"] == "agent"
+        assert search_payload["project"] == "alpha"
+        assert search_payload["include_inactive"] is False
+        assert len(search_payload["query"]) <= 1000
+
+        # 2. check_similar=True with dry_run=False searches first, then writes and attaches similar_memories.
+        backend.calls.clear()
+        store_resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Switch deployments to rolling updates.",
+                "category": "agent",
+                "metadata": {"repo": "alpha"},
+                "check_similar": True,
+                "dry_run": False,
+            },
+        )
+        assert store_resp.status_code == 200
+        store_body = store_resp.json()
+        assert store_body["id"] == "new-1"
+        assert store_body["category"] == "agent"
+        assert store_body["similar_check_status"] == "ok"
+        assert [hit["id"] for hit in store_body["similar_memories"]] == ["a-1", "a-2", "a-3"]
+        assert [p for p, _ in backend.calls] == ["/search", "/remember"]
+
+    # 3. FastMCP memory_store forwards check_similar and dry_run.
+    backend.calls.clear()
+    mcp_dry = asyncio.run(
+        module.memory_store(
+            content="Switch deployments to rolling updates.",
+            metadata={"project": "alpha"},
+            dry_run=True,
+        )
+    )
+    assert mcp_dry["stored"] is False
+    assert mcp_dry["similar_check_status"] == "ok"
+    assert [hit["id"] for hit in mcp_dry["similar_memories"]] == ["a-1", "a-2", "a-3"]
+    assert [p for p, _ in backend.calls] == ["/search"]
+
+    backend.calls.clear()
+    mcp_check = asyncio.run(
+        module.memory_store(
+            content="Switch deployments to rolling updates.",
+            metadata={"project": "alpha"},
+            check_similar=True,
+        )
+    )
+    assert mcp_check["id"] == "new-1"
+    assert mcp_check["similar_check_status"] == "ok"
+    assert [hit["id"] for hit in mcp_check["similar_memories"]] == ["a-1", "a-2", "a-3"]
+    assert [p for p, _ in backend.calls] == ["/search", "/remember"]
+
+
+def test_store_similarity_check_fails_open_on_search_error_or_timeout(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    class FailingSearchBackend(FakeBackend):
+        def __init__(self, exc: Exception) -> None:
+            super().__init__()
+            self.exc = exc
+
+        async def post(self, path: str, payload: dict) -> dict:
+            if path == "/search":
+                self.calls.append((path, payload))
+                raise self.exc
+            return await super().post(path, payload)
+
+    with TestClient(module.app) as client:
+        for exc in (
+            httpx.ReadTimeout("search timed out"),
+            HTTPException(status_code=503, detail="backend down"),
+            TimeoutError("timed out"),
+        ):
+            backend = FailingSearchBackend(exc)
+            module.service.backend = backend
+            # Non-dry-run write fails open and still writes to /remember.
+            resp = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={
+                    "content": "Keep API pagination cursor-based.",
+                    "check_similar": True,
+                    "dry_run": False,
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["id"] == "new-1"
+            assert body["similar_memories"] == []
+            assert body["similar_check_status"] == "unavailable"
+            assert [p for p, _ in backend.calls] == ["/search", "/remember"]
+
+            # dry_run returns stored: false and unavailable without writing.
+            backend.calls.clear()
+            dry_resp = client.post(
+                "/v1/memories",
+                headers=headers,
+                json={
+                    "content": "Keep API pagination cursor-based.",
+                    "dry_run": True,
+                },
+            )
+            assert dry_resp.status_code == 200
+            dry_body = dry_resp.json()
+            assert dry_body["stored"] is False
+            assert dry_body["similar_memories"] == []
+            assert dry_body["similar_check_status"] == "unavailable"
+            assert [p for p, _ in backend.calls] == ["/search"]
+
+
+def test_store_dry_run_enforces_category_and_mail_identity_permissions(monkeypatch):
+    monkeypatch.setenv("MEMORY_CATEGORIES", "agent")
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        # Restricted category is rejected before any search or write.
+        resp = client.post(
+            "/v1/memories",
+            headers=headers,
+            json={
+                "content": "Trying to probe disabled category.",
+                "category": "emails",
+                "dry_run": True,
+            },
+        )
+        assert resp.status_code == 422
+        assert module.service.backend.calls == []
+
+
+def test_memory_preview_forces_dry_run_and_never_writes(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        response = client.post(
+            "/v1/memories/preview",
+            headers=headers,
+            json={"content": "Preview this rule.", "dry_run": False},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["stored"] is False
+    assert [path for path, _ in module.service.backend.calls] == ["/search"]
+
+
+@pytest.mark.parametrize("flag", ["dry_run", "check_similar"])
+def test_memory_supersede_rejects_store_only_flags_before_write(monkeypatch, flag):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    with TestClient(module.app) as client:
+        response = client.post(
+            "/v1/memories/supersede",
+            headers=headers,
+            json={
+                "previous_category": "agent",
+                "previous_id": "old-1",
+                "content": "Replacement rule.",
+                flag: True,
+            },
+        )
+
+    assert response.status_code == 422
+    assert module.service.backend.calls == []
+
+
+
 def test_store_signature_omits_supersedes_id_and_gateway_forwards_link_guard_422(monkeypatch):
     import inspect
 
@@ -10530,6 +10843,359 @@ def test_store_signature_omits_supersedes_id_and_gateway_forwards_link_guard_422
     assert [path for path, _ in module.service.backend.calls] == ["/remember", "/supersede"]
     assert "supersedes_id" not in module.service.backend.calls[0][1]["metadata"]
     assert "supersedes_id" not in module.service.backend.calls[1][1]["metadata"]
+
+
+def test_forget_agent_returns_active_derived_syntheses_and_keeps_them_active_by_default(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    updates: list[dict] = []
+    related_calls: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/update":
+            payload = module.json.loads(request.content)
+            updates.append(payload)
+            return httpx.Response(200, json={"success": True})
+        if request.method == "GET" and request.url.path == "/memories/agent/42/related":
+            related_calls.append((request.url.path, dict(request.url.params)))
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "requested": {"category": "agent", "id": "42"},
+                    "related_to": [],
+                    "referenced_by": [
+                        {
+                            "category": "agent",
+                            "id": "99",
+                            "document": "Weekly synthesis covering note 42 and deployment rules.",
+                            "metadata": {
+                                "source": "reflection_worker",
+                                "kind": "synthesis",
+                                "lifecycle_status": "active",
+                                "recorded_at": "2026-08-01T10:00:00Z",
+                            },
+                        },
+                        {
+                            "category": "agent",
+                            "id": "100",
+                            "document": "Archived reflection synthesis should be excluded.",
+                            "metadata": {
+                                "source": "reflection_worker",
+                                "kind": "synthesis",
+                                "lifecycle_status": "archived",
+                            },
+                        },
+                        {
+                            "category": "agent",
+                            "id": "101",
+                            "document": "Manual agent note referencing 42 should be excluded.",
+                            "metadata": {
+                                "source": "agent",
+                                "lifecycle_status": "active",
+                            },
+                        },
+                        {
+                            "category": "agent",
+                            "id": "99",
+                            "document": "Duplicate entry should be deduplicated.",
+                            "metadata": {
+                                "source": "reflection_worker",
+                                "lifecycle_status": "active",
+                            },
+                        },
+                    ],
+                    "truncated": True,
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test", transport=httpx.MockTransport(handler)
+    )
+    module.service.backend = module.backend
+    with TestClient(module.app) as client:
+        res = client.post(
+            "/v1/memories/agent/42/forget",
+            headers=headers,
+            json={"reason": "Contains stale secret", "source_agent": "alice"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "forgotten"
+        assert body["derived_syntheses_truncated"] is True
+        assert len(body["derived_syntheses"]) == 1
+        synth = body["derived_syntheses"][0]
+        assert synth["category"] == "agent"
+        assert synth["id"] == "99"
+        assert synth["lifecycle_status"] == "active"
+        assert "Weekly synthesis" in synth["document"]
+        assert "archived_derived_syntheses" not in body
+        assert "failed_derived_syntheses" not in body
+        assert "agent/99" in body["warning"]
+        assert "more may exist" in body["warning"]
+
+    # Primary forget was the only /update call; synthesis remained active.
+    assert len(updates) == 1
+    assert updates[0]["id"] == "42"
+    assert updates[0]["metadata"]["lifecycle_status"] == "forgotten"
+    assert len(related_calls) == 1
+    assert related_calls[0][1] == {
+        "categories": "agent",
+        "limit": "20",
+        "document_limit": str(module.RELATED_PREVIEW_CHARS),
+        "include_inactive": "false",
+    }
+
+
+def test_forget_agent_archives_derived_syntheses_and_reports_partial_failures(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    updates: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/update":
+            payload = module.json.loads(request.content)
+            updates.append(payload)
+            if payload["id"] == "202":
+                return httpx.Response(503, json={"detail": "Backend busy"})
+            return httpx.Response(200, json={"success": True})
+        if request.method == "GET" and request.url.path == "/memories/agent/42/related":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "requested": {"category": "agent", "id": "42"},
+                    "related_to": [],
+                    "referenced_by": [
+                        {
+                            "category": "agent",
+                            "id": "201",
+                            "document": "First derived synthesis.",
+                            "metadata": {"source": "reflection_worker", "lifecycle_status": "active"},
+                        },
+                        {
+                            "category": "agent",
+                            "id": "202",
+                            "document": "Second derived synthesis.",
+                            "metadata": {"source": "reflection_worker", "lifecycle_status": "active"},
+                        },
+                    ],
+                    "truncated": False,
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test", transport=httpx.MockTransport(handler)
+    )
+    module.service.backend = module.backend
+    with TestClient(module.app) as client:
+        res = client.post(
+            "/v1/memories/agent/42/forget",
+            headers=headers,
+            json={
+                "reason": "Sensitive credential",
+                "source_agent": "security-bot",
+                "archive_derived_syntheses": True,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "forgotten"
+        assert [item["id"] for item in body["derived_syntheses"]] == ["201", "202"]
+        assert [item["id"] for item in body["archived_derived_syntheses"]] == ["201"]
+        assert body["archived_derived_syntheses"][0]["lifecycle_status"] == "archived"
+        assert len(body["failed_derived_syntheses"]) == 1
+        assert body["failed_derived_syntheses"][0]["id"] == "202"
+        assert "agent/202" in body["warning"]
+
+    assert len(updates) == 3
+    archive_update = updates[1]
+    assert archive_update["category"] == "agent"
+    assert archive_update["id"] == "201"
+    meta = archive_update["metadata"]
+    assert meta["lifecycle_status"] == "archived"
+    assert meta["archived_by"] == "security-bot"
+    assert meta["modified_by"] == "security-bot"
+    assert "agent/42" in meta["archive_reason"]
+    assert "Sensitive credential" in meta["archive_reason"]
+    assert meta["archived_at"]
+
+
+def test_forget_non_agent_skips_related_lookup_and_preserves_shape(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+    related_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal related_called
+        if request.method == "POST" and request.url.path == "/update":
+            return httpx.Response(200, json={"success": True})
+        if "/related" in request.url.path:
+            related_called = True
+            return httpx.Response(500, json={"detail": "should not be called"})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test", transport=httpx.MockTransport(handler)
+    )
+    module.service.backend = module.backend
+    with TestClient(module.app) as client:
+        res = client.post(
+            "/v1/memories/emails/e1/forget",
+            headers=headers,
+            json={"reason": "Outdated email", "source_agent": "alice", "archive_derived_syntheses": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body == {"category": "emails", "id": "e1", "status": "forgotten", "success": True}
+        assert related_called is False
+
+
+def test_forget_agent_handles_related_lookup_errors_and_timeouts_fail_open(monkeypatch):
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    for mode in ("timeout", "http_503"):
+        module = app(monkeypatch)
+
+        def handler(request: httpx.Request, current_mode: str = mode) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/update":
+                return httpx.Response(200, json={"success": True})
+            if request.method == "GET" and request.url.path == "/memories/agent/77/related":
+                if current_mode == "timeout":
+                    raise httpx.ReadTimeout("related lookup timed out")
+                return httpx.Response(503, json={"detail": "Related lookup unavailable"})
+            return httpx.Response(404, json={"detail": "Not Found"})
+
+        module.backend.client = httpx.AsyncClient(
+            base_url="http://backend.test", transport=httpx.MockTransport(handler)
+        )
+        module.service.backend = module.backend
+        with TestClient(module.app) as client:
+            res = client.post(
+                "/v1/memories/agent/77/forget",
+                headers=headers,
+                json={"reason": "Cleanup", "source_agent": "alice", "archive_derived_syntheses": True},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["status"] == "forgotten"
+            assert body["derived_syntheses"] == []
+            assert body["derived_syntheses_truncated"] is False
+            assert body["derived_syntheses_lookup_unavailable"] is True
+            assert body["archived_derived_syntheses"] == []
+            assert body["failed_derived_syntheses"] == []
+            assert "unavailable" in body["warning"].lower()
+
+
+def test_forget_agent_warns_when_related_lookup_is_truncated_without_matches(monkeypatch):
+    module = app(monkeypatch)
+    headers = {"Authorization": "Bearer gateway-test"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/update":
+            return httpx.Response(200, json={"success": True})
+        if request.method == "GET" and request.url.path == "/memories/agent/77/related":
+            return httpx.Response(
+                200,
+                json={"success": True, "referenced_by": [], "truncated": True},
+            )
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    module.backend.client = httpx.AsyncClient(
+        base_url="http://backend.test", transport=httpx.MockTransport(handler)
+    )
+    module.service.backend = module.backend
+    with TestClient(module.app) as client:
+        res = client.post(
+            "/v1/memories/agent/77/forget",
+            headers=headers,
+            json={"reason": "Cleanup", "source_agent": "alice"},
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["derived_syntheses"] == []
+    assert body["derived_syntheses_truncated"] is True
+    assert "warning" in body
+    assert "truncated" in body["warning"].lower()
+    assert "additional active derived syntheses" in body["warning"]
+
+
+def test_fastmcp_memory_forget_accepts_archive_derived_syntheses(monkeypatch):
+    module = app(monkeypatch)
+
+    class DerivedBackend(FakeBackend):
+        async def get(self, path: str, params: dict | None = None) -> dict:
+            self.calls.append((path, params or {}))
+            return {
+                "referenced_by": [
+                    {
+                        "category": "agent",
+                        "id": "99",
+                        "document": "Derived weekly synthesis.",
+                        "metadata": {
+                            "source": "reflection_worker",
+                            "lifecycle_status": "active",
+                        },
+                    }
+                ],
+                "truncated": False,
+            }
+
+    backend = DerivedBackend()
+    module.service.backend = backend
+    headers = {
+        "Authorization": "Bearer gateway-test",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(module.app) as client:
+        listed = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 301, "method": "tools/list", "params": {}},
+        )
+        assert listed.status_code == 200
+        forget_tool = next(
+            tool for tool in listed.json()["result"]["tools"] if tool["name"] == "memory_forget"
+        )
+        assert forget_tool["inputSchema"]["properties"]["archive_derived_syntheses"]["type"] == "boolean"
+        assert "archive_derived_syntheses" not in forget_tool["inputSchema"].get("required", [])
+
+        called = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_forget",
+                    "arguments": {
+                        "category": "agent",
+                        "memory_id": "42",
+                        "reason": "Sensitive note",
+                        "source_agent": "codex",
+                        "archive_derived_syntheses": True,
+                    },
+                },
+            },
+        )
+        assert called.status_code == 200
+        body = called.json()["result"]
+        assert body.get("isError") is not True
+        result = module.json.loads(body["content"][0]["text"])
+        assert result["archived_derived_syntheses"][0]["id"] == "99"
+        assert result["archived_derived_syntheses"][0]["lifecycle_status"] == "archived"
+
+    assert [path for path, _ in backend.calls] == [
+        "/update",
+        "/memories/agent/42/related",
+        "/update",
+    ]
 
 
 

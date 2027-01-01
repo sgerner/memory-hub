@@ -46,6 +46,59 @@ export const load: PageServerLoad = async ({ params, url, request, parent, isDat
 
 type LifecycleAction = 'archive' | 'forget' | 'restore';
 
+type DerivedSynthesisRef = {
+	category?: string;
+	id?: string | number;
+};
+
+type LifecycleResponse = {
+	derived_syntheses?: DerivedSynthesisRef[];
+	derived_syntheses_truncated?: boolean;
+	derived_syntheses_lookup_unavailable?: boolean;
+	warning?: string;
+};
+
+function formatForgetMessage(response: LifecycleResponse | null): string {
+	const syntheses = Array.isArray(response?.derived_syntheses)
+		? response.derived_syntheses.filter(
+				(item): item is DerivedSynthesisRef =>
+					Boolean(
+						item &&
+							typeof item === 'object' &&
+							item.id !== undefined &&
+							item.id !== null &&
+							String(item.id).trim()
+					)
+			)
+		: [];
+	const warning = response?.warning?.trim();
+	if (warning) {
+		return `Memory forgotten. Warning: ${warning}`;
+	}
+	if (response?.derived_syntheses_lookup_unavailable) {
+		return 'Memory forgotten. Warning: Derived synthesis lookup was unavailable; review related syntheses manually.';
+	}
+	if (syntheses.length === 0) {
+		if (response?.derived_syntheses_truncated) {
+			return 'Memory forgotten. Warning: Derived synthesis lookup was truncated; additional active derived syntheses may still reference this note.';
+		}
+		return 'Memory forgotten.';
+	}
+	const ids = syntheses.map((item) => {
+		const synthId = String(item.id).trim();
+		const synthCategory =
+			typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'agent';
+		return `${synthCategory}/${synthId}`;
+	});
+	const count = syntheses.length;
+	const noun =
+		count === 1
+			? 'active derived synthesis still references'
+			: 'active derived syntheses still reference';
+	const suffix = response?.derived_syntheses_truncated ? ' (more may exist)' : '';
+	return `Memory forgotten. Warning: ${count} ${noun} this note (${ids.join(', ')})${suffix}. Review or archive them if needed.`;
+}
+
 async function changeLifecycle(
 	params: { category: string; id: string },
 	request: Request,
@@ -64,14 +117,18 @@ async function changeLifecycle(
 			: action === 'archive'
 				? 'Archived from dashboard'
 				: 'Forgotten from dashboard';
+	let response: LifecycleResponse | null = null;
 	try {
-		await gateway(`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}/${action}`, {
-			method: 'POST',
-			body: JSON.stringify({
-				reason: customReason || defaultReason,
-				source_agent: 'dashboard'
-			})
-		});
+		response = await gateway<LifecycleResponse>(
+			`/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(id)}/${action}`,
+			{
+				method: 'POST',
+				body: JSON.stringify({
+					reason: customReason || defaultReason,
+					source_agent: 'dashboard'
+				})
+			}
+		);
 	} catch (cause) {
 		if (isHttpError(cause)) {
 			return fail(cause.status, {
@@ -94,7 +151,7 @@ async function changeLifecycle(
 				? 'Memory restored.'
 				: action === 'archive'
 					? 'Memory archived.'
-					: 'Memory forgotten.'
+					: formatForgetMessage(response)
 	};
 }
 

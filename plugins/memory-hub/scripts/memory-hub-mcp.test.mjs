@@ -278,4 +278,114 @@ for (const target of MCP_SERVERS) {
     assert.ok(!nonAgentRes.isError, `memory_store failed for category=notes: ${nonAgentRes.content?.[0]?.text}`);
     assert.deepEqual(gateway.requests.at(-1).body.metadata, {});
   });
+
+  test(`${target.name} memory_store forwards checkSimilar and dryRun and omits them by default`, async (t) => {
+    const gateway = await startMockGateway(t);
+    const client = await connectMcpClient(t, target.script, gateway.url);
+
+    const { tools } = await client.listTools();
+    const storeSchema = tools.find((tool) => tool.name === 'memory_store')?.inputSchema;
+    assert.ok(storeSchema, 'memory_store should be registered');
+    assert.equal(storeSchema.properties.checkSimilar?.type, 'boolean');
+    assert.equal(storeSchema.properties.dryRun?.type, 'boolean');
+
+    // Default call omits check_similar and dry_run.
+    const defaultRes = await client.callTool({
+      name: 'memory_store',
+      arguments: { content: 'Default MCP write.' },
+    });
+    assert.ok(!defaultRes.isError, `memory_store default failed: ${defaultRes.content?.[0]?.text}`);
+    const defaultBody = gateway.requests.at(-1).body;
+    assert.equal(gateway.requests.at(-1).path, "/v1/memories");
+    assert.equal('check_similar' in defaultBody, false);
+    assert.equal('dry_run' in defaultBody, false);
+
+    // checkSimilar: true forwards check_similar: true.
+    const checkRes = await client.callTool({
+      name: 'memory_store',
+      arguments: { content: 'Check similar MCP write.', checkSimilar: true },
+    });
+    assert.ok(!checkRes.isError, `memory_store checkSimilar failed: ${checkRes.content?.[0]?.text}`);
+    const checkBody = gateway.requests.at(-1).body;
+    assert.equal(gateway.requests.at(-1).path, "/v1/memories");
+    assert.equal(checkBody.check_similar, true);
+    assert.equal('dry_run' in checkBody, false);
+
+    // dryRun: true forwards dry_run: true.
+    const dryRes = await client.callTool({
+      name: 'memory_store',
+      arguments: { content: 'Dry run MCP write.', dryRun: true },
+    });
+    assert.ok(!dryRes.isError, `memory_store dryRun failed: ${dryRes.content?.[0]?.text}`);
+    const dryBody = gateway.requests.at(-1).body;
+    assert.equal(gateway.requests.at(-1).path, "/v1/memories/preview");
+    assert.equal(dryBody.dry_run, true);
+    assert.equal('check_similar' in dryBody, false);
+  });
+
+  test(`${target.name} memory_forget forwards optional archiveDerivedSyntheses and surfaces derived_syntheses`, async (t) => {
+    const requests = [];
+    let gatewayResponse = {
+      category: 'agent',
+      id: '42',
+      status: 'forgotten',
+      success: true,
+      derived_syntheses: [
+        { category: 'agent', id: '99', document: 'Synthesis preview', lifecycle_status: 'active' },
+      ],
+      derived_syntheses_truncated: false,
+      warning: '1 active derived synthesis still references this note (agent/99). Review or archive them if needed.',
+    };
+    const server = createServer(async (req, res) => {
+      let rawBody = '';
+      for await (const chunk of req) rawBody += chunk;
+      requests.push({ method: req.method, path: req.url, body: rawBody ? JSON.parse(rawBody) : null });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(gatewayResponse));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const gatewayUrl = `http://127.0.0.1:${server.address().port}`;
+    const client = await connectMcpClient(t, target.script, gatewayUrl);
+
+    const { tools } = await client.listTools();
+    const forgetSchema = tools.find((tool) => tool.name === 'memory_forget')?.inputSchema;
+    assert.ok(forgetSchema, 'memory_forget should be registered');
+    assert.equal(forgetSchema.properties.archiveDerivedSyntheses?.type, 'boolean');
+    assert.equal(forgetSchema.required?.includes('archiveDerivedSyntheses') ?? false, false);
+
+    // Default call omits archive_derived_syntheses and surfaces derived_syntheses + warning.
+    const defaultRes = await client.callTool({
+      name: 'memory_forget',
+      arguments: { category: 'agent', memoryId: '42', reason: 'Stale note' },
+    });
+    assert.ok(!defaultRes.isError, `memory_forget failed: ${defaultRes.content?.[0]?.text}`);
+    assert.equal('archive_derived_syntheses' in requests.at(-1).body, false);
+    const defaultPayload = JSON.parse(defaultRes.content[0].text);
+    assert.equal(defaultPayload.derived_syntheses.length, 1);
+    assert.equal(defaultPayload.derived_syntheses[0].id, '99');
+    assert.match(defaultPayload.warning, /agent\/99/);
+
+    // Opt-in archiveDerivedSyntheses: true forwards archive_derived_syntheses: true.
+    gatewayResponse = {
+      ...gatewayResponse,
+      archived_derived_syntheses: [
+        { category: 'agent', id: '99', document: 'Synthesis preview', lifecycle_status: 'archived' },
+      ],
+      failed_derived_syntheses: [],
+    };
+    const archiveRes = await client.callTool({
+      name: 'memory_forget',
+      arguments: {
+        category: 'agent',
+        memoryId: '42',
+        reason: 'Sensitive note',
+        archiveDerivedSyntheses: true,
+      },
+    });
+    assert.ok(!archiveRes.isError, `memory_forget archive failed: ${archiveRes.content?.[0]?.text}`);
+    assert.equal(requests.at(-1).body.archive_derived_syntheses, true);
+    const archivePayload = JSON.parse(archiveRes.content[0].text);
+    assert.equal(archivePayload.archived_derived_syntheses[0].id, '99');
+  });
 }

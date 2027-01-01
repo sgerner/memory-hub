@@ -372,6 +372,47 @@ test("doctor --agents surfaces MEMORY_HUB_HOOK_MODE overrides and fail-closed va
   assert.match(codex.fix, /Reinstall the memory-hub plugin in Codex/);
 });
 
+test("doctor --agents reads literal hook mode from XDG and home agent.env without executing it", async (t) => {
+  const f = await fixture(t);
+  await wireEverything(f);
+  const workdir = path.join(f.root, "workspace");
+  const canaryFile = path.join(f.root, "agent-env-sourced");
+  await fs.mkdir(workdir, { recursive: true });
+
+  const configs = [
+    {
+      configDir: path.join(f.root, "custom-config"),
+      env: { XDG_CONFIG_HOME: path.join(f.root, "custom-config") },
+    },
+    {
+      configDir: path.join(f.root, ".config"),
+      env: {},
+    },
+  ];
+  for (const { configDir, env } of configs) {
+    const relativeEnvFile = path.relative(f.root, path.join(configDir, "memory-hub", "agent.env"));
+    await f.write(
+      relativeEnvFile,
+      [
+        `touch "${canaryFile}"`,
+        "export MEMORY_HUB_HOOK_MODE='recall-only'",
+        `export MEMORY_GATEWAY_TOKEN='${SECRET}'`,
+        "",
+      ].join("\n"),
+    );
+
+    const { code, lines } = await f.run(env, ["doctor", "--agents"], { cwd: workdir });
+    assert.equal(code, 0);
+    for (const agent of ["claude", "codex", "agy"]) {
+      const report = lines.find((line) => line.agent === agent);
+      assert.equal(report.hook_mode, "recall-only");
+      assert.equal(report.hook_opt_out, "agent_env");
+      assert.match(report.fix, /agent\.env disables automatic memory saves/);
+    }
+    assert.equal(await fs.access(canaryFile).then(() => true, () => false), false);
+  }
+});
+
 test("doctor --agents detects ancestor .memory-hub-ignore files and respects .git boundaries", async (t) => {
   const f = await fixture(t);
   await wireEverything(f);

@@ -533,11 +533,13 @@ server.registerTool(
       sourceAgent: z.string().optional(),
       metadata: z.any().optional(),
       relatedTo: z.array(z.string()).max(50).optional(),
+      checkSimilar: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
     }),
   },
-  async ({ content, category, kind, importance, confidence, retention, sourceAgent, metadata, relatedTo }) =>
+  async ({ content, category, kind, importance, confidence, retention, sourceAgent, metadata, relatedTo, checkSimilar, dryRun }) =>
     textResult(
-      await gatewayRequest("/v1/memories", {
+      await gatewayRequest(dryRun ? "/v1/memories/preview" : "/v1/memories", {
         method: "POST",
         body: {
           content,
@@ -549,6 +551,8 @@ server.registerTool(
           source_agent: resolveSourceAgent(sourceAgent),
           metadata: storeMetadata(category, metadata),
           ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
+          ...(checkSimilar !== undefined ? { check_similar: checkSimilar } : {}),
+          ...(dryRun !== undefined ? { dry_run: dryRun } : {}),
         },
       })
     )
@@ -808,27 +812,34 @@ server.registerTool(
 server.registerTool(
   "memory_forget",
   {
-    description: "Soft-delete a memory from normal recall.",
+    description:
+      "Soft-delete a memory from normal recall. For agent memories, returns active derived syntheses referencing the note and optionally archives them when archiveDerivedSyntheses is true.",
     inputSchema: z.object({
       category: z.string(),
       memoryId: z.string(),
       reason: z.string(),
       sourceAgent: z.string().optional(),
+      archiveDerivedSyntheses: z.boolean().optional(),
     }),
   },
-  async ({ category, memoryId, reason, sourceAgent }) =>
-    textResult(
+  async ({ category, memoryId, reason, sourceAgent, archiveDerivedSyntheses }) => {
+    const body = {
+      reason,
+      source_agent: resolveSourceAgent(sourceAgent),
+    };
+    if (archiveDerivedSyntheses !== undefined) {
+      body.archive_derived_syntheses = archiveDerivedSyntheses;
+    }
+    return textResult(
       await gatewayRequest(
         `/v1/memories/${encodeURIComponent(category)}/${encodeURIComponent(memoryId)}/forget`,
         {
           method: "POST",
-          body: {
-            reason,
-            source_agent: resolveSourceAgent(sourceAgent),
-          },
+          body,
         }
       )
-    )
+    );
+  }
 );
 
 server.registerTool(

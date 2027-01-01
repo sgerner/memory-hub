@@ -474,6 +474,8 @@ function memoryTools(worktree) {
         sourceAgent: tool.schema.string().optional(),
         metadata: tool.schema.any().optional(),
         relatedTo: tool.schema.array(tool.schema.string()).max(50).optional(),
+        checkSimilar: tool.schema.boolean().optional(),
+        dryRun: tool.schema.boolean().optional(),
       },
       async execute(args) {
         const metadata = objectMetadata(args.metadata);
@@ -482,7 +484,7 @@ function memoryTools(worktree) {
         }
         const relatedTo = parseRelatedTo(args.relatedTo);
         return memoryOutput(
-          await gatewayRequest("/v1/memories", {
+          await gatewayRequest(args.dryRun ? "/v1/memories/preview" : "/v1/memories", {
             method: "POST",
             body: {
               content: args.content,
@@ -494,6 +496,8 @@ function memoryTools(worktree) {
               source_agent: args.sourceAgent || gatewayConfig().agent,
               metadata,
               ...(relatedTo !== undefined ? { related_to: relatedTo } : {}),
+              ...(args.checkSimilar !== undefined ? { check_similar: args.checkSimilar } : {}),
+              ...(args.dryRun !== undefined ? { dry_run: args.dryRun } : {}),
             },
           })
         );
