@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import importlib.util
 import json
 import math
@@ -3372,9 +3373,13 @@ class GitHubWorkerTests(unittest.TestCase):
             f"Expected 4 workers ({concurrent_elapsed:.3f}s) to be significantly faster than serial ({serial_elapsed:.3f}s)",
         )
 
-    def _make_graphql_blob_responder(self, blobs_by_sha, *, errors_for_sha=None, binary_shas=None, null_text_shas=None, on_post=None):
+    @staticmethod
+    def _git_sha(text):
+        data = text.encode("utf-8")
+        return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+    def _make_graphql_blob_responder(self, blobs_by_sha, *, errors_for_sha=None, null_text_shas=None, on_post=None):
         errors_for_sha = errors_for_sha or {}
-        binary_shas = set(binary_shas or ())
         null_text_shas = set(null_text_shas or ())
 
         def fake_graphql_post(url, headers=None, json=None, timeout=30):
@@ -3394,17 +3399,10 @@ class GitHubWorkerTests(unittest.TestCase):
                 if sha in errors_for_sha:
                     repo_data[alias] = None
                     errors.append({"path": ["repository", alias], "message": errors_for_sha[sha]})
-                elif sha in binary_shas:
-                    repo_data[alias] = {"text": None, "isBinary": True, "byteSize": 4096}
                 elif sha in null_text_shas:
-                    repo_data[alias] = {"text": None, "isBinary": False, "byteSize": 2000000}
+                    repo_data[alias] = {"text": None}
                 else:
-                    text = blobs_by_sha[sha]
-                    repo_data[alias] = {
-                        "text": text,
-                        "isBinary": False,
-                        "byteSize": len(text.encode("utf-8")),
-                    }
+                    repo_data[alias] = {"text": blobs_by_sha[sha]}
             payload = {"data": {"repository": repo_data}}
             if errors:
                 payload["errors"] = errors
@@ -3431,7 +3429,7 @@ class GitHubWorkerTests(unittest.TestCase):
         self.assertIn("$name: String!", query)
         self.assertIn("object(oid: $sha0)", query)
         self.assertIn("object(oid: $sha1)", query)
-        self.assertIn("... on Blob { text isBinary byteSize }", query)
+        self.assertIn("... on Blob { text }", query)
 
         # Duplicate SHA is deduplicated into a single alias.
         self.assertEqual(sha_to_alias, {"sha-aaa-111": "b0", "sha-bbb-222": "b1"})
@@ -3472,10 +3470,10 @@ class GitHubWorkerTests(unittest.TestCase):
             state = {}
             repo = self._sample_repo()
             tree_items = [
-                {"type": "blob", "path": f"src/f_{i}.py", "sha": f"sha-{i}", "size": size_by_path[f"src/f_{i}.py"]}
+                {"type": "blob", "path": f"src/f_{i}.py", "sha": self._git_sha(f"print({i})"), "size": size_by_path[f"src/f_{i}.py"]}
                 for i in range(5)
             ]
-            blobs_by_sha = {f"sha-{i}": f"print({i})" for i in range(5)}
+            blobs_by_sha = {self._git_sha(f"print({i})"): f"print({i})" for i in range(5)}
             graphql_calls = []
 
             def fake_get(url, headers=None, timeout=20):
@@ -3511,11 +3509,11 @@ class GitHubWorkerTests(unittest.TestCase):
             state = {}
             repo = self._sample_repo()
             tree_items = [
-                {"type": "blob", "path": "src/ok.py", "sha": "sha-ok", "size": 50},
+                {"type": "blob", "path": "src/ok.py", "sha": self._git_sha("print('from graphql')"), "size": 50},
                 {"type": "blob", "path": "src/partial_err.py", "sha": "sha-err", "size": 50},
                 {"type": "blob", "path": "src/too_large.py", "sha": "sha-null", "size": 50},
             ]
-            blobs_by_sha = {"sha-ok": "print('from graphql')"}
+            blobs_by_sha = {self._git_sha("print('from graphql')"): "print('from graphql')"}
             rest_blob_shas = []
             pushed_contents = {}
 
@@ -3561,7 +3559,7 @@ class GitHubWorkerTests(unittest.TestCase):
             state = {}
             repo = self._sample_repo()
             tree_items = [
-                {"type": "blob", "path": "src/ok.py", "sha": "sha-ok", "size": 50},
+                {"type": "blob", "path": "src/ok.py", "sha": self._git_sha("ok"), "size": 50},
                 {"type": "blob", "path": "src/missing.py", "sha": "sha-missing", "size": 50},
             ]
 
@@ -3573,7 +3571,7 @@ class GitHubWorkerTests(unittest.TestCase):
                 raise AssertionError(f"Unexpected GET: {url}")
 
             fake_post = self._make_graphql_blob_responder(
-                {"sha-ok": "ok"},
+                {self._git_sha("ok"): "ok"},
                 errors_for_sha={"sha-missing": "Could not resolve object"},
             )
 
@@ -3592,47 +3590,24 @@ class GitHubWorkerTests(unittest.TestCase):
             self.assertEqual(indexed, 1)
             self.assertNotIn("repo_meta_101", state)
 
-    def test_graphql_binary_blob_is_skipped_without_failing_scan(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state_path = Path(tmpdir) / "config" / "state.json"
-            state = {}
-            repo = self._sample_repo()
-            tree_items = [
-                {"type": "blob", "path": "src/good.py", "sha": "sha-good", "size": 40},
-                {"type": "blob", "path": "src/binary_blob.json", "sha": "sha-bin", "size": 4096},
-            ]
-            rest_blob_calls = []
-
-            def fake_get(url, headers=None, timeout=20):
-                if "/git/trees/" in url:
-                    return _FakeResponse(200, {"tree": tree_items})
-                if "/git/blobs/" in url:
-                    rest_blob_calls.append(url)
-                    return _FakeResponse(200, {"content": ""})
-                raise AssertionError(f"Unexpected GET: {url}")
-
-            fake_post = self._make_graphql_blob_responder(
-                {"sha-good": "x = 42"},
-                binary_shas={"sha-bin"},
-            )
-
-            def fake_mem_post(url, json=None, timeout=35):
-                return _FakeResponse(201, {"memory": {"id": f"mem-{json['metadata']['path']}"}})
-
-            with (
-                patch.object(worker, "STATE_PATH", str(state_path)),
-                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 50),
-                patch.object(worker.github_session, "get", side_effect=fake_get),
-                patch.object(worker.github_session, "post", side_effect=fake_post),
-                patch.object(worker.memory_session, "post", side_effect=fake_mem_post),
-            ):
-                indexed = worker.index_repo_content(repo, state, {"content_limit": 100000}, "tok")
-
-            self.assertEqual(indexed, 1)
-            self.assertEqual(rest_blob_calls, [])
-            self.assertIn("file_101_src/good.py", state)
-            self.assertNotIn("file_101_src/binary_blob.json", state)
-            self.assertEqual(state["repo_meta_101"], repo["pushed_at"])
+    def test_graphql_inexact_text_falls_back_to_rest_bytes(self):
+        # Transcoded, truncated and binary (null) Blob.text must all be replaced by the REST bytes.
+        cases = {
+            "latin1.py": (b"x = 'caf\xe9'\n", "x = 'caf\u00e9'\n"),
+            "big.py": (b"y = 1\n" * 10, "y = 1\n"),
+            "bin.json": (b"\x00\x01{}", None),
+            "exact.py": (b"\xef\xbb\xbfa = 1\r\n", "\ufeffa = 1\r\n"),
+        }
+        candidates = [
+            (name, hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest(), f"file_1_{name}", None)
+            for name, (raw, _text) in cases.items()
+        ]
+        repo_data = {f"b{i}": {"text": text} for i, (_raw, text) in enumerate(cases.values())}
+        response = _FakeResponse(200, {"data": {"repository": repo_data}})
+        with patch.object(worker.github_session, "post", return_value=response):
+            fetched, fallback = worker._fetch_blob_batch_graphql("o", "r", candidates, "tok")
+        self.assertEqual([c[0] for c, _ in fetched], ["exact.py"])
+        self.assertEqual([c[0] for c in fallback], ["latin1.py", "big.py", "bin.json"])
 
     def test_graphql_rate_limited_and_http_error_mapping(self):
         rate_limit_cases = [
@@ -3648,19 +3623,14 @@ class GitHubWorkerTests(unittest.TestCase):
                     with self.assertRaises(worker.GitHubRateLimitError):
                         worker.github_graphql_post("query {}", {}, "tok")
 
-        transient_cases = [
-            ("http_401", _FakeResponse(401, {"message": "Bad credentials"}, text="Bad credentials")),
-            ("http_408", _FakeResponse(408, {"message": "Request Timeout"}, text="Request Timeout")),
-            ("http_500", _FakeResponse(500, {"message": "Internal Server Error"}, text="Internal Server Error")),
-            ("http_502", _FakeResponse(502, {"message": "Bad Gateway"}, text="Bad Gateway")),
-            ("http_503", _FakeResponse(503, {"message": "Service Unavailable"}, text="Service Unavailable")),
-        ]
-        for name, resp in transient_cases:
-            with self.subTest(case=name):
+        # Everything else returns None so the batch is fetched over REST instead.
+        for status in (401, 403, 408, 500, 502, 503):
+            with self.subTest(status=status):
+                resp = _FakeResponse(status, {"message": "nope"}, text="nope")
                 with patch.object(worker.github_session, "post", return_value=resp):
-                    with self.assertRaises(worker.TransientWorkerError) as ctx:
-                        worker.github_graphql_post("query {}", {}, "tok")
-                    self.assertNotIsInstance(ctx.exception, worker.GitHubRateLimitError)
+                    self.assertIsNone(worker.github_graphql_post("query {}", {}, "tok"))
+        with patch.object(worker.github_session, "post", side_effect=OSError("timed out")):
+            self.assertIsNone(worker.github_graphql_post("query {}", {}, "tok"))
 
     def test_graphql_shutdown_and_stop_event_stop_between_batches(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3668,10 +3638,10 @@ class GitHubWorkerTests(unittest.TestCase):
             state = {}
             repo = self._sample_repo()
             tree_items = [
-                {"type": "blob", "path": f"src/f_{i:02d}.py", "sha": f"sha-{i:02d}", "size": 50}
+                {"type": "blob", "path": f"src/f_{i:02d}.py", "sha": self._git_sha(f"x = {i}"), "size": 50}
                 for i in range(15)
             ]
-            blobs_by_sha = {f"sha-{i:02d}": f"x = {i}" for i in range(15)}
+            blobs_by_sha = {self._git_sha(f"x = {i}"): f"x = {i}" for i in range(15)}
             stop_event = threading.Event()
             graphql_calls = []
 
@@ -3711,7 +3681,7 @@ class GitHubWorkerTests(unittest.TestCase):
             repo = self._sample_repo()
             n_files = 500
             tree_items = [
-                {"type": "blob", "path": f"src/mod_{i:03d}.py", "sha": f"sha-{i:03d}", "size": 2500}
+                {"type": "blob", "path": f"src/mod_{i:03d}.py", "sha": self._git_sha(f"# module {i}\nval = {i}\n"), "size": 2500}
                 for i in range(n_files)
             ]
             # Excluded binary asset and ignored directory must transfer zero bytes.
@@ -3719,7 +3689,8 @@ class GitHubWorkerTests(unittest.TestCase):
                 {"type": "blob", "path": "assets/large.mp4", "sha": "sha-mp4", "size": 50_000_000},
                 {"type": "blob", "path": "node_modules/pkg/index.js", "sha": "sha-nm", "size": 200_000},
             ])
-            blobs_by_sha = {f"sha-{i:03d}": f"# module {i}\nval = {i}\n" for i in range(n_files)}
+            shas = [self._git_sha(f"# module {i}\nval = {i}\n") for i in range(n_files)]
+            blobs_by_sha = {shas[i]: f"# module {i}\nval = {i}\n" for i in range(n_files)}
             lock = threading.Lock()
             counts = {"get": 0, "post": 0}
             seen_uids = set()
@@ -3765,7 +3736,7 @@ class GitHubWorkerTests(unittest.TestCase):
             for i in range(n_files):
                 self.assertEqual(
                     state[f"file_101_src/mod_{i:03d}.py"],
-                    {"sha": f"sha-{i:03d}", "memory_id": f"mem-101_sha-{i:03d}"},
+                    {"sha": shas[i], "memory_id": f"mem-101_{shas[i]}"},
                 )
 
 

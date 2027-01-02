@@ -1,6 +1,7 @@
 import base64
 from collections import deque
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
@@ -54,16 +55,6 @@ def _parse_optional_positive_int_env(name):
         return None
 
 
-def _parse_non_negative_int_env(name, default):
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError):
-        return default
-
-
 def _parse_non_negative_float_env(name, default):
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -80,8 +71,8 @@ GITHUB_REPO_CONCURRENCY = _parse_positive_int_env("GITHUB_REPO_CONCURRENCY", 4)
 GITHUB_INDEX_CONCURRENCY = _parse_positive_int_env("GITHUB_INDEX_CONCURRENCY", 4)
 GITHUB_MEMORY_PUSH_CONCURRENCY = _parse_optional_positive_int_env("GITHUB_MEMORY_PUSH_CONCURRENCY")
 GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
-GITHUB_GRAPHQL_BATCH_SIZE = _parse_non_negative_int_env("GITHUB_GRAPHQL_BATCH_SIZE", 50)
-GITHUB_GRAPHQL_MAX_BATCH_BYTES = _parse_positive_int_env("GITHUB_GRAPHQL_MAX_BATCH_BYTES", 2 * 1024 * 1024)
+GITHUB_GRAPHQL_BATCH_SIZE = 50
+GITHUB_GRAPHQL_MAX_BATCH_BYTES = 2 * 1024 * 1024
 _shutdown_requested = False
 
 
@@ -724,6 +715,7 @@ def _is_graphql_rate_limit_error(errors):
 
 
 def github_graphql_post(query, variables, token):
+    """Return the GraphQL payload, or None so the caller falls back to REST. Only rate limits raise."""
     try:
         headers = {
             "Accept": "application/vnd.github+json",
@@ -754,13 +746,9 @@ def github_graphql_post(query, variables, token):
             detail = _response_error_detail(response, status_code)
             logger.warning("GitHub GraphQL rate limit hit: %s", detail)
             raise GitHubRateLimitError(f"GitHub GraphQL rate limit hit: {detail}")
-        if status_code in (401, 408) or status_code >= 500:
-            detail = _response_error_detail(response, status_code)
-            logger.error("GitHub GraphQL transient error: %s", detail)
-            raise TransientWorkerError(f"GitHub GraphQL transient error: {detail}")
         if status_code >= 400:
-            detail = _response_error_detail(response, status_code)
-            logger.error("GitHub GraphQL error: %s", detail)
+            # Large batches can time out (502) deterministically, so never abort the repo here.
+            logger.warning("GitHub GraphQL error: %s", _response_error_detail(response, status_code))
             return None
         if hasattr(response, "raise_for_status"):
             response.raise_for_status()
@@ -775,11 +763,11 @@ def github_graphql_post(query, variables, token):
             logger.warning("GitHub GraphQL rate limit hit: %s", detail)
             raise GitHubRateLimitError(f"GitHub GraphQL rate limit hit: {detail}")
         return payload
-    except TransientWorkerError:
+    except GitHubRateLimitError:
         raise
     except Exception as exc:
-        logger.error("GitHub GraphQL error: %s", exc)
-        raise TransientWorkerError(f"GitHub GraphQL error: {exc}") from exc
+        logger.warning("GitHub GraphQL error: %s", exc)
+        return None
 
 
 _ORIGINAL_GITHUB_API_GET = github_api_get
@@ -996,7 +984,7 @@ def _build_blob_batch_query(owner, name, batch):
         var_defs.append(f"${var_name}: GitObjectID!")
         variables[var_name] = sha
         selections.append(
-            f"{alias}: object(oid: ${var_name}) {{ ... on Blob {{ text isBinary byteSize }} }}"
+            f"{alias}: object(oid: ${var_name}) {{ ... on Blob {{ text }} }}"
         )
 
     query = (
@@ -1024,6 +1012,11 @@ def _extract_graphql_alias_errors(errors, alias_set):
                 failed_aliases.add(segment)
                 break
     return failed_aliases
+
+
+def _git_blob_sha(text):
+    data = text.encode("utf-8", errors="surrogatepass")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def _fetch_blob_batch_graphql(owner, name, batch, token):
@@ -1064,12 +1057,10 @@ def _fetch_blob_batch_graphql(owner, name, batch, token):
             fallback.append(candidate)
             continue
 
-        if blob_obj.get("isBinary") is True:
-            logger.info("Skipping binary blob %s in %s/%s", path, owner, name)
-            continue
-
+        # Blob.text is not always the file: GitHub transcodes non-UTF-8, truncates at
+        # 512000 bytes and returns null for binary. Accept it only if it hashes to the blob.
         text = blob_obj.get("text")
-        if isinstance(text, str):
+        if isinstance(text, str) and _git_blob_sha(text) == sha:
             fetched.append((candidate, text))
         else:
             fallback.append(candidate)
