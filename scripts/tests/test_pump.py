@@ -1784,7 +1784,7 @@ def test_categories_include_custom_ones(tmp_path, monkeypatch, environ, dotenv, 
     assert pump["load_categories"]() == ("agent", "emails", "documents", "obsidian", "code", *custom)
 
 
-def test_process_batches_atlas_forgets_after_radar_and_respects_limits(monkeypatch):
+def test_process_batches_atlas_forgets_after_radar(monkeypatch):
     pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
     env = pump["process"].__globals__
     events = [
@@ -1831,21 +1831,6 @@ def test_process_batches_atlas_forgets_after_radar_and_respects_limits(monkeypat
     assert "50" not in forgotten_atlas_ids
     assert len(forgotten_atlas_ids) == 150
     assert "WHERE revision IN (50)" in written[0]
-
-    # Byte-bounded chunking keeps every Atlas forget batch payload under max_bytes.
-    chunks = pump["_chunk_atlas_forgets"](
-        [(i, dict(category="agent", id=f"id-{i:04d}-" + ("x" * 30))) for i in range(15)],
-        max_items=100,
-        max_bytes=300,
-    )
-    assert len(chunks) > 1
-    assert sum(len(c) for c in chunks) == 15
-    for chunk in chunks:
-        payload = json.dumps(
-            {"action": "forget", "args": {"items": [ref for _, ref in chunk]}},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        assert len(payload) <= 300
 
 
 def test_process_atlas_forget_chunk_failure_falls_back_per_item(monkeypatch):

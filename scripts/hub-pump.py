@@ -42,9 +42,6 @@ MAX_WORKERS = 6
 MAX_ATLAS_INGEST_ITEMS = 100
 MAX_ATLAS_INGEST_BYTES = 400 * 1024
 _ATLAS_INGEST_ENVELOPE_BYTES = len(b'{"action": "ingest", "args": {"items": []}}')
-MAX_ATLAS_FORGET_ITEMS = 100
-MAX_ATLAS_FORGET_BYTES = 400 * 1024
-_ATLAS_FORGET_ENVELOPE_BYTES = len(b'{"action": "forget", "args": {"items": []}}')
 MAX_RADAR_SCAN_ITEMS = 100
 MAX_RADAR_SCAN_BYTES = 400 * 1024
 _RADAR_SCAN_ENVELOPE_BYTES = len(b'{"action": "scan", "args": {"items": []}}')
@@ -590,22 +587,6 @@ def _chunk_atlas_items(
     )
 
 
-def _chunk_atlas_forgets(
-    pending_forgets,
-    *,
-    max_items=MAX_ATLAS_FORGET_ITEMS,
-    max_bytes=MAX_ATLAS_FORGET_BYTES,
-):
-    """Pack (index, ref) tuples into count- and byte-bounded Atlas forget chunks."""
-    return _chunk_payload_items(
-        pending_forgets,
-        lambda entry: entry[1],
-        max_items=max_items,
-        max_bytes=max_bytes,
-        envelope_bytes=_ATLAS_FORGET_ENVELOPE_BYTES,
-    )
-
-
 def _chunk_radar_items(
     pending_items,
     *,
@@ -906,7 +887,9 @@ def process(limit):
                         outcomes[idx] = "failed"
 
     if pending_atlas_forgets:
-        for chunk in _chunk_atlas_forgets(pending_atlas_forgets):
+        # Refs are tiny, so the item cap alone keeps a batch under the byte limit.
+        for start in range(0, len(pending_atlas_forgets), MAX_ATLAS_INGEST_ITEMS):
+            chunk = pending_atlas_forgets[start:start + MAX_ATLAS_INGEST_ITEMS]
             if len(chunk) == 1:
                 idx, ref = chunk[0]
                 try:

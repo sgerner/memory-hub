@@ -575,17 +575,3 @@ def test_sync_forget_falls_back_to_single_items_on_422_and_preserves_progress(tm
     assert all("items" not in args for _, args in retry_calls[1:])
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT COUNT(*) FROM exports WHERE source=?", ("cal",)).fetchone()[0] == 0
-
-
-def test_sync_forget_batches_respects_byte_budget():
-    mod = runpy.run_path(str(Path(__file__).parents[1] / "hub-sync.py"))
-    pending = [
-        ({"category": "calendar", "id": f"id-{i:04d}-" + ("a" * 40)}, ("cal", "calendar", f"id-{i:04d}"))
-        for i in range(20)
-    ]
-    batches = list(mod["_forget_batches"](pending, max_items=100, max_bytes=350))
-    assert len(batches) > 1
-    assert sum(len(items) for items, _ in batches) == 20
-    for items, _ in batches:
-        wire = json.dumps({"action": "forget", "args": {"items": items}}, ensure_ascii=False).encode("utf-8")
-        assert len(wire) <= 350

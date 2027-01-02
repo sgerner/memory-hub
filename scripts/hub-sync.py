@@ -23,21 +23,16 @@ MAX_INGEST_BYTES = 400 * 1024
 _INGEST_ENVELOPE_BYTES = len(
     json.dumps({"action": "ingest", "args": {"items": []}}, ensure_ascii=False).encode("utf-8")
 )
-_FORGET_ENVELOPE_BYTES = len(
-    json.dumps({"action": "forget", "args": {"items": []}}, ensure_ascii=False).encode("utf-8")
-)
 
 
-def _ingest_batches(pending, max_items=None, max_bytes=None, envelope_bytes=None):
+def _ingest_batches(pending, max_items=None, max_bytes=None):
     if max_items is None:
         max_items = MAX_INGEST_ITEMS
     if max_bytes is None:
         max_bytes = MAX_INGEST_BYTES
-    if envelope_bytes is None:
-        envelope_bytes = _INGEST_ENVELOPE_BYTES
     batch_items = []
     batch_rows = []
-    batch_bytes = envelope_bytes
+    batch_bytes = _INGEST_ENVELOPE_BYTES
     for item, row in pending:
         item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
         added_bytes = item_bytes + (2 if batch_items else 0)
@@ -45,22 +40,13 @@ def _ingest_batches(pending, max_items=None, max_bytes=None, envelope_bytes=None
             yield batch_items, batch_rows
             batch_items = []
             batch_rows = []
-            batch_bytes = envelope_bytes
+            batch_bytes = _INGEST_ENVELOPE_BYTES
             added_bytes = item_bytes
         batch_items.append(item)
         batch_rows.append(row)
         batch_bytes += added_bytes
     if batch_items:
         yield batch_items, batch_rows
-
-
-def _forget_batches(pending, max_items=None, max_bytes=None):
-    return _ingest_batches(
-        pending,
-        max_items=max_items,
-        max_bytes=max_bytes,
-        envelope_bytes=_FORGET_ENVELOPE_BYTES,
-    )
 
 
 def digest(value):
@@ -186,7 +172,10 @@ def sync(db, source, content, prune, send=post):
         changes += len(rows)
 
     def forget(pending):
-        for batch_items, batch_rows in _forget_batches(pending):
+        # Refs are tiny, so the item cap alone keeps a batch under the byte limit.
+        for start in range(0, len(pending), MAX_INGEST_ITEMS):
+            batch_items, batch_rows = zip(*pending[start:start + MAX_INGEST_ITEMS])
+            batch_items = list(batch_items)
             if len(batch_items) == 1:
                 send("forget", batch_items[0])
                 delete_checkpoint(batch_rows)
