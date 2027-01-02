@@ -32,8 +32,9 @@ trap 'rm -rf -- "$stage"' EXIT
 if [[ ! -d $dest/$name ]]; then
     scp -q -r -o BatchMode=yes "$host:$remote_dir/$name" "$stage/source"
     python3 "$verify" restore "$stage/source" "$dest/$name"
+else
+    python3 "$verify" restore "$dest/$name" "$stage/restore"
 fi
-python3 "$verify" restore "$dest/$name" "$stage/restore"
 echo "Restored and verified $name"
 if [[ ${PERSONAL_BACKUP_REPORT:-0} == 1 ]]; then
     # A receipt means this exact manifest passed an isolated off-host restore.

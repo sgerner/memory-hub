@@ -8,6 +8,8 @@ import subprocess
 
 import pytest
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
 ROOT = Path(__file__).parents[2]
 api = runpy.run_path(str(ROOT / "scripts/hub_replies.py"))["collect"].__globals__
 outcomes = runpy.run_path(str(ROOT / "agent-gateway/outcomes.py"))["run"]
@@ -174,7 +176,7 @@ def test_uncertain_completion_is_never_automatically_retried(host, status):
 def test_claim_survives_crash_and_overlapping_ticks(host, monkeypatch):
     host.tick()
     host.rows = [mail(1)]
-    with host.path.open("rb") as lock:
+    with (host.home / ".replies.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         assert host.tick(5)["state"] == "partial"
         assert not host.calls
@@ -252,3 +254,68 @@ def test_passive_read_is_non_mutating(host):
     assert len(host.calls) == 1 and count == len(host.queries) and host.path.read_bytes() == before
     host.status = "created"
     assert host.tick(901)["metrics"]["created"] == 1
+
+
+def test_outcomes_sqlite_unlocked_during_dispatch(host, monkeypatch):
+    import sys
+
+    host.tick()
+    host.rows = [mail(1)]
+    observed = {}
+    real_dispatch = api["_dispatch"]
+
+    def spy_dispatch(events):
+        # Cross-process flock probe on state/outcomes.sqlite must succeed.
+        probe_code = (
+            "import fcntl, sys\n"
+            "with open(sys.argv[1], 'a+b') as f:\n"
+            "    try:\n"
+            "        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "        print('ACQUIRED')\n"
+            "    except BlockingIOError:\n"
+            "        print('BlockingIOError')\n"
+        )
+        sqlite_probe = _REAL_SUBPROCESS_RUN(
+            [sys.executable, "-c", probe_code, str(host.path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        observed["sqlite_flock"] = sqlite_probe.stdout.strip()
+
+        replies_probe = _REAL_SUBPROCESS_RUN(
+            [sys.executable, "-c", probe_code, str(host.home / ".replies.lock")],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        observed["replies_flock"] = replies_probe.stdout.strip()
+
+        # Concurrent SQLite publish must succeed while _dispatch() is active.
+        ack = outcomes(
+            host.path,
+            "operator",
+            "publish",
+            dict(feed="tasks", state="ok", items=[]),
+            now=NOW.timestamp() + 5,
+        )
+        observed["concurrent_publish_state"] = ack["state"]
+
+        # Concurrent active reply collect must return partial without re-dispatching.
+        overlapping = host.tick(6, dispatch=True)
+        observed["overlapping_state"] = overlapping["state"]
+        return real_dispatch(events)
+
+    with monkeypatch.context() as patch:
+        patch.setitem(api, "_dispatch", spy_dispatch)
+        result = host.tick(5)
+
+    assert result["state"] == "ok"
+    assert result["metrics"]["created"] == 1
+    assert len(host.calls) == 1
+    assert observed == {
+        "sqlite_flock": "ACQUIRED",
+        "replies_flock": "BlockingIOError",
+        "concurrent_publish_state": "ok",
+        "overlapping_state": "partial",
+    }
