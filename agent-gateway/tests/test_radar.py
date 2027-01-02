@@ -1367,19 +1367,19 @@ def test_linear_tokenization_and_single_candidate_query_for_scan_inbox_digest(
         finally:
             monkeypatch.setattr(radar, "_tokens", real_tokens)
 
-    # 1. inbox: O(N) tokenization (at most once per visible row)
+    # 1. inbox: steady-state materialized stats avoid re-tokenizing pending rows
     inbox_res, inbox_token_calls = count_tokens(
         lambda: radar.run(db, "bob", "inbox", {"limit": 50, "now": now_iso})
     )
     assert inbox_res["total"] == n_pending
-    assert inbox_token_calls == n_pending
+    assert inbox_token_calls == 0
 
-    # 2. digest: O(N) tokenization (at most once per visible row)
+    # 2. digest: steady-state materialized stats avoid re-tokenizing pending rows
     digest_res, digest_token_calls = count_tokens(
         lambda: radar.run(db, "bob", "digest", {"limit": 50, "now": now_iso})
     )
     assert digest_res["counts"]["review"] == n_pending
-    assert digest_token_calls == n_pending
+    assert digest_token_calls == 0
 
     # 3. scan: O(N + M) tokenization and at most one pending-candidate SELECT
     # (no per-sentence radar_items candidate queries or correlated subqueries).
@@ -2082,8 +2082,9 @@ def test_ranked_pending_hydrates_only_page_and_multi_member_unscoped_groups(db, 
     assert res["total"] == 14
     assert res["expired"] == 1
     assert len(res["items"]) == 3
-    # Only the 4 unscoped non-expired rows should enter _NearDuplicateIndex (not the 10 scoped rows).
-    assert nd_sizes == [4]
+    # Only the 2-member unscoped cluster should enter _NearDuplicateIndex
+    # (not the 10 scoped rows or the 2 unscoped singletons).
+    assert nd_sizes == [2]
     # _evidence_by_items should only hydrate the 2-member unscoped group and the missing page items,
     # never all 14 pending items.
     total_hydrated = sum(len(ids) for ids in hydrated_calls)
@@ -2938,3 +2939,396 @@ def test_scan_scoped_without_date_calls_scale_linearly(db, monkeypatch):
     )
     assert res2["added"] == candidate_count
     assert calls == (existing_count + candidate_count) + candidate_count
+
+
+def _assert_stats_in_sync(conn):
+    """Assert radar_stats_dirty is empty and radar_item_stats matches live tables."""
+    assert conn.execute("SELECT COUNT(*) FROM radar_stats_dirty").fetchone()[0] == 0
+    items = conn.execute(
+        "SELECT id, kind, title, status, created_at, scope FROM radar_items"
+    ).fetchall()
+    stats = {
+        row[0]: row[1:]
+        for row in conn.execute(
+            """SELECT item_id, status, scope, created_at,
+                      source_count, category_count, evidence_count,
+                      token_count, base_score, cluster_id, rank_base_score
+               FROM radar_item_stats"""
+        ).fetchall()
+    }
+    assert set(stats.keys()) == {row[0] for row in items}
+    ev_stats = radar._evidence_stats_by_items(conn, [row[0] for row in items])
+    for item_id, kind, title, status, created_at, scope in items:
+        sources, categories, count = ev_stats[item_id]
+        tok_count = len(radar._tokens(title))
+        expected_base = radar._base_score(
+            kind, title, sources, categories, count, token_count=tok_count
+        )
+        st, sc, ts, s_cnt, c_cnt, e_cnt, t_cnt, b_score, cid, r_score = stats[item_id]
+        assert (st, sc, ts) == (status, scope, created_at), item_id
+        assert (s_cnt, c_cnt, e_cnt, t_cnt, b_score) == (
+            sources,
+            categories,
+            count,
+            tok_count,
+            expected_base,
+        ), item_id
+        if scope or status not in ("needs_review", "expired"):
+            assert cid is None, item_id
+            assert r_score == expected_base, item_id
+        elif cid is None:
+            assert r_score == expected_base, item_id
+        else:
+            assert r_score >= expected_base, item_id
+
+
+def test_bounded_topk_parity_with_full_backlog_across_bands_clusters_and_filters(db):
+    import random
+
+    rng = random.Random(20270101)
+    now = radar._now({"now": "2026-12-28T12:00:00Z"})
+    radar.run(db, "alice", "inbox", {"now": now})
+
+    categories = ("emails", "notes", "docs")
+    shared_sources = [f"sh-{i}" for i in range(5)]
+    item_rows = []
+    ev_rows = []
+    idx = 0
+
+    def add_item(kind, title, created_at, status="needs_review", scope="", ev_specs=()):
+        nonlocal idx
+        iid = f"p-{idx:03d}"
+        idx += 1
+        item_rows.append(
+            (iid, kind, title, f"dk-{iid}", status, "alice", created_at, scope, "{}")
+        )
+        for cat, sid, excerpt in ev_specs:
+            ev_rows.append(
+                (iid, cat, sid, f"Title {sid}", f"https://example.test/{sid}", excerpt)
+            )
+        return iid
+
+    # Multi-member clusters spread across all 4 recency bands (<=1d, 1d-7d, 7d-30d, >30d)
+    # plus explicitly materialized 'expired' rows with recent and old timestamps.
+    band_offsets = [
+        3600,
+        3 * 86400,
+        15 * 86400,
+        35 * 86400,
+    ]
+    for c in range(16):
+        kind = "commitment" if c % 2 == 0 else "follow_up"
+        urgent = " urgent" if c % 4 == 0 else ""
+        base = f"I will deliver quarterly audit package {c} to finance"
+        variants = [f"{base}{urgent} today.", f"{base} today.", f"{base}."]
+        for m, title in enumerate(variants):
+            # Intentionally place cluster members in DIFFERENT recency bands to test
+            # cross-band leader promotion and active/expired split.
+            offset = band_offsets[(c + m) % len(band_offsets)] + m * 60
+            status = "expired" if (c == 15 and m == 0) else "needs_review"
+            specs = []
+            for _ in range(rng.randint(1, 3)):
+                cat = rng.choice(categories)
+                sid = rng.choice(shared_sources) if rng.random() < 0.5 else f"u-{c}-{m}-{rng.randint(0, 3)}"
+                specs.append((cat, sid, f"Ex {sid}"))
+            add_item(kind, title, now - offset, status=status, scope="", ev_specs=list(dict.fromkeys(specs)))
+
+    # Multi-hop chain A -- B -- C and V-shape X -- Y -- Z
+    add_item("commitment", "I will send the quarterly budget report to finance today.", now - 120, ev_specs=[("emails", "ca1", "a")])
+    add_item("commitment", "I will send the quarterly budget report to.", now - 60, ev_specs=[("emails", "cb1", "b"), ("notes", "cb2", "b"), ("docs", "cb3", "b")])
+    add_item("commitment", "I will send the quarterly budget report.", now - 240, ev_specs=[("emails", "cc1", "c")])
+    add_item("commitment", "I will review the vendor security contract with legal today.", now - 100, ev_specs=[("emails", "vx1", "x"), ("notes", "vx2", "x")])
+    add_item("commitment", "I will review the vendor security contract with legal.", now - 200, ev_specs=[("emails", "vy1", "y")])
+    add_item("commitment", "I will review the vendor security contract with legal tomorrow.", now - 300, ev_specs=[("emails", "vz1", "z")])
+
+    # Scoped items and unscoped singletons across all recency bands (with ties)
+    for s in range(24):
+        kind = "commitment" if s % 2 == 0 else "follow_up"
+        scope = f'["emails","alice","th-{s}",null]' if s < 12 else ""
+        offset = band_offsets[s % len(band_offsets)]
+        status = "expired" if s in (11, 23) else "needs_review"
+        specs = [(rng.choice(categories), f"sg-{s}-{e}", f"Ex {s}-{e}") for e in range(rng.randint(1, 3))]
+        add_item(
+            kind,
+            f"Please review onboarding checklist packet {200 + s} with ops.",
+            now - offset,
+            status=status,
+            scope=scope,
+            ev_specs=specs,
+        )
+
+    with sqlite3.connect(db) as conn:
+        conn.executemany(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) VALUES (?,?,?,?,?,?,?,?,?)",
+            item_rows,
+        )
+        conn.executemany(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) VALUES (?,?,?,?,?,?)",
+            ev_rows,
+        )
+        radar._backfill_item_stats(conn)
+        conn.commit()
+        _assert_stats_in_sync(conn)
+
+        # Verify exact parity on the CLEAN materialized bounded top-K path across
+        # multiple reference_now values (including None and shifted clocks),
+        # include_expired, consolidate, limits, and large exclude maps that force refills.
+        full_active, _, _ = _baseline_ranked_pending(conn, now, 100, include_expired=False, consolidate=True)
+        exclude_map = {item["id"]: item["revision"] for item in full_active[:6]}
+        exclude_map[full_active[6]["id"]] = "stale-revision"
+
+        for ref_now in (now, now + 5 * 86400, None):
+            for include_expired in (False, True):
+                for consolidate in (True, False):
+                    for limit in (1, 3, 7, 25):
+                        for exclude in (None, exclude_map if ref_now == now else None):
+                            got = radar._ranked_pending(
+                                conn,
+                                ref_now,
+                                limit,
+                                include_expired=include_expired,
+                                consolidate=consolidate,
+                                exclude=exclude,
+                            )
+                            expected = _baseline_ranked_pending(
+                                conn,
+                                ref_now,
+                                limit,
+                                include_expired=include_expired,
+                                consolidate=consolidate,
+                                exclude=exclude,
+                            )
+                            assert got == expected, (
+                                f"Bounded top-K mismatch for ref_now={ref_now}, "
+                                f"include_expired={include_expired}, consolidate={consolidate}, "
+                                f"limit={limit}, exclude={bool(exclude)}"
+                            )
+
+
+def test_steady_state_ranked_pending_skips_tokens_and_consolidate_rows(db, monkeypatch):
+    now = radar._now({"now": "2026-12-28T12:00:00Z"})
+    # Seed 50 scoped + 50 unscoped distinct pending items via normal scan writes.
+    scoped = [
+        mail(
+            f"sc-{i}",
+            f"Please review quarterly deliverable {i:03d} by Friday.",
+            thread_id=f"th-{i}",
+            occurred_at="2026-12-27T10:00:00Z",
+        )
+        for i in range(50)
+    ]
+    unscoped = [
+        source(
+            f"un-{i}",
+            f"I will prepare workspace milestone{i:03d} brief{i:03d} memo{i:03d} tomorrow.",
+        )
+        for i in range(50)
+    ]
+    radar.run(db, "alice", "scan", {"items": scoped, "now": now - 3600})
+    radar.run(db, "alice", "scan", {"items": unscoped, "now": now - 1800})
+
+    token_calls = 0
+    orig_tokens = radar._tokens
+
+    def spy_tokens(title):
+        nonlocal token_calls
+        token_calls += 1
+        return orig_tokens(title)
+
+    consolidate_calls = 0
+    orig_consolidate = radar._consolidate_rows
+
+    def spy_consolidate(*args, **kwargs):
+        nonlocal consolidate_calls
+        consolidate_calls += 1
+        return orig_consolidate(*args, **kwargs)
+
+    monkeypatch.setattr(radar, "_tokens", spy_tokens)
+    monkeypatch.setattr(radar, "_consolidate_rows", spy_consolidate)
+
+    inbox_c = radar.run(db, "bob", "inbox", {"limit": 3, "now": now, "consolidate": True})
+    inbox_u = radar.run(db, "bob", "inbox", {"limit": 3, "now": now, "consolidate": False})
+    digest = radar.run(db, "bob", "digest", {"limit": 3, "now": now})
+
+    assert len(inbox_c["items"]) == 3
+    assert len(inbox_u["items"]) == 3
+    assert len(digest["items"]) == 3
+    assert inbox_c["total"] == 100
+    assert digest["counts"]["review"] == 100
+    # Steady-state reads must not tokenize or run _consolidate_rows across all N items.
+    assert token_calls == 0
+    assert consolidate_calls == 0
+
+
+def test_ranked_pending_query_plan_uses_indexed_topk_without_materialize_stats(db, monkeypatch):
+    now = radar._now({"now": "2026-12-28T12:00:00Z"})
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                source(f"s-{i}", f"I will deliver project{i:03d} report{i:03d} memo{i:03d} today.")
+                for i in range(10)
+            ],
+            "now": now,
+        },
+    )
+
+    for consolidate, expected_index in (
+        (True, "radar_item_stats_rank"),
+        (False, "radar_item_stats_base"),
+    ):
+        for include_expired in (False, True):
+            _res, _stmts, reads = _trace_sql(
+                monkeypatch,
+                lambda c=consolidate, ie=include_expired: radar.run(
+                    db,
+                    "bob",
+                    "inbox",
+                    {"limit": 3, "now": now, "consolidate": c, "include_expired": ie},
+                ),
+            )
+            with_queries = [q for q in reads if q.lstrip().upper().startswith("WITH ")]
+            assert len(with_queries) == 1
+            with sqlite3.connect(db) as conn:
+                plan = [
+                    row[3]
+                    for row in conn.execute("EXPLAIN QUERY PLAN " + with_queries[0]).fetchall()
+                ]
+            assert any(expected_index in line for line in plan), plan
+            for line in plan:
+                assert "MATERIALIZE stats" not in line, plan
+                assert "TEMP B-TREE" not in line, plan
+                assert not line.startswith("SCAN radar_items"), plan
+                assert not line.startswith("SCAN radar_evidence"), plan
+
+
+def test_write_paths_keep_materialized_stats_and_clusters_in_sync(db):
+    now = radar._now({"now": "2026-12-28T12:00:00Z"})
+
+    # 1. Unscoped scan + dedup corroboration + expiry sweep
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                source("old-1", "I will send the legacy archive summary."),
+            ],
+            "now": now - (radar.STALE_PENDING_SECONDS + 3600),
+        },
+    )
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                source("u-1", "I will send the annual audit packet today."),
+                {
+                    "category": "notes",
+                    "id": "u-2",
+                    "title": "Notes",
+                    "text": "I will send the annual audit packet today.",
+                },
+            ],
+            "now": now - 600,
+        },
+    )
+    with sqlite3.connect(db) as conn:
+        _assert_stats_in_sync(conn)
+        expired_cnt = conn.execute(
+            "SELECT COUNT(*) FROM radar_item_stats WHERE status='expired'"
+        ).fetchone()[0]
+        assert expired_cnt == 1
+
+    # 2. Scoped scan: create, update amendment (changes title/base_score), replacement withdrawal
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                {
+                    **mail("sc-1", "Please send the budget by Friday.", thread_id="th-sync", occurred_at="2026-12-28T10:00:00Z"),
+                    "source_revision": 1,
+                }
+            ],
+            "now": now - 300,
+        },
+    )
+    radar.run(
+        db,
+        "alice",
+        "scan",
+        {
+            "items": [
+                mail("sc-2", "Correction: budget deadline is 2026-12-31 instead.", thread_id="th-sync", occurred_at="2026-12-28T10:30:00Z")
+            ],
+            "now": now - 200,
+        },
+    )
+    with sqlite3.connect(db) as conn:
+        _assert_stats_in_sync(conn)
+
+    # 3. Forget one source (reverts amendment snapshot & reduces source_count)
+    radar.run(db, "alice", "forget", {"category": "emails", "id": "sc-2"})
+    with sqlite3.connect(db) as conn:
+        _assert_stats_in_sync(conn)
+
+    # 4. Multi-member cluster bridge removal via review(resolve_duplicates=False):
+    # A -- B -- C where reviewing B splits {A, C} into two singletons.
+    with sqlite3.connect(db) as conn:
+        rows = [
+            ("br-a", "commitment", "I will send the quarterly budget report to finance today.", "dk-br-a", "needs_review", "a", now - 20, "", "{}"),
+            ("br-b", "commitment", "I will send the quarterly budget report to.", "dk-br-b", "needs_review", "a", now - 10, "", "{}"),
+            ("br-c", "commitment", "I will send the quarterly budget report.", "dk-br-c", "needs_review", "a", now - 30, "", "{}"),
+        ]
+        conn.executemany(
+            "INSERT INTO radar_items (id,kind,title,dedup_key,status,created_by,created_at,scope,intent) VALUES (?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        conn.executemany(
+            "INSERT INTO radar_evidence (item_id,category,source_id,source_title,url,excerpt) VALUES (?,?,?,?,?,?)",
+            [
+                ("br-a", "emails", "ba1", "T", "https://example.test/ba1", "a"),
+                ("br-b", "notes", "bb1", "T", "https://example.test/bb1", "b"),
+                ("br-c", "docs", "bc1", "T", "https://example.test/bc1", "c"),
+            ],
+        )
+        radar._sync_dirty_stats(conn)
+        conn.commit()
+        clusters = dict(
+            conn.execute(
+                "SELECT item_id, cluster_id FROM radar_item_stats WHERE item_id IN ('br-a','br-b','br-c')"
+            ).fetchall()
+        )
+        assert clusters == {"br-a": "br-a", "br-b": "br-a", "br-c": "br-a"}
+
+    radar.run(
+        db,
+        "bob",
+        "review",
+        {"id": "br-b", "decision": "dismiss", "resolve_duplicates": False, "now": now},
+    )
+    with sqlite3.connect(db) as conn:
+        _assert_stats_in_sync(conn)
+        clusters_after = dict(
+            conn.execute(
+                "SELECT item_id, cluster_id FROM radar_item_stats WHERE item_id IN ('br-a','br-b','br-c')"
+            ).fetchall()
+        )
+        assert clusters_after == {"br-a": None, "br-b": None, "br-c": None}
+
+    # 5. Forget remaining source of br-a deletes item & keeps stats clean
+    radar.run(db, "bob", "forget", {"category": "emails", "id": "ba1"})
+    with sqlite3.connect(db) as conn:
+        _assert_stats_in_sync(conn)
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM radar_item_stats WHERE item_id='br-a'"
+            ).fetchone()[0]
+            == 0
+        )
+
