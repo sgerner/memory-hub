@@ -598,3 +598,113 @@ def test_backup_and_restore_reject_symlinks_and_hardlinks(tmp_path):
     (sym_dir_snap / "files").symlink_to(ext_files_dir)
     assert _run_backup("restore", sym_dir_snap, tmp_path / "r-sym-dir").returncode != 0
 
+
+def test_snapshot_hashes_each_staged_entry_once(tmp_path, monkeypatch):
+    mod = _load_backup_module()
+    state = tmp_path / "state"
+    _create_state(state)
+    (state / "files" / "extra.txt").write_text("more workspace content")
+    conn = sqlite3.connect(state / "work.sqlite")
+    conn.execute("create table items as select 42 as id")
+    conn.commit()
+    conn.close()
+    mail_dir = tmp_path / "mail-journal"
+    mail_dir.mkdir()
+    sqlite3.connect(mail_dir / "actions.sqlite").close()
+
+    checksum_calls = []
+    real_checksum = mod.checksum
+
+    def spy_checksum(path):
+        checksum_calls.append(Path(path).resolve())
+        return real_checksum(path)
+
+    sha256_calls = 0
+    real_sha256 = mod.hashlib.sha256
+
+    def spy_sha256(*args, **kwargs):
+        nonlocal sha256_calls
+        sha256_calls += 1
+        return real_sha256(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "checksum", spy_checksum)
+    monkeypatch.setattr(mod.hashlib, "sha256", spy_sha256)
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    manifest = mod.snapshot(state, stage, mail_dir)
+
+    expected_entries = {
+        "files/notes.md",
+        "files/extra.txt",
+        "activity.sqlite",
+        "work.sqlite",
+        "mail/actions.sqlite",
+    }
+    assert set(manifest.keys()) == expected_entries
+    assert len(checksum_calls) == len(expected_entries)
+    assert len(set(checksum_calls)) == len(expected_entries)
+    assert sha256_calls == len(expected_entries)
+    expected_paths = {(stage / name).resolve() for name in expected_entries}
+    assert set(checksum_calls) == expected_paths
+
+    # Restoring spy and verifying the resulting snapshot confirms manifest validity.
+    monkeypatch.undo()
+    assert mod.verify(stage) == manifest
+
+
+def test_pull_personal_backup_restores_once_for_new_and_existing_snapshots(tmp_path):
+    state = tmp_path / "state"
+    _create_state(state)
+    remote_home = tmp_path / "remote-home"
+    snapshot_dir = remote_home / ".local/share/personal-hub/snapshots/20261213-120000"
+    assert _run_backup("backup", state, snapshot_dir).returncode == 0
+
+    env, ssh_scp_log = _install_mock_ssh_scp(tmp_path, remote_home)
+    mock_bin = Path(env["PATH"].split(":")[0])
+    python_log = tmp_path / "mock-python.log"
+    python_wrapper = mock_bin / "python3"
+    python_wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" >> "$MOCK_PYTHON_LOG"\n'
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    python_wrapper.chmod(0o755)
+    env["MOCK_PYTHON_LOG"] = str(python_log)
+
+    dest = tmp_path / "offsite"
+
+    # First run: newly downloaded snapshot runs scp once and restore once into $dest/$name.
+    first = subprocess.run(
+        ["bash", str(PULL_SCRIPT), "backup@example", str(dest)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert first.returncode == 0, first.stderr
+    assert "Restored and verified 20261213-120000" in first.stdout
+    first_restores = [ln for ln in python_log.read_text().splitlines() if " restore " in ln]
+    assert len(first_restores) == 1
+    assert first_restores[0].endswith(f" {dest / '20261213-120000'}")
+    first_scps = [ln for ln in ssh_scp_log.read_text().splitlines() if ln.startswith("scp ")]
+    assert len(first_scps) == 1
+
+    # Second run: existing snapshot skips scp and runs one isolated test restore into $stage/restore.
+    python_log.write_text("")
+    ssh_scp_log.write_text("")
+    second = subprocess.run(
+        ["bash", str(PULL_SCRIPT), "backup@example", str(dest)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert second.returncode == 0, second.stderr
+    assert "Restored and verified 20261213-120000" in second.stdout
+    second_restores = [ln for ln in python_log.read_text().splitlines() if " restore " in ln]
+    assert len(second_restores) == 1
+    assert f" restore {dest / '20261213-120000'} " in second_restores[0]
+    assert second_restores[0].endswith("/restore")
+    second_scps = [ln for ln in ssh_scp_log.read_text().splitlines() if ln.startswith("scp ")]
+    assert len(second_scps) == 0
+
+
