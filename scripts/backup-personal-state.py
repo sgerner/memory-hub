@@ -28,13 +28,13 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def _copy_file(src, dst):
-    copied = 0
+def _copy_and_hash(src, dst):
+    digest = hashlib.sha256()
     with src.open("rb") as reader, dst.open("wb") as writer:
         for chunk in iter(lambda: reader.read(65536), b""):
+            digest.update(chunk)
             writer.write(chunk)
-            copied += len(chunk)
-    return copied
+    return digest.hexdigest()
 
 
 def regular(path):
@@ -117,7 +117,7 @@ def snapshot(root, stage, mail, now=None):
     if files.is_symlink() or not files.is_dir():
         raise ValueError("Expected a workspace files directory")
     (stage / "files").mkdir()
-    copied_files = {}
+    manifest = {}
     fd = os.open(files, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
@@ -125,10 +125,9 @@ def snapshot(root, stage, mail, now=None):
             if path.name.startswith("."):
                 continue
             name = "files/" + path.name
-            copied_files[name] = _copy_file(regular(path), stage / name)
+            manifest[name] = _copy_and_hash(regular(path), stage / name)
     finally:
         os.close(fd)
-    copied_databases = []
     for name in sorted(DATABASES):
         if name.startswith("mail/"):
             if not mail:
@@ -144,25 +143,13 @@ def snapshot(root, stage, mail, now=None):
         with database(src) as source, contextlib.closing(sqlite3.connect(dest_path)) as dest:
             source.backup(dest)
             dest.execute("PRAGMA journal_mode=DELETE")
-        copied_databases.append(name)
-    # Single sequential post-copy verification pass over all staged entries.
-    manifest = {}
-    for name, expected_size in copied_files.items():
-        target = regular(stage / name)
-        if target.stat().st_size != expected_size:
-            raise ValueError("Invalid snapshot checksum or directory")
-        manifest[name] = checksum(target)
-    for name in copied_databases:
-        target = regular(stage / name)
-        manifest[name] = checksum(target)
-        with database(target) as conn:
-            if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                raise ValueError("Database integrity check failed")
+        manifest[name] = checksum(dest_path)
     (stage / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
     (stage / "metadata.json").write_text(
         json.dumps({"created_at": _utc_timestamp(now)}, sort_keys=True) + "\n"
     )
-    return manifest
+    # Reads every destination file back, so a bad write is never published.
+    return verify(stage)
 
 
 def restore(source, stage):

@@ -599,58 +599,23 @@ def test_backup_and_restore_reject_symlinks_and_hardlinks(tmp_path):
     assert _run_backup("restore", sym_dir_snap, tmp_path / "r-sym-dir").returncode != 0
 
 
-def test_snapshot_hashes_each_staged_entry_once(tmp_path, monkeypatch):
+def test_snapshot_rejects_same_size_corruption_of_a_copied_file(tmp_path, monkeypatch):
     mod = _load_backup_module()
     state = tmp_path / "state"
     _create_state(state)
-    (state / "files" / "extra.txt").write_text("more workspace content")
-    conn = sqlite3.connect(state / "work.sqlite")
-    conn.execute("create table items as select 42 as id")
-    conn.commit()
-    conn.close()
-    mail_dir = tmp_path / "mail-journal"
-    mail_dir.mkdir()
-    sqlite3.connect(mail_dir / "actions.sqlite").close()
+    real_copy = mod._copy_and_hash
 
-    checksum_calls = []
-    real_checksum = mod.checksum
+    def corrupting_copy(src, dst):
+        digest = real_copy(src, dst)
+        dst.write_bytes(b"X" * dst.stat().st_size)
+        return digest
 
-    def spy_checksum(path):
-        checksum_calls.append(Path(path).resolve())
-        return real_checksum(path)
-
-    sha256_calls = 0
-    real_sha256 = mod.hashlib.sha256
-
-    def spy_sha256(*args, **kwargs):
-        nonlocal sha256_calls
-        sha256_calls += 1
-        return real_sha256(*args, **kwargs)
-
-    monkeypatch.setattr(mod, "checksum", spy_checksum)
-    monkeypatch.setattr(mod.hashlib, "sha256", spy_sha256)
-
+    # The manifest must describe the source bytes, not whatever landed on disk.
+    monkeypatch.setitem(mod.snapshot.__globals__, "_copy_and_hash", corrupting_copy)
     stage = tmp_path / "stage"
     stage.mkdir()
-    manifest = mod.snapshot(state, stage, mail_dir)
-
-    expected_entries = {
-        "files/notes.md",
-        "files/extra.txt",
-        "activity.sqlite",
-        "work.sqlite",
-        "mail/actions.sqlite",
-    }
-    assert set(manifest.keys()) == expected_entries
-    assert len(checksum_calls) == len(expected_entries)
-    assert len(set(checksum_calls)) == len(expected_entries)
-    assert sha256_calls == len(expected_entries)
-    expected_paths = {(stage / name).resolve() for name in expected_entries}
-    assert set(checksum_calls) == expected_paths
-
-    # Restoring spy and verifying the resulting snapshot confirms manifest validity.
-    monkeypatch.undo()
-    assert mod.verify(stage) == manifest
+    with pytest.raises(ValueError):
+        mod.snapshot(state, stage, None)
 
 
 def test_pull_personal_backup_restores_once_for_new_and_existing_snapshots(tmp_path):
