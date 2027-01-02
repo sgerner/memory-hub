@@ -98,6 +98,17 @@ RERANKER_MAX_CANDIDATES = _parse_positive_int_env("RERANKER_MAX_CANDIDATES", 20)
 RERANKER_NUM_THREADS = (
     _parse_positive_int_env("RERANKER_NUM_THREADS", min(4, os.cpu_count() or 4)) or 4
 )
+RERANKER_MAX_CONCURRENCY = (
+    _parse_positive_int_env(
+        "RERANKER_MAX_CONCURRENCY",
+        max(1, (os.cpu_count() or 4) // RERANKER_NUM_THREADS),
+    )
+    or 1
+)
+RERANKER_WAIT_TIMEOUT_SECONDS = _parse_positive_float_env(
+    "RERANKER_WAIT_TIMEOUT_SECONDS", 0.25
+)
+_reranker_slots = threading.BoundedSemaphore(RERANKER_MAX_CONCURRENCY)
 
 
 def _effective_reranker_document_max_chars() -> int:
@@ -496,6 +507,7 @@ def rerank_candidates(
         and recency_decay > 0
     )
     reranker_applied = False
+    reranker_skipped_overloaded = False
     if reranker_model and candidates:
         max_chars = _effective_reranker_document_max_chars()
         is_sentence_transformers = type(reranker_model).__module__.startswith("sentence_transformers")
@@ -538,58 +550,77 @@ def rerank_candidates(
         pairs = [
             (query_text, str(cand.get("document", ""))[:max_chars]) for cand in scored_candidates
         ]
-        try:
-            if is_sentence_transformers:
-                indexed_pairs = sorted(enumerate(pairs), key=lambda item: (len(item[1][1]), item[0]))
-                sorted_pairs = [pair for _, pair in indexed_pairs]
-                torch_mod = sys.modules.get("torch")
-                inference_ctx = (
-                    torch_mod.inference_mode()
-                    if torch_mod is not None and hasattr(torch_mod, "inference_mode")
-                    else nullcontext()
-                )
-                with inference_ctx:
-                    try:
-                        raw_sorted_scores = reranker_model.predict(
-                            sorted_pairs,
-                            batch_size=RERANKER_BATCH_SIZE,
-                            show_progress_bar=False,
-                            convert_to_numpy=True,
-                        )
-                    except TypeError:
-                        raw_sorted_scores = reranker_model.predict(
-                            sorted_pairs,
-                            batch_size=RERANKER_BATCH_SIZE,
-                            show_progress_bar=False,
-                        )
-                scores = [0.0] * len(pairs)
-                for (orig_idx, _), raw_score in zip(indexed_pairs, raw_sorted_scores):
-                    scores[orig_idx] = float(raw_score)
-            else:
-                scores = [float(score) for score in reranker_model.predict(pairs)]
-            for cand, score, multiplier in zip(scored_candidates, scores, scored_multipliers):
-                rerank_score = _sigmoid(score) * multiplier
-                cand["cross_encoder_score"] = score
-                cand["rerank_score"] = rerank_score
-                if explain:
-                    decay_applied = decay_requested or (recency_decay is None and multiplier != 1.0)
-                    cand_explanation = cand.setdefault("explanation", {})
-                    cand_explanation["cross_encoder_score"] = score
-                    cand_explanation["rerank_score"] = rerank_score
-                    cand_explanation["ranked_by"] = "cross_encoder_recency" if decay_applied else "cross_encoder"
-            scored_candidates.sort(
-                key=lambda item: (
-                    item.get("rerank_score", -9999),
-                    item.get("cross_encoder_score", -9999),
-                ),
-                reverse=True,
+        slot_acquired = _reranker_slots.acquire(
+            timeout=max(0.0, float(RERANKER_WAIT_TIMEOUT_SECONDS))
+        )
+        if not slot_acquired:
+            reranker_skipped_overloaded = True
+            logger.warning(
+                "Reranker overloaded; skipping cross-encoder after %.3fs wait",
+                RERANKER_WAIT_TIMEOUT_SECONDS,
             )
-            candidates = (
-                scored_candidates + overflow_candidates if overflow_candidates else scored_candidates
-            )
-            reranker_applied = True
-        except Exception as e:
-            logger.error(f"Error during reranking: {e}")
+        else:
+            scores: Optional[list[float]] = None
+            try:
+                if is_sentence_transformers:
+                    indexed_pairs = sorted(enumerate(pairs), key=lambda item: (len(item[1][1]), item[0]))
+                    sorted_pairs = [pair for _, pair in indexed_pairs]
+                    torch_mod = sys.modules.get("torch")
+                    inference_ctx = (
+                        torch_mod.inference_mode()
+                        if torch_mod is not None and hasattr(torch_mod, "inference_mode")
+                        else nullcontext()
+                    )
+                    with inference_ctx:
+                        try:
+                            raw_sorted_scores = reranker_model.predict(
+                                sorted_pairs,
+                                batch_size=RERANKER_BATCH_SIZE,
+                                show_progress_bar=False,
+                                convert_to_numpy=True,
+                            )
+                        except TypeError:
+                            raw_sorted_scores = reranker_model.predict(
+                                sorted_pairs,
+                                batch_size=RERANKER_BATCH_SIZE,
+                                show_progress_bar=False,
+                            )
+                    scores = [0.0] * len(pairs)
+                    for (orig_idx, _), raw_score in zip(indexed_pairs, raw_sorted_scores):
+                        scores[orig_idx] = float(raw_score)
+                else:
+                    scores = [float(score) for score in reranker_model.predict(pairs)]
+            except Exception as e:
+                logger.error(f"Error during reranking: {e}")
+                scores = None
+            finally:
+                _reranker_slots.release()
+
+            if scores is not None:
+                try:
+                    for cand, score, multiplier in zip(scored_candidates, scores, scored_multipliers):
+                        rerank_score = _sigmoid(score) * multiplier
+                        cand["cross_encoder_score"] = score
+                        cand["rerank_score"] = rerank_score
+                        if explain:
+                            decay_applied = decay_requested or (recency_decay is None and multiplier != 1.0)
+                            cand_explanation = cand.setdefault("explanation", {})
+                            cand_explanation["cross_encoder_score"] = score
+                            cand_explanation["rerank_score"] = rerank_score
+                            cand_explanation["ranked_by"] = "cross_encoder_recency" if decay_applied else "cross_encoder"
+                    scored_candidates.sort(
+                        key=lambda item: (
+                            item.get("rerank_score", -9999),
+                            item.get("cross_encoder_score", -9999),
+                        ),
+                        reverse=True,
+                    )
+                    candidates = (
+                        scored_candidates + overflow_candidates if overflow_candidates else scored_candidates
+                    )
+                    reranker_applied = True
+                except Exception as e:
+                    logger.error(f"Error during reranking: {e}")
 
     grounding_dropped = 0
     grounding_coverage_ranked = False
@@ -626,6 +657,7 @@ def rerank_candidates(
 
     if diagnostics is not None:
         diagnostics["reranker_applied"] = reranker_applied
+        diagnostics["reranker_skipped_overloaded"] = reranker_skipped_overloaded
         diagnostics["grounding_dropped"] = grounding_dropped
         diagnostics["grounding_coverage_ranked"] = grounding_coverage_ranked
         diagnostics["grounding_partitioned"] = grounding_partitioned
@@ -4852,9 +4884,11 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
             response["degraded"] = True
             response["embedding_fallback"] = True
             response["fallback_score_ceiling"] = SEARCH_TEXT_WEIGHT
+        reranker_skipped_overloaded = bool(rerank_diag.get("reranker_skipped_overloaded", False))
         if data.explain:
             explanation: Dict[str, Any] = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
+                "reranker_skipped_overloaded": reranker_skipped_overloaded,
                 "lexical_timed_out": bool(search_diag.get("lexical_timed_out", False)),
                 "budget_timed_out": False,
                 "cache_hit": False,
@@ -4874,7 +4908,7 @@ def search(data: SearchQuery, token: str = Depends(verify_token)):
                     rerank_diag.get("grounding_partitioned", False)
                 )
             response["explanation"] = explanation
-        if not partial and not embedding_fallback:
+        if not partial and not embedding_fallback and not reranker_skipped_overloaded:
             put_cached_search(cache_key, response, use_redis=use_redis_cache, categories=categories)
         return response
     except HTTPException:
@@ -5205,9 +5239,11 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
             response["degraded"] = True
             response["embedding_fallback"] = True
             response["fallback_score_ceiling"] = SEARCH_TEXT_WEIGHT
+        reranker_skipped_overloaded = bool(rerank_diag.get("reranker_skipped_overloaded", False))
         if data.explain:
             explanation = {
                 "reranker_applied": bool(rerank_diag.get("reranker_applied", False)),
+                "reranker_skipped_overloaded": reranker_skipped_overloaded,
                 "lexical_timed_out": lexical_timed_out,
                 "budget_timed_out": budget_timed_out,
                 "cache_hit": False,
@@ -5227,7 +5263,7 @@ def search_multi(data: MultiSearchQuery, token: str = Depends(verify_token)):
                     rerank_diag.get("grounding_partitioned", False)
                 )
             response["explanation"] = explanation
-        if not partial and not embedding_fallback:
+        if not partial and not embedding_fallback and not reranker_skipped_overloaded:
             put_cached_search(cache_key, response, use_redis=use_redis_cache, categories=categories)
         return response
     except HTTPException:
