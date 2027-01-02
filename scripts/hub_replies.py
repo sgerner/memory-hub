@@ -170,7 +170,7 @@ def _claim(db, candidates, stamp):
         FROM reply_jobs j JOIN reply_mailboxes m USING(box)
         WHERE j.status IN ('queued','retryable') AND j.due<=? AND j.expires>?
         ORDER BY turn,last_turn,j.box""", (stamp, stamp))
-    jobs = [r for r in rows if (r["box"], r["mid"]) in candidates][:BATCH]
+    jobs = [dict(r) for r in rows if (r["box"], r["mid"]) in candidates][:BATCH]
     if jobs:
         # A crash or transport timeout after this commit leaves a durable stop.
         # No SQLite write transaction spans the potentially slow Hermes call.
@@ -207,14 +207,7 @@ def _dispatch(events):
     return rows
 
 
-def _finish(db, jobs, boxes, stamp, metrics):
-    events = [dict(id=job["mid"], account=boxes[job["box"]]) for job in jobs]
-    try:
-        rows = _dispatch(events)
-    except (subprocess.TimeoutExpired, ValueError, TypeError, KeyError, IndexError, RecursionError):
-        # The caller cannot determine which writes occurred. Keep the stop.
-        metrics["dispatch_errors"] += 1
-        return
+def _record(db, jobs, rows, stamp, metrics):
     if rows is None:
         metrics["dispatch_errors"] += 1
     with db:
@@ -311,7 +304,7 @@ def collect(home: Path, *, now: datetime, sql, dispatch: bool = True):
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='reply_jobs'").fetchone():
                     return unavailable("unconfigured", "Draft checks have not started.")
                 return _snapshot(db, boxes, stamp, metrics)
-        with path.open("a+b") as lock:
+        with (home / ".replies.lock").open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with closing(sqlite3.connect(path, timeout=5)) as db:
                 db.row_factory = sqlite3.Row
@@ -323,9 +316,22 @@ def collect(home: Path, *, now: datetime, sql, dispatch: bool = True):
                 _reconcile(db, candidates, replies, limited, invalid)
                 metrics.update(candidates=len(candidates), limited=len(limited), invalid=invalid)
                 jobs = _claim(db, candidates, stamp)
-                if jobs:
-                    metrics["dispatched"] = len(jobs)
-                    _finish(db, jobs, boxes, stamp, metrics)
+                if not jobs:
+                    return _snapshot(db, boxes, stamp, metrics)
+            metrics["dispatched"] = len(jobs)
+            events = [dict(id=job["mid"], account=boxes[job["box"]]) for job in jobs]
+            rows = None
+            uncertain = False
+            try:
+                rows = _dispatch(events)
+            except (subprocess.TimeoutExpired, ValueError, TypeError, KeyError, IndexError, RecursionError):
+                # The caller cannot determine which writes occurred. Keep the stop.
+                metrics["dispatch_errors"] += 1
+                uncertain = True
+            with closing(sqlite3.connect(path, timeout=5)) as db:
+                db.row_factory = sqlite3.Row
+                if not uncertain:
+                    _record(db, jobs, rows, stamp, metrics)
                 return _snapshot(db, boxes, stamp, metrics)
     except BlockingIOError:
         return unavailable("partial", "A draft check is already running.")

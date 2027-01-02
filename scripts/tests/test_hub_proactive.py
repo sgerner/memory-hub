@@ -533,3 +533,120 @@ def test_parallel_sql_error_isolated_and_session_recovers(tmp_path, monkeypatch)
     # Initial session failed on operations and recovered cleanly for remaining queries.
     assert len(popen_calls) == 2
     assert runner["pump"]["sql"].__globals__["_SQL_SESSION"] is None
+
+
+def test_proactive_lock_released_before_reply_dispatch(
+    harness, monkeypatch, tmp_path
+):
+    calls, _, get = harness
+    real_replies_ns = runpy.run_path(
+        str(Path(__file__).parents[1] / "hub_replies.py")
+    )["collect"].__globals__
+    monkeypatch.setattr(
+        runner["hub_replies"], "collect", real_replies_ns["collect"]
+    )
+    monkeypatch.setenv("HUB_HOME", str(tmp_path))
+
+    (tmp_path / "mail").mkdir(exist_ok=True)
+    account = "owner@example.org"
+    (tmp_path / "mail/policy.json").write_text(
+        json.dumps(
+            {
+                "accounts": {account: {}},
+                "agents": {
+                    "hermes-replies": {
+                        "accounts": {account: ["accounts", "list", "draft"]}
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "drafts.enabled").touch()
+
+    now = datetime.now(timezone.utc)
+    # Initialize outcomes DB and set reply_mailboxes floor in the past.
+    get("summary")
+    real_replies_ns["collect"](
+        tmp_path, now=now - timedelta(seconds=120), sql=lambda q: [], dispatch=True
+    )
+
+    mail_ts = now - timedelta(seconds=10)
+    email_row = json.dumps(
+        {
+            "account": account,
+            "id": 77,
+            "folder": "INBOX",
+            "date": mail_ts.isoformat(),
+            "sender": "Sender <person@example.org>",
+            "message_id": "m77@example.org",
+            "created_at": str(mail_ts.timestamp() + 0.1),
+            "lifecycle_status": "active",
+        }
+    )
+    monkeypatch.setitem(
+        runner["query"].__globals__, "pump_sql", lambda q: [email_row]
+    )
+
+    entered_dispatch = threading.Barrier(2, timeout=10)
+    release_dispatch = threading.Barrier(2, timeout=10)
+    dispatch_calls = []
+
+    def blocked_dispatch(events):
+        dispatch_calls.append(events)
+        entered_dispatch.wait()
+        release_dispatch.wait()
+        return [
+            dict(status="created", id=e["id"], draft_id="d-77", action_id="a-77")
+            for e in events
+        ]
+
+    monkeypatch.setitem(real_replies_ns, "_dispatch", blocked_dispatch)
+
+    tick1 = {}
+
+    def run_tick1():
+        tick1["rc"] = runner["main"](["--force"])
+
+    thread = threading.Thread(target=run_tick1)
+    thread.start()
+    try:
+        entered_dispatch.wait()
+
+        # Tick 1 is blocked inside _dispatch(); .proactive.lock must be free.
+        calls.clear()
+        assert runner["main"](["--force"]) == 0
+        expected_non_reply = {
+            "radar",
+            "calendar",
+            "tasks",
+            "decisions",
+            "accounting",
+            "operations",
+            "learning",
+        }
+        assert len(expected_non_reply) == 7
+        assert {group for group, _ in calls} == expected_non_reply
+
+        # Concurrent --pump-failed --no-drafts must quarantine all indexed feeds immediately.
+        assert runner["main"](["--pump-failed", "--no-drafts"]) == 0
+        coverage = {c["feed"]: c["state"] for c in get("summary")["coverage"]}
+        assert all(coverage[feed] == "offline" for feed in runner["INDEXED"])
+
+        # Direct concurrent reply dispatch must return partial without launching Hermes twice.
+        overlapping = real_replies_ns["collect"](
+            tmp_path,
+            now=datetime.now(timezone.utc),
+            sql=lambda q: [email_row],
+            dispatch=True,
+        )
+        assert overlapping["state"] == "partial"
+    finally:
+        release_dispatch.wait()
+        thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert tick1["rc"] == 0
+    assert len(dispatch_calls) == 1
+    final_coverage = {c["feed"]: c["state"] for c in get("summary")["coverage"]}
+    assert final_coverage["replies"] == "ok"

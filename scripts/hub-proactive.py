@@ -103,7 +103,47 @@ pump = runpy.run_path(str(ROOT / "scripts/hub-pump.py"))
 pump_sql = pump["sql"]
 
 
-def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, hermes=None):
+def _publish_group(feeds, name, disrupted, collect_fn, call, result):
+    updates = {}
+    if not disrupted:
+        try:
+            snapshots = collect_fn()
+            if len(snapshots) != len(feeds) or {
+                s["feed"] for s in snapshots
+            } != set(feeds):
+                raise ValueError
+            updates = {s["feed"]: s for s in snapshots}
+        except Exception as exc:
+            result["errors"][name] = type(exc).__name__
+    for feed in feeds:
+        failure = dict(
+            feed=feed,
+            state="offline",
+            reason=(
+                "The source pump is behind. Review after it has caught up."
+                if disrupted
+                else "The check did not finish. Earlier evidence has been retained."
+            ),
+        )
+        try:
+            ack = call("publish", **updates.get(feed, failure))
+        except Exception as exc:
+            result["errors"][feed] = type(exc).__name__
+            ack = call("publish", **failure)
+        result["checked"][feed] = [ack["state"], ack["observed"]]
+
+
+def tick(
+    home,
+    *,
+    now,
+    sql=query,
+    force=False,
+    drafts=False,
+    pump_ok=True,
+    hermes=None,
+    release_lock=None,
+):
     if now.tzinfo is None:
         raise ValueError("expected an aware clock")
     stamp = int(now.timestamp())
@@ -162,46 +202,33 @@ def tick(home, *, now, sql=query, force=False, drafts=False, pump_ok=True, herme
             continue
         due.append((feeds, name, disrupted))
 
-    # Publish each group as soon as it and every earlier one finishes. "replies"
-    # stays on this thread, after the pool: it can wait 300 seconds on Hermes, and
-    # closing its flock descriptor on outcomes.sqlite would drop the SQLite locks
-    # of any concurrent connection in this process.
-    parallel = [name for _, name, off in due if not off and name != "replies"]
+    phase1 = []
+    active_replies = None
+    for feeds, name, disrupted in due:
+        if name == "replies" and drafts and not disrupted:
+            active_replies = (feeds, name, disrupted)
+        else:
+            phase1.append((feeds, name, disrupted))
+
+    # Publish each non-reply group as soon as it and every earlier one finishes.
+    # "replies" stays on this thread after all earlier feeds publish. Active
+    # reply dispatch releases .proactive.lock first and coordinates via
+    # .replies.lock so overlapping ticks keep refreshing the other feeds.
+    parallel = [name for _, name, off in phase1 if not off and name != "replies"]
     session_ctx = pump["sql_session"]() if sql is query else nullcontext()
-    with session_ctx, ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {name: pool.submit(collectors[name]) for name in parallel}
-        for feeds, name, disrupted in due:
-            updates = {}
-            if not disrupted:
-                try:
-                    snapshots = (
-                        futures[name].result()
-                        if name in futures
-                        else collectors[name]()
-                    )
-                    if len(snapshots) != len(feeds) or {
-                        s["feed"] for s in snapshots
-                    } != set(feeds):
-                        raise ValueError
-                    updates = {s["feed"]: s for s in snapshots}
-                except Exception as exc:
-                    result["errors"][name] = type(exc).__name__
-            for feed in feeds:
-                failure = dict(
-                    feed=feed,
-                    state="offline",
-                    reason=(
-                        "The source pump is behind. Review after it has caught up."
-                        if disrupted
-                        else "The check did not finish. Earlier evidence has been retained."
-                    ),
+    with session_ctx:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futures = {name: pool.submit(collectors[name]) for name in parallel}
+            for feeds, name, disrupted in phase1:
+                collect_fn = (
+                    futures[name].result if name in futures else collectors[name]
                 )
-                try:
-                    ack = call("publish", **updates.get(feed, failure))
-                except Exception as exc:
-                    result["errors"][feed] = type(exc).__name__
-                    ack = call("publish", **failure)
-                result["checked"][feed] = [ack["state"], ack["observed"]]
+                _publish_group(feeds, name, disrupted, collect_fn, call, result)
+        if active_replies is not None:
+            if release_lock is not None:
+                release_lock()
+            feeds, name, disrupted = active_replies
+            _publish_group(feeds, name, disrupted, collectors[name], call, result)
     return result
 
 
@@ -224,11 +251,19 @@ def main(argv=None):
     home = Path(os.getenv("HUB_HOME", "~/.local/share/personal-hub")).expanduser()
     os.umask(0o077)
     try:
-        with (home / ".proactive.lock").open("a") as lock:
+        lock = (home / ".proactive.lock").open("a")
+        try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
+
+            def release_lock():
+                nonlocal lock
+                if lock is not None:
+                    lock.close()
+                    lock = None
+
             drafts = home / "drafts.enabled"
             report = tick(
                 home,
@@ -238,9 +273,13 @@ def main(argv=None):
                 and drafts.is_file()
                 and not drafts.is_symlink(),
                 pump_ok=not args.pump_failed,
+                release_lock=release_lock,
             )
             print(json.dumps(report, sort_keys=True))
             return int(bool(report["errors"]))
+        finally:
+            if lock is not None:
+                lock.close()
     except Exception as exc:
         print(json.dumps(dict(error=type(exc).__name__)), file=sys.stderr)
         return 1
