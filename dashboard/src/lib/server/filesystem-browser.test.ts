@@ -27,7 +27,10 @@ const {
 	DEFAULT_BROWSE_LIMIT,
 	MAX_BROWSE_LIMIT,
 	readSortedSubdirectoryNames,
-	resetDirectoryBrowserCache
+	readSubdirectoryNames,
+	resetDirectoryBrowserCache,
+	selectSortedPage,
+	selectSortedPrefix
 } = await import('./filesystem-browser');
 
 describe('browseDirectory', () => {
@@ -595,5 +598,323 @@ describe('browseDirectory', () => {
 		currentTime += 1;
 		await browseDirectory({ label: 'Documents', rootPath: coalescedDir, currentPath: '', url: baseUrl, queryKey: 'docs_path', cache });
 		assert.equal(scanCalls, 2);
+	});
+
+	it('preserves exact localeCompare sort parity across multi-page slices for cached, oversized, and deep-offset paths', async () => {
+		const symbolDir = join(tempRoot, 'sort-parity-multipage');
+		const folderNames = [
+			'Zebra',
+			'alpha',
+			'Alpha',
+			'beta-2',
+			'beta-10',
+			'beta-1',
+			'01_intro',
+			'10_summary',
+			'2_details',
+			'_archive',
+			'-dash',
+			'.hidden-like',
+			'notes',
+			'Notes',
+			'café',
+			'cafe',
+			'~tilde',
+			'Gamma_01',
+			'gamma_02',
+			'delta.1',
+			'delta-2'
+		];
+		await mkdir(symbolDir, { recursive: true });
+		await Promise.all(folderNames.map((name) => mkdir(join(symbolDir, name))));
+
+		const expected = [...folderNames].sort((left, right) => left.localeCompare(right));
+
+		// 1. Cached path (<= maxEntries) with small sortedWindowSize to exercise prefix extension
+		let cachedScans = 0;
+		const cachedPathCache = createDirectoryListingCache({
+			maxEntries: 100,
+			sortedWindowSize: 5,
+			readDirectoryNames: async (realTarget) => {
+				cachedScans += 1;
+				return readSubdirectoryNames(realTarget);
+			}
+		});
+		const collectedCached: string[] = [];
+		for (let offset = 0; offset < expected.length; offset += 4) {
+			const page = await browseDirectory({
+				label: 'Documents',
+				rootPath: symbolDir,
+				currentPath: '',
+				url: baseUrl,
+				queryKey: 'docs_path',
+				offset,
+				limit: 4,
+				cache: cachedPathCache
+			});
+			assert.equal(page.totalCount, expected.length);
+			assert.equal(page.hasMore, offset + page.entries.length < expected.length);
+			collectedCached.push(...page.entries.map((entry) => entry.name));
+		}
+		assert.equal(cachedScans, 1, 'cached directory should only scan once across all pages');
+		assert.deepEqual(collectedCached, expected);
+
+		// 2. Oversized / uncached path (> maxEntries) spanning both cached prefix and uncached deep pages
+		const oversizedCache = createDirectoryListingCache({
+			maxEntries: 8,
+			sortedWindowSize: 8,
+			readDirectoryNames: async (realTarget) => readSubdirectoryNames(realTarget)
+		});
+		const collectedOversized: string[] = [];
+		for (let offset = 0; offset < expected.length; offset += 4) {
+			const page = await browseDirectory({
+				label: 'Documents',
+				rootPath: symbolDir,
+				currentPath: '',
+				url: baseUrl,
+				queryKey: 'docs_path',
+				offset,
+				limit: 4,
+				cache: oversizedCache
+			});
+			assert.equal(page.totalCount, expected.length);
+			assert.equal(page.hasMore, offset + page.entries.length < expected.length);
+			collectedOversized.push(...page.entries.map((entry) => entry.name));
+		}
+		assert.deepEqual(collectedOversized, expected);
+
+		// 3. Large synthetic dataset exercising prefix heap, middle quickselect, and suffix min-heap
+		const synthetic: string[] = [];
+		let seed = 42;
+		for (let i = 0; i < 6_000; i += 1) {
+			seed = (seed * 1664525 + 1013904223) >>> 0;
+			const prefix = i % 3 === 0 ? 'Alpha' : i % 3 === 1 ? 'alpha' : '_sym';
+			synthetic.push(`${prefix}-${String(seed % 99991).padStart(5, '0')}-${i}`);
+		}
+		const syntheticExpected = [...synthetic].sort((left, right) => left.localeCompare(right));
+		assert.deepEqual(selectSortedPrefix(synthetic, 150), syntheticExpected.slice(0, 150));
+		assert.deepEqual(selectSortedPage(synthetic, 0, 100), syntheticExpected.slice(0, 100));
+		assert.deepEqual(selectSortedPage(synthetic, 3_000, 100), syntheticExpected.slice(3_000, 3_100));
+		assert.deepEqual(selectSortedPage(synthetic, 5_900, 100), syntheticExpected.slice(5_900, 6_000));
+	});
+
+	it('caches bounded prefix windows for oversized directories, respects LRU eviction, and invalidates on change or TTL', async () => {
+		const oversizedDir = join(tempRoot, 'oversized-window');
+		const smallDir = join(tempRoot, 'oversized-small-peer');
+		await mkdir(oversizedDir, { recursive: true });
+		await mkdir(smallDir, { recursive: true });
+		await Promise.all([
+			...Array.from({ length: 20 }, (_, i) =>
+				mkdir(join(oversizedDir, `folder-${String(i).padStart(2, '0')}`))
+			),
+			...Array.from({ length: 4 }, (_, i) => mkdir(join(smallDir, `peer-${i}`)))
+		]);
+
+		let scanCalls = 0;
+		let currentTime = 10_000;
+		const cache = createDirectoryListingCache({
+			maxDirs: 2,
+			maxEntries: 10,
+			sortedWindowSize: 8,
+			ttlMs: 5_000,
+			now: () => currentTime,
+			readDirectoryNames: async (realTarget) => {
+				scanCalls += 1;
+				return readSubdirectoryNames(realTarget);
+			}
+		});
+
+		// Cache smallDir (4 entries) first
+		await browseDirectory({
+			label: 'Documents',
+			rootPath: smallDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 0,
+			limit: 4,
+			cache
+		});
+		assert.equal(scanCalls, 1);
+		assert.equal(cache.getStats().entryCount, 4);
+
+		// Oversized dir (20 > maxEntries=10): page 1 caches bounded prefix of 8, evicting smallDir (4 + 8 > 10)
+		const page1 = await browseDirectory({
+			label: 'Documents',
+			rootPath: oversizedDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 0,
+			limit: 4,
+			cache
+		});
+		assert.equal(scanCalls, 2);
+		assert.equal(page1.totalCount, 20);
+		assert.equal(page1.hasMore, true);
+		assert.deepEqual(
+			page1.entries.map((e) => e.name),
+			['folder-00', 'folder-01', 'folder-02', 'folder-03']
+		);
+		assert.equal(cache.getStats().dirCount, 1);
+		assert.equal(cache.getStats().entryCount, 8);
+
+		// Sequential early page within cached prefix window serves without rescanning
+		const page2 = await browseDirectory({
+			label: 'Documents',
+			rootPath: oversizedDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 4,
+			limit: 4,
+			cache
+		});
+		assert.equal(scanCalls, 2, 'early pages within cached prefix window must not rescan');
+		assert.equal(page2.totalCount, 20);
+		assert.equal(page2.hasMore, true);
+		assert.deepEqual(
+			page2.entries.map((e) => e.name),
+			['folder-04', 'folder-05', 'folder-06', 'folder-07']
+		);
+
+		// Deep page beyond prefix window scans and returns exact slice without clobbering cached prefix
+		const deepPage = await browseDirectory({
+			label: 'Documents',
+			rootPath: oversizedDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 12,
+			limit: 4,
+			cache
+		});
+		assert.equal(scanCalls, 3);
+		assert.equal(deepPage.totalCount, 20);
+		assert.equal(deepPage.hasMore, true);
+		assert.deepEqual(
+			deepPage.entries.map((e) => e.name),
+			['folder-12', 'folder-13', 'folder-14', 'folder-15']
+		);
+
+		// Repeat early page still hits the preserved prefix cache
+		await browseDirectory({
+			label: 'Documents',
+			rootPath: oversizedDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 0,
+			limit: 4,
+			cache
+		});
+		assert.equal(scanCalls, 3);
+
+		// TTL expiry invalidates the cached prefix window
+		currentTime += 5_000;
+		await browseDirectory({
+			label: 'Documents',
+			rootPath: oversizedDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 0,
+			limit: 4,
+			cache
+		});
+		assert.equal(scanCalls, 4);
+
+		// Filesystem mutation invalidates the cached prefix window
+		await new Promise((resolve) => setTimeout(resolve, 15));
+		await mkdir(join(oversizedDir, '00-first-added'));
+		const afterMutation = await browseDirectory({
+			label: 'Documents',
+			rootPath: oversizedDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 0,
+			limit: 4,
+			cache
+		});
+		assert.equal(scanCalls, 5);
+		assert.equal(afterMutation.totalCount, 21);
+		assert.equal(afterMutation.entries[0].name, '00-first-added');
+	});
+
+	it('performs bounded O(N log K) comparisons on cache miss and zero comparisons on cached window hits', async () => {
+		const benchDir = join(tempRoot, 'bounded-comparisons');
+		await mkdir(benchDir, { recursive: true });
+
+		const totalDirs = 20_000;
+		const syntheticNames: string[] = new Array(totalDirs);
+		let seed = 987654321;
+		for (let i = 0; i < totalDirs; i += 1) {
+			seed = (seed * 1664525 + 1013904223) >>> 0;
+			syntheticNames[i] = `dir-${String(seed % 1_000_000).padStart(6, '0')}-${i}`;
+		}
+
+		const collator = new Intl.Collator();
+		let comparisons = 0;
+		let scanCalls = 0;
+		const cache = createDirectoryListingCache({
+			maxEntries: 50_000,
+			sortedWindowSize: 300,
+			readDirectoryNames: async () => {
+				scanCalls += 1;
+				return syntheticNames;
+			},
+			compareNames: (left, right) => {
+				comparisons += 1;
+				return collator.compare(left, right);
+			}
+		});
+
+		const page1 = await browseDirectory({
+			label: 'Documents',
+			rootPath: benchDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 0,
+			limit: 100,
+			cache
+		});
+		assert.equal(scanCalls, 1);
+		assert.equal(page1.totalCount, totalDirs);
+		assert.equal(page1.entries.length, 100);
+		assert.equal(page1.hasMore, true);
+
+		// A full O(N log N) sort of 20,000 items takes ~265,000 comparisons; bounded top-300 takes ~35,000.
+		assert.ok(
+			comparisons < 80_000,
+			`Expected bounded O(N log K) comparisons (< 80,000) for ${totalDirs} entries, got ${comparisons}`
+		);
+
+		const comparisonsAfterPage1 = comparisons;
+		const page2 = await browseDirectory({
+			label: 'Documents',
+			rootPath: benchDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 100,
+			limit: 100,
+			cache
+		});
+		const page3 = await browseDirectory({
+			label: 'Documents',
+			rootPath: benchDir,
+			currentPath: '',
+			url: baseUrl,
+			queryKey: 'docs_path',
+			offset: 200,
+			limit: 100,
+			cache
+		});
+		assert.equal(scanCalls, 1, 'subsequent pages inside sorted window must not rescan');
+		assert.equal(comparisons, comparisonsAfterPage1, 'subsequent pages inside sorted window must perform 0 comparisons');
+		assert.equal(page2.entries.length, 100);
+		assert.equal(page3.entries.length, 100);
 	});
 });
