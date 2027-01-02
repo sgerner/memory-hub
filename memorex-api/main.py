@@ -392,11 +392,27 @@ def _grounding_coverage(terms: list[str], document: Any) -> float:
     if not terms or not isinstance(document, str) or not document:
         return 0.0
     tokens = set(_iter_lexical_tokens(unicodedata.normalize("NFC", document).lower()))
-    matched = sum(
-        1
-        for term in terms
-        if any(_document_token_matches_term(term, token) for token in tokens)
-    )
+    matched = 0
+    prefixes_5: Optional[set[str]] = None
+    for term in terms:
+        if term in tokens:
+            matched += 1
+            continue
+        if _is_short_ascii_term(term):
+            continue
+        if len(term) >= 5:
+            if term[:4] in tokens:
+                matched += 1
+                continue
+            if prefixes_5 is None:
+                prefixes_5 = {tok[:5] for tok in tokens if len(tok) >= 5}
+            if term[:5] in prefixes_5:
+                matched += 1
+            continue
+        for token in tokens:
+            if _document_token_matches_term(term, token):
+                matched += 1
+                break
     return matched / len(terms)
 
 
@@ -2907,17 +2923,12 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
             where_clauses.append(lifecycle_clause)
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
+# [^\W_] matches exactly the characters for which str.isalnum() is true.
+_LEXICAL_TOKEN_RE = re.compile(r"[^\W_]+")
+
+
 def _iter_lexical_tokens(text: str) -> Iterable[str]:
-    start: Optional[int] = None
-    for idx, ch in enumerate(text):
-        if ch.isalnum():
-            if start is None:
-                start = idx
-        elif start is not None:
-            yield text[start:idx]
-            start = None
-    if start is not None:
-        yield text[start:]
+    return _LEXICAL_TOKEN_RE.findall(text)
 
 def build_lexical_tsquery(query_text: str) -> str:
     terms = _lexical_query_terms(query_text)

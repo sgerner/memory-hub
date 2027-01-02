@@ -996,6 +996,36 @@ class SearchEndpointGroundingTests(unittest.TestCase):
         self.assertEqual(hydrate_calls[1]["include_document"], False)
         self.assertTrue(hydrate_calls[1]["include_metadata"])
 
+    def test_grounding_coverage_matches_reference_token_matcher(self):
+        import unicodedata
+
+        def reference_coverage(terms, document):
+            if not terms or not isinstance(document, str) or not document:
+                return 0.0
+            tokens = set(main._iter_lexical_tokens(unicodedata.normalize("NFC", document).lower()))
+            matched = sum(
+                1
+                for term in terms
+                if any(main._document_token_matches_term(term, token) for token in tokens)
+            )
+            return matched / len(terms)
+
+        cases = [
+            (["go", "db", "s3", "bucket", "reflection", "worker"], "Deploy go service to s3bucket with reflective work"),
+            (["go", "db", "s3", "bucket", "reflection", "worker"], "golang dbname s3000 buck"),
+            (["café", "naïve", "résumé", "東京"], "cafe\u0301 naive re\u0301sume\u0301 東京都"),
+            (["api", "key", "token", "rotation"], "APIs keys tokenize rotating"),
+            (["memory", "storage", "archival"], "memo stor arch"),
+            (["memory", "storage", "archival"], "!!! --- ___"),
+            (["memory", "storage", "archival"], ""),
+        ]
+        for terms, doc in cases:
+            with self.subTest(terms=terms, doc=doc):
+                self.assertEqual(
+                    main._grounding_coverage(terms, doc),
+                    reference_coverage(terms, doc),
+                )
+
     def test_search_and_search_multi_expose_grounding_explain_diagnostics(self):
         import contextlib
         from fastapi.testclient import TestClient
