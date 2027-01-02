@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import logging
+import threading
 import time
 import requests
 from requests.adapters import HTTPAdapter
@@ -86,6 +87,37 @@ def close_http_session():
 
 
 atexit.register(close_http_session)
+
+
+worker_executor = None
+_worker_executor_lock = threading.Lock()
+
+
+def create_worker_executor(max_workers=None):
+    return ThreadPoolExecutor(
+        max_workers=_resolve_update_concurrency(max_workers),
+        thread_name_prefix="reflection-worker",
+    )
+
+
+def get_worker_executor(max_workers=None):
+    global worker_executor
+    with _worker_executor_lock:
+        if worker_executor is None:
+            worker_executor = create_worker_executor(max_workers)
+        return worker_executor
+
+
+def close_worker_executor():
+    global worker_executor
+    with _worker_executor_lock:
+        executor = worker_executor
+        worker_executor = None
+    if executor is not None:
+        executor.shutdown(wait=True)
+
+
+atexit.register(close_worker_executor)
 
 
 def get_memories(
@@ -197,15 +229,15 @@ async def mark_memories_reflected(memory_ids, concurrency=None, session=None):
     limit = _resolve_update_concurrency(concurrency)
     semaphore = asyncio.Semaphore(limit)
     loop = asyncio.get_running_loop()
+    executor = get_worker_executor()
 
-    with ThreadPoolExecutor(max_workers=min(limit, len(ids))) as executor:
-        async def _mark_one(memory_id):
-            async with semaphore:
-                if session is None:
-                    return await loop.run_in_executor(executor, mark_memory_reflected, memory_id)
-                return await loop.run_in_executor(executor, mark_memory_reflected, memory_id, session)
+    async def _mark_one(memory_id):
+        async with semaphore:
+            if session is None:
+                return await loop.run_in_executor(executor, mark_memory_reflected, memory_id)
+            return await loop.run_in_executor(executor, mark_memory_reflected, memory_id, session)
 
-        return await asyncio.gather(*(_mark_one(memory_id) for memory_id in ids))
+    return await asyncio.gather(*(_mark_one(memory_id) for memory_id in ids))
 
 
 def store_reflection(content, related_to, project, session=None):
@@ -289,17 +321,17 @@ async def check_memories_synthesis_status(memory_ids, concurrency=None, session=
     limit = _resolve_update_concurrency(concurrency)
     semaphore = asyncio.Semaphore(limit)
     loop = asyncio.get_running_loop()
+    executor = get_worker_executor()
 
-    with ThreadPoolExecutor(max_workers=min(limit, len(ids))) as executor:
-        async def _check_one(memory_id):
-            async with semaphore:
-                if session is None:
-                    return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id)
-                return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id, session)
+    async def _check_one(memory_id):
+        async with semaphore:
+            if session is None:
+                return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id)
+            return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id, session)
 
-        results = await asyncio.gather(
-            *(_check_one(memory_id) for memory_id in ids), return_exceptions=True
-        )
+    results = await asyncio.gather(
+        *(_check_one(memory_id) for memory_id in ids), return_exceptions=True
+    )
 
     # One memory whose lookup always fails must not abort the pass and pin the
     # cursor forever; skip it. If a group's worth of lookups all fail, treat it
@@ -349,6 +381,92 @@ def reflection_groups(memories):
     return groups
 
 
+def _normalize_memory_id(memory_id):
+    raw = str(memory_id).strip()
+    return str(int(raw)) if raw.isdecimal() else raw
+
+
+def _parse_agent_related_ids(value):
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return set()
+        if stripped.startswith("["):
+            try:
+                value = json.loads(stripped)
+            except (ValueError, RecursionError):
+                return set()
+        else:
+            value = [stripped]
+    elif not isinstance(value, list):
+        value = [value]
+
+    ids = set()
+    for entry in value:
+        if isinstance(entry, bool):
+            continue
+        if isinstance(entry, float) and entry.is_integer():
+            entry = int(entry)
+        if not isinstance(entry, (str, int)):
+            continue
+        raw = str(entry).strip()
+        if not raw:
+            continue
+        category, slash, ref_id = raw.rpartition("/")
+        if slash:
+            if category.strip().lower() != "agent":
+                continue
+            ref_id = ref_id.strip()
+        else:
+            ref_id = raw
+        if not ref_id:
+            continue
+        ids.add(_normalize_memory_id(ref_id))
+    return ids
+
+
+def prefetch_synthesized_memory_ids(session=None):
+    """Fetch active reflection_worker syntheses and return referenced agent memory IDs.
+
+    Returns None when the prefetch fails or hits MAX_MEMORY_PAGES so the caller
+    can fall back to per-memory /related lookups.
+    """
+    try:
+        syntheses, next_cursor = get_memories(
+            "agent",
+            source="reflection_worker",
+            include_document=False,
+            session=session,
+        )
+    except requests.RequestException as exc:
+        logger.warning(
+            "Synthesis backlink prefetch failed (%s); falling back to per-memory /related lookups",
+            type(exc).__name__,
+        )
+        return None
+
+    if next_cursor is not None:
+        logger.warning(
+            "Synthesis backlink prefetch reached page cap (%d pages); falling back to per-memory /related lookups",
+            MAX_MEMORY_PAGES,
+        )
+        return None
+
+    synthesized_ids = set()
+    for row in syntheses:
+        if not isinstance(row, dict):
+            continue
+        meta = row.get("metadata") or {}
+        if (meta.get("lifecycle_status") or "active") != "active":
+            continue
+        if meta.get("source") != "reflection_worker":
+            continue
+        synthesized_ids.update(_parse_agent_related_ids(meta.get("related_to")))
+    return synthesized_ids
+
+
 async def reflection_pass(complete=None):
     global candidate_before_id
     candidates, next_before_id = await asyncio.to_thread(
@@ -367,17 +485,33 @@ async def reflection_pass(complete=None):
         candidate_before_id = None
         return
 
-    remaining = MAX_SYNTHESIS_BATCHES_PER_PASS
+    eligible_groups = []
     for project, group in reflection_groups(candidates).items():
         if len(group) < MIN_REFLECTION_GROUP_SIZE:
             continue
-
         unchecked = [memory for memory in group if memory.get("id") is not None]
+        if unchecked:
+            eligible_groups.append((project, unchecked))
+
+    if not eligible_groups:
+        candidate_before_id = next_before_id
+        return
+
+    synthesized_ids = await asyncio.to_thread(prefetch_synthesized_memory_ids)
+
+    remaining = MAX_SYNTHESIS_BATCHES_PER_PASS
+    for project, unchecked in eligible_groups:
         eligible = []
         # Look up only as many memories as the remaining synthesis budget can use.
         while remaining and (unchecked or len(eligible) >= MIN_REFLECTION_GROUP_SIZE):
             chunk, unchecked = unchecked[:REFLECTION_BATCH_SIZE], unchecked[REFLECTION_BATCH_SIZE:]
-            statuses = await check_memories_synthesis_status(memory["id"] for memory in chunk)
+            if synthesized_ids is not None:
+                statuses = [
+                    "synthesized" if _normalize_memory_id(memory["id"]) in synthesized_ids else "unreflected"
+                    for memory in chunk
+                ]
+            else:
+                statuses = await check_memories_synthesis_status(memory["id"] for memory in chunk)
             backfill_ids = []
             for memory, status in zip(chunk, statuses):
                 if status == "synthesized":
@@ -650,4 +784,5 @@ async def worker_loop(complete):
                 logger.warning("Reflection request failed: %s", type(exc).__name__)
             await asyncio.sleep(3600)
     finally:
+        close_worker_executor()
         close_http_session()
