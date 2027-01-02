@@ -863,12 +863,19 @@ class SearchEndpointGroundingTests(unittest.TestCase):
                     )
                     self.assertEqual(r_single.status_code, 200)
                     single_results = r_single.json()["results"]
-                    self.assertEqual([row["id"] for row in single_results], [1, 2])
-                    self.assertTrue(single_results[0]["explanation"]["grounded"])
-                    self.assertEqual(single_results[0]["explanation"]["grounding_coverage"], 1.0)
                     for row in single_results:
                         self.assertLessEqual(len(row["document"]), 1024)
-                    self.assertEqual(hydrated_limits[-1], main.SEARCH_DOCUMENT_MAX_CHARS)
+                    self.assertEqual(hydrated_limits[-1], 1024)
+                    if mode == "hybrid":
+                        # Both candidates remain grounded (doc 1 via lexical_rank > 0, doc 2 via partial coverage).
+                        self.assertEqual(sorted(row["id"] for row in single_results), [1, 2])
+                        doc1 = next(row for row in single_results if row["id"] == 1)
+                        self.assertTrue(doc1["explanation"]["grounded"])
+                        self.assertEqual(doc1["explanation"]["grounding_coverage"], 0.0)
+                    else:
+                        # Pure vector-only doc 1 past the 1024-char Stage-1 cap is ungrounded and dropped.
+                        self.assertEqual([row["id"] for row in single_results], [2])
+                        self.assertTrue(single_results[0]["explanation"]["grounded"])
 
                     r_multi = client.post(
                         "/search-multi",
@@ -883,12 +890,17 @@ class SearchEndpointGroundingTests(unittest.TestCase):
                     )
                     self.assertEqual(r_multi.status_code, 200)
                     multi_results = r_multi.json()["results"]
-                    self.assertEqual([row["id"] for row in multi_results], [1, 2])
-                    self.assertTrue(multi_results[0]["explanation"]["grounded"])
-                    self.assertEqual(multi_results[0]["explanation"]["grounding_coverage"], 1.0)
                     for row in multi_results:
                         self.assertLessEqual(len(row["document"]), 1024)
-                    self.assertEqual(hydrated_limits[-1], main.SEARCH_DOCUMENT_MAX_CHARS)
+                    self.assertEqual(hydrated_limits[-1], 1024)
+                    if mode == "hybrid":
+                        self.assertEqual(sorted(row["id"] for row in multi_results), [1, 2])
+                        doc1 = next(row for row in multi_results if row["id"] == 1)
+                        self.assertTrue(doc1["explanation"]["grounded"])
+                        self.assertEqual(doc1["explanation"]["grounding_coverage"], 0.0)
+                    else:
+                        self.assertEqual([row["id"] for row in multi_results], [2])
+                        self.assertTrue(multi_results[0]["explanation"]["grounded"])
 
     def test_cross_encoder_grounds_past_3000_chars_while_clipping_reranker_input(self):
         import contextlib
@@ -896,26 +908,179 @@ class SearchEndpointGroundingTests(unittest.TestCase):
 
         headers = {"Authorization": "Bearer test"}
         client = TestClient(main.app)
-        main.search_cache.clear()
 
         long_grounded_doc = ("Z" * 3500) + " The reflection worker writes durable memory."
         ungrounded_doc = UNRELATED_DOC
         documents = {1: ungrounded_doc, 2: long_grounded_doc}
-        seen_pairs: list[tuple[str, str]] = []
-        hydrate_calls: list[dict] = []
 
-        class ClippingCheckReranker:
+        for mode, doc2_lexical_rank in (("hybrid", 0.8), ("vector_only", 0.0)):
+            with self.subTest(mode=mode):
+                main.search_cache.clear()
+                seen_pairs: list[tuple[str, str]] = []
+                hydrate_calls: list[dict] = []
+
+                class ClippingCheckReranker:
+                    def predict(self, pairs):
+                        seen_pairs.extend(pairs)
+                        # Prefer the unrelated doc so only grounding can promote doc 2 above doc 1.
+                        return [5.0 if "pancake" in doc else 1.0 for _, doc in pairs]
+
+                def fake_search_category(
+                    cur, category, query_text, emb_str, limit, metadata, filters, recency_decay=None, **kwargs
+                ):
+                    rows = [
+                        {"id": 1, "created_at": None, "distance": 0.05, "lexical_rank": 0.0},
+                        {"id": 2, "created_at": None, "distance": 0.25, "lexical_rank": doc2_lexical_rank},
+                    ]
+                    return main.combine_candidates(category, rows, limit, explain=kwargs.get("explain", False))
+
+                def fake_hydrate(
+                    candidates,
+                    cur=None,
+                    document_max_chars=None,
+                    *,
+                    include_document=True,
+                    include_metadata=True,
+                ):
+                    hydrate_calls.append(
+                        {
+                            "document_max_chars": document_max_chars,
+                            "include_document": include_document,
+                            "include_metadata": include_metadata,
+                        }
+                    )
+                    effective_limit = (
+                        min(main.SEARCH_DOCUMENT_MAX_CHARS, document_max_chars)
+                        if document_max_chars is not None
+                        else main.SEARCH_DOCUMENT_MAX_CHARS
+                    )
+                    for cand in candidates:
+                        cand.pop("created_at", None)
+                        if include_document:
+                            cand["document"] = documents[cand["id"]][:effective_limit]
+                        if include_metadata:
+                            cand["metadata"] = {"source": f"src-{cand['id']}"}
+                    return candidates
+
+                with (
+                    mock.patch.object(main, "search_category", side_effect=fake_search_category),
+                    mock.patch.object(
+                        main, "get_db_connection", side_effect=lambda: contextlib.nullcontext(_NoopConnection())
+                    ),
+                    mock.patch.object(main, "get_cached_embedding", return_value=[0.1, 0.2]),
+                    mock.patch.object(
+                        main, "get_cached_embedding_with_timeout", return_value=[0.1, 0.2], create=True
+                    ),
+                    mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
+                    mock.patch.object(main, "reranker_model", ClippingCheckReranker()),
+                    mock.patch.object(main, "RERANKER_DOCUMENT_MAX_CHARS", 3000),
+                    mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 12000),
+                ):
+                    reranker_cap = main._effective_reranker_document_max_chars()
+                    resp = client.post(
+                        "/search",
+                        headers=headers,
+                        json={
+                            "query": QUERY,
+                            "category": "agent",
+                            "limit": 2,
+                            "document_max_chars": 1024,
+                            "explain": True,
+                        },
+                    )
+
+                self.assertEqual(resp.status_code, 200)
+                results = resp.json()["results"]
+                self.assertLessEqual(len(results[0]["document"]), 1024)
+                self.assertLessEqual(len(results[1]["document"]), 1024)
+
+                if mode == "hybrid":
+                    # Hybrid hits past the Stage-1 window stay grounded via lexical_rank > 0.
+                    self.assertEqual([row["id"] for row in results], [2, 1])
+                    self.assertTrue(results[0]["explanation"]["grounded"])
+                    self.assertEqual(results[0]["explanation"]["grounding_coverage"], 0.0)
+                    self.assertFalse(results[1]["explanation"]["grounded"])
+                else:
+                    # Pure vector-only hits strictly past the Stage-1 window do not get Python grounding.
+                    self.assertEqual([row["id"] for row in results], [1, 2])
+                    self.assertFalse(results[0]["explanation"]["grounded"])
+                    self.assertFalse(results[1]["explanation"]["grounded"])
+                    self.assertEqual(results[1]["explanation"]["grounding_coverage"], 0.0)
+
+                # Cross-encoder receives inputs clipped to _effective_reranker_document_max_chars().
+                self.assertEqual(len(seen_pairs), 2)
+                self.assertTrue(all(len(doc) <= reranker_cap for _, doc in seen_pairs))
+                self.assertTrue(all("reflection" not in doc for _, doc in seen_pairs))
+
+                # Stage 1 is capped at _effective_reranker_document_max_chars() (3000), never 12000;
+                # Stage 2 skips redundant document fetch since requested 1024 <= 3000.
+                self.assertEqual(len(hydrate_calls), 2)
+                self.assertEqual(hydrate_calls[0]["document_max_chars"], reranker_cap)
+                self.assertTrue(hydrate_calls[0]["include_document"])
+                self.assertFalse(hydrate_calls[0]["include_metadata"])
+                self.assertEqual(hydrate_calls[1]["include_document"], False)
+                self.assertTrue(hydrate_calls[1]["include_metadata"])
+
+    def test_stage1_hydration_never_exceeds_reranker_window_for_grounded_queries(self):
+        import contextlib
+        from fastapi.testclient import TestClient
+
+        reranker_cap = main._effective_reranker_document_max_chars()
+        self.assertEqual(main._stage1_reranker_document_max_chars(False), reranker_cap)
+        self.assertEqual(main._stage1_reranker_document_max_chars(True), reranker_cap)
+        self.assertLess(reranker_cap, main.SEARCH_DOCUMENT_MAX_CHARS)
+
+        recorded_limits: list[int | None] = []
+
+        def recording_hydrate(
+            candidates,
+            cur=None,
+            document_max_chars=None,
+            *,
+            include_document=True,
+            include_metadata=True,
+        ):
+            recorded_limits.append(document_max_chars)
+            return candidates
+
+        class DummyReranker:
             def predict(self, pairs):
-                seen_pairs.extend(pairs)
-                # Prefer the unrelated doc so only grounding can promote doc 2 above doc 1.
-                return [5.0 if "pancake" in doc else 1.0 for _, doc in pairs]
+                return [float(len(pairs) - idx) for idx in range(len(pairs))]
+
+        with (
+            mock.patch.object(main, "reranker_model", DummyReranker()),
+            mock.patch.object(main, "hydrate_candidates", side_effect=recording_hydrate),
+        ):
+            for grounding_applies in (False, True):
+                for requested in (None, 300, 1200, 5000, main.SEARCH_DOCUMENT_MAX_CHARS):
+                    main._hydrate_search_stage1(
+                        [{"id": 1, "category": "agent"}],
+                        requested,
+                        grounding_applies=grounding_applies,
+                    )
+                    self.assertEqual(recorded_limits[-1], reranker_cap)
+                    self.assertLessEqual(recorded_limits[-1], reranker_cap)
+                    self.assertNotEqual(recorded_limits[-1], main.SEARCH_DOCUMENT_MAX_CHARS)
+
+        # End-to-end /search: Stage-1 stays capped at reranker_cap (1200) while Stage-2 hydrates
+        # the caller's larger document_max_chars (5000) only for surviving results.
+        headers = {"Authorization": "Bearer test"}
+        client = TestClient(main.app)
+        main.search_cache.clear()
+        full_docs = {
+            1: "The reflection worker writes durable memory. " + ("X" * 6000),
+            2: "The reflection worker writes durable memory. " + ("Y" * 6000),
+            3: "Unrelated notes. " + ("Z" * 6000),
+        }
+        stage_calls: list[dict] = []
 
         def fake_search_category(
             cur, category, query_text, emb_str, limit, metadata, filters, recency_decay=None, **kwargs
         ):
             rows = [
-                {"id": 1, "created_at": None, "distance": 0.05, "lexical_rank": 0.0},
-                {"id": 2, "created_at": None, "distance": 0.25, "lexical_rank": 0.0},
+                {"id": 1, "created_at": None, "distance": 0.1, "lexical_rank": 0.8},
+                {"id": 2, "created_at": None, "distance": 0.2, "lexical_rank": 0.6},
+                {"id": 3, "created_at": None, "distance": 0.3, "lexical_rank": 0.0},
             ]
             return main.combine_candidates(category, rows, limit, explain=kwargs.get("explain", False))
 
@@ -927,8 +1092,9 @@ class SearchEndpointGroundingTests(unittest.TestCase):
             include_document=True,
             include_metadata=True,
         ):
-            hydrate_calls.append(
+            stage_calls.append(
                 {
+                    "ids": [c["id"] for c in candidates],
                     "document_max_chars": document_max_chars,
                     "include_document": include_document,
                     "include_metadata": include_metadata,
@@ -942,7 +1108,7 @@ class SearchEndpointGroundingTests(unittest.TestCase):
             for cand in candidates:
                 cand.pop("created_at", None)
                 if include_document:
-                    cand["document"] = documents[cand["id"]][:effective_limit]
+                    cand["document"] = full_docs[cand["id"]][:effective_limit]
                 if include_metadata:
                     cand["metadata"] = {"source": f"src-{cand['id']}"}
             return candidates
@@ -957,11 +1123,8 @@ class SearchEndpointGroundingTests(unittest.TestCase):
                 main, "get_cached_embedding_with_timeout", return_value=[0.1, 0.2], create=True
             ),
             mock.patch.object(main, "hydrate_candidates", side_effect=fake_hydrate),
-            mock.patch.object(main, "reranker_model", ClippingCheckReranker()),
-            mock.patch.object(main, "RERANKER_DOCUMENT_MAX_CHARS", 3000),
-            mock.patch.object(main, "SEARCH_DOCUMENT_MAX_CHARS", 12000),
+            mock.patch.object(main, "reranker_model", DummyReranker()),
         ):
-            reranker_cap = main._effective_reranker_document_max_chars()
             resp = client.post(
                 "/search",
                 headers=headers,
@@ -969,32 +1132,54 @@ class SearchEndpointGroundingTests(unittest.TestCase):
                     "query": QUERY,
                     "category": "agent",
                     "limit": 2,
-                    "document_max_chars": 1024,
-                    "explain": True,
+                    "document_max_chars": 5000,
                 },
             )
 
         self.assertEqual(resp.status_code, 200)
         results = resp.json()["results"]
-        self.assertEqual([row["id"] for row in results], [2, 1])
-        self.assertTrue(results[0]["explanation"]["grounded"])
-        self.assertEqual(results[0]["explanation"]["grounding_coverage"], 1.0)
-        self.assertFalse(results[1]["explanation"]["grounded"])
-        self.assertLessEqual(len(results[0]["document"]), 1024)
-        self.assertLessEqual(len(results[1]["document"]), 1024)
+        self.assertEqual(len(results), 2)
+        for row in results:
+            self.assertEqual(len(row["document"]), 5000)
+        self.assertEqual(len(stage_calls), 2)
+        self.assertEqual(stage_calls[0]["ids"], [1, 2, 3])
+        self.assertEqual(stage_calls[0]["document_max_chars"], reranker_cap)
+        self.assertTrue(stage_calls[0]["include_document"])
+        self.assertFalse(stage_calls[0]["include_metadata"])
+        self.assertEqual(stage_calls[1]["ids"], [1, 2])
+        self.assertEqual(stage_calls[1]["document_max_chars"], 5000)
+        self.assertTrue(stage_calls[1]["include_document"])
+        self.assertTrue(stage_calls[1]["include_metadata"])
 
-        # Cross-encoder still receives inputs clipped to _effective_reranker_document_max_chars().
-        self.assertEqual(len(seen_pairs), 2)
-        self.assertTrue(all(len(doc) <= reranker_cap for _, doc in seen_pairs))
-        self.assertTrue(all("reflection" not in doc for _, doc in seen_pairs))
+    def test_grounding_coverage_matches_reference_token_matcher(self):
+        import unicodedata
 
-        # Stage 1 hydrated SEARCH_DOCUMENT_MAX_CHARS; stage 2 skipped redundant document fetch.
-        self.assertEqual(len(hydrate_calls), 2)
-        self.assertEqual(hydrate_calls[0]["document_max_chars"], 12000)
-        self.assertTrue(hydrate_calls[0]["include_document"])
-        self.assertFalse(hydrate_calls[0]["include_metadata"])
-        self.assertEqual(hydrate_calls[1]["include_document"], False)
-        self.assertTrue(hydrate_calls[1]["include_metadata"])
+        def reference_coverage(terms, document):
+            if not terms or not isinstance(document, str) or not document:
+                return 0.0
+            tokens = set(main._iter_lexical_tokens(unicodedata.normalize("NFC", document).lower()))
+            matched = sum(
+                1
+                for term in terms
+                if any(main._document_token_matches_term(term, token) for token in tokens)
+            )
+            return matched / len(terms)
+
+        cases = [
+            (["go", "db", "s3", "bucket", "reflection", "worker"], "Deploy go service to s3bucket with reflective work"),
+            (["go", "db", "s3", "bucket", "reflection", "worker"], "golang dbname s3000 buck"),
+            (["café", "naïve", "résumé", "東京"], "cafe\u0301 naive re\u0301sume\u0301 東京都"),
+            (["api", "key", "token", "rotation"], "APIs keys tokenize rotating"),
+            (["memory", "storage", "archival"], "memo stor arch"),
+            (["memory", "storage", "archival"], "!!! --- ___"),
+            (["memory", "storage", "archival"], ""),
+        ]
+        for terms, doc in cases:
+            with self.subTest(terms=terms, doc=doc):
+                self.assertEqual(
+                    main._grounding_coverage(terms, doc),
+                    reference_coverage(terms, doc),
+                )
 
     def test_search_and_search_multi_expose_grounding_explain_diagnostics(self):
         import contextlib
