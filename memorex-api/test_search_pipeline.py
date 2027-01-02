@@ -4396,8 +4396,8 @@ class TestSearchDocumentMaxChars(unittest.TestCase):
                 self.assertEqual(len(row["document"]), 400)
             self.assertEqual(hydrated_calls[-1]["document_max_chars"], 400)
 
-            # Multiword grounded queries (>= _GROUNDING_MIN_QUERY_TERMS) respect the
-            # caller's document_max_chars in SQL rather than escalating to SEARCH_DOCUMENT_MAX_CHARS.
+            # Multiword grounded queries (>= _GROUNDING_MIN_QUERY_TERMS) hydrate
+            # SEARCH_DOCUMENT_MAX_CHARS before ranking and truncate post-ranking.
             r_single_grounded = client.post(
                 "/search",
                 headers=headers,
@@ -4405,7 +4405,7 @@ class TestSearchDocumentMaxChars(unittest.TestCase):
             )
             self.assertEqual(r_single_grounded.status_code, 200)
             self.assertEqual(len(r_single_grounded.json()["results"][0]["document"]), 300)
-            self.assertEqual(hydrated_calls[-1]["document_max_chars"], 300)
+            self.assertEqual(hydrated_calls[-1]["document_max_chars"], main.SEARCH_DOCUMENT_MAX_CHARS)
 
             r_multi_grounded = client.post(
                 "/search-multi",
@@ -4415,7 +4415,7 @@ class TestSearchDocumentMaxChars(unittest.TestCase):
             self.assertEqual(r_multi_grounded.status_code, 200)
             for row in r_multi_grounded.json()["results"]:
                 self.assertEqual(len(row["document"]), 400)
-            self.assertEqual(hydrated_calls[-1]["document_max_chars"], 400)
+            self.assertEqual(hydrated_calls[-1]["document_max_chars"], main.SEARCH_DOCUMENT_MAX_CHARS)
 
     def test_search_and_search_multi_preserve_reranker_inputs_and_truncate_post_rerank(self):
         headers = {"Authorization": "Bearer test"}
@@ -5240,8 +5240,8 @@ class TestTwoStageSearchHydration(unittest.TestCase):
         for query_text, doc_max_chars, expected_s1_limit, expect_stage2_doc, expected_final_len, expected_stage2_sql_limit in (
             ("find targets", 1024, 3000, False, 1024, None),
             ("find targets", None, 3000, True, 12000, 12000),
-            ("find targets multi", 1024, 3000, False, 1024, None),
-            ("find targets multi", None, 3000, True, 12000, 12000),
+            ("find targets multi", 1024, 12000, False, 1024, None),
+            ("find targets multi", None, 12000, False, 12000, None),
         ):
             with self.subTest(query=query_text, document_max_chars=doc_max_chars):
                 main.search_cache.clear()

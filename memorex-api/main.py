@@ -366,7 +366,9 @@ def _grounding_applies_for_query(query_text: str) -> bool:
     return len(_lexical_query_terms(query_text)) >= _GROUNDING_MIN_QUERY_TERMS
 
 
-def _stage1_reranker_document_max_chars(grounding_applies: bool = False) -> int:
+def _stage1_reranker_document_max_chars(grounding_applies: bool) -> int:
+    if grounding_applies:
+        return SEARCH_DOCUMENT_MAX_CHARS
     return _effective_reranker_document_max_chars()
 
 
@@ -389,14 +391,7 @@ def _document_token_matches_term(term: str, token: str) -> bool:
 def _grounding_coverage(terms: list[str], document: Any) -> float:
     if not terms or not isinstance(document, str) or not document:
         return 0.0
-    normalized = (
-        document.lower()
-        if document.isascii()
-        else unicodedata.normalize("NFC", document).lower()
-    )
-    tokens = set(_iter_lexical_tokens(normalized))
-    if not tokens:
-        return 0.0
+    tokens = set(_iter_lexical_tokens(unicodedata.normalize("NFC", document).lower()))
     matched = 0
     prefixes_5: Optional[set[str]] = None
     for term in terms:
@@ -2928,14 +2923,12 @@ def build_metadata_where(metadata: Optional[Dict[str, Any]], filters: Optional[L
             where_clauses.append(lifecycle_clause)
     return ("WHERE " + " AND ".join(where_clauses), where_vals) if where_clauses else ("", [])
 
-_LEXICAL_TOKEN_ASCII_RE = re.compile(r"[A-Za-z0-9]+", re.ASCII)
-_LEXICAL_TOKEN_UNICODE_RE = re.compile(r"[^\W_]+")
+# [^\W_] matches exactly the characters for which str.isalnum() is true.
+_LEXICAL_TOKEN_RE = re.compile(r"[^\W_]+")
 
 
 def _iter_lexical_tokens(text: str) -> Iterable[str]:
-    if text.isascii():
-        return _LEXICAL_TOKEN_ASCII_RE.findall(text)
-    return _LEXICAL_TOKEN_UNICODE_RE.findall(text)
+    return _LEXICAL_TOKEN_RE.findall(text)
 
 def build_lexical_tsquery(query_text: str) -> str:
     terms = _lexical_query_terms(query_text)
@@ -3863,6 +3856,14 @@ def _hydrate_search_stage1(
     grounding_applies: bool = False,
 ) -> list[Dict[str, Any]]:
     if reranker_model is None:
+        if grounding_applies:
+            return _hydrate_candidates_stage(
+                candidates,
+                cur=cur,
+                document_max_chars=SEARCH_DOCUMENT_MAX_CHARS,
+                include_document=True,
+                include_metadata=True,
+            )
         if cur is not None:
             if document_max_chars is not None:
                 return hydrate_candidates(candidates, cur=cur, document_max_chars=document_max_chars)
