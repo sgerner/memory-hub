@@ -35,6 +35,8 @@ from dotenv import load_dotenv
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
 
+import mime_structure
+
 load_dotenv()
 
 # Setup Logging
@@ -116,7 +118,7 @@ QUARANTINE_FLAGS = {'\\trash', '\\spam', '\\junk', '\\deleted'}
 QUARANTINE_NAMES = {'spam', 'junk', 'junk e-mail', 'trash', 'deleted', 'deleted items', 'deleted messages', 'bulk mail'}
 DRAFT_FLAGS = {'\\drafts'}
 DRAFT_NAMES = {'draft', 'drafts'}
-HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE', 'RFC822.SIZE']
+HEADER_FETCH_ITEMS = ['RFC822.HEADER', 'INTERNALDATE', 'RFC822.SIZE', 'BODYSTRUCTURE']
 BODY_FETCH_ITEMS = ['RFC822', 'INTERNALDATE']
 DEFAULT_BODY_FETCH_CHUNK_SIZE = 20
 DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES = _parse_positive_int_env(
@@ -1364,15 +1366,22 @@ def parse_message_headers(uid, msg_data):
     """Extract the fields needed for deduplication from RFC822 headers only."""
     raw_headers = msg_data.get(b'RFC822.HEADER') or msg_data.get('RFC822.HEADER') or b''
     msg = email.message_from_bytes(raw_headers)
+    raw_from = msg.get("From")
+    raw_to = msg.get("To")
     summary = {
         "uid": uid,
         "subject": decode_header_value(msg.get("Subject", "No Subject")),
-        "from": sanitize_str(msg.get("From")),
-        "to": sanitize_str(msg.get("To")),
+        "from": sanitize_str(raw_from),
+        "to": sanitize_str(raw_to),
+        "_raw_from": raw_from,
+        "_raw_to": raw_to,
         "date": str(msg_data.get(b'INTERNALDATE') or msg_data.get('INTERNALDATE') or ""),
         "date_header": sanitize_str(msg.get("Date")),
         "message_id": normalize_message_id(msg.get("Message-ID")),
         "rfc822_size": _parse_rfc822_size(msg_data),
+        "bodystructure": mime_structure.lookup_fetch_item(
+            msg_data, b'BODYSTRUCTURE', 'BODYSTRUCTURE'
+        ),
     }
     summary.update(extract_thread_headers(msg))
     return summary
@@ -1412,6 +1421,68 @@ def fetch_message_bodies(client, uids):
     if not uids:
         return {}
     return client.fetch(uids, BODY_FETCH_ITEMS)
+
+
+def plan_message_selective_fetch(summary):
+    """Build (or reuse cached) SelectiveFetchPlan from a Phase 1 header summary."""
+    if not isinstance(summary, dict):
+        return None
+    if "_selective_plan" in summary:
+        return summary["_selective_plan"]
+    plan = mime_structure.plan_selective_fetch(
+        summary.get("bodystructure"),
+        indexed_extensions=INDEXED_ATTACHMENT_EXTENSIONS,
+        decode_header_fn=decode_header_value,
+    )
+    summary["_selective_plan"] = plan
+    return plan
+
+
+def fetch_selective_message_bodies(client, plans_by_uid):
+    """Fetch only indexed BODY.PEEK[section] parts, grouping UIDs by section set.
+
+    UIDs whose plan is ``None`` fall back to ``fetch_message_bodies`` (full ``RFC822``).
+    Returns a dict mapping ``uid`` to ``("selective", section_row, plan)`` or
+    ``("rfc822", msg_data)``.
+    """
+    if not plans_by_uid:
+        return {}
+    result = {}
+    section_groups = {}
+    fallback_uids = []
+
+    for uid, plan in plans_by_uid.items():
+        if plan is None:
+            fallback_uids.append(uid)
+        elif not plan.sections:
+            result[uid] = ("selective", {}, plan)
+        else:
+            section_groups.setdefault(plan.sections, []).append(uid)
+
+    for sections, group_uids in section_groups.items():
+        fetch_items = [f"BODY.PEEK[{sec}]" for sec in sections]
+        fetched = client.fetch(group_uids, fetch_items)
+        if not isinstance(fetched, dict):
+            raise TypeError(
+                f"Expected dict from selective client.fetch, got {type(fetched).__name__}"
+            )
+        for uid in group_uids:
+            if uid in fetched:
+                row = fetched[uid]
+                if isinstance(row, dict):
+                    result[uid] = ("selective", row, plans_by_uid[uid])
+
+    if fallback_uids:
+        fetched = fetch_message_bodies(client, fallback_uids)
+        if not isinstance(fetched, dict):
+            raise TypeError(
+                f"Expected dict from fetch_message_bodies, got {type(fetched).__name__}"
+            )
+        for uid in fallback_uids:
+            if uid in fetched:
+                result[uid] = ("rfc822", fetched[uid])
+
+    return result
 
 
 def message_dedupe_key(summary):
@@ -1579,62 +1650,246 @@ def _extract_pdf_text(stream, max_chars=None):
     return text
 
 
-def _calendar_invite(msg):
-    """Index one small text/calendar request or cancellation, never a free-text guess."""
+def _parse_calendar_invite_bytes(raw, method_param=""):
+    """Parse one small decoded text/calendar payload into compact invite metadata."""
     import hashlib
 
+    try:
+        if not raw or len(raw) > mime_structure.DEFAULT_CALENDAR_MAX_BYTES:
+            return None
+        text = re.sub(r"\r?\n[ \t]", "", raw.decode("utf-8-sig"))
+        if text.upper().count("BEGIN:VEVENT") != 1:
+            return None
+        method = str(method_param or "").upper()
+        fields = {}
+        inside = False
+        for line in text.splitlines():
+            key, _, value = line.partition(":")
+            name = key.partition(";")[0].lower()
+            if name == "method":
+                method = value.upper()
+            elif line.upper() == "BEGIN:VEVENT":
+                inside = True
+            elif line.upper() == "END:VEVENT":
+                inside = False
+                break
+            elif inside:
+                if name in ("recurrence-id", "exdate", "rdate", "exrule", "duration", "begin"):
+                    return None
+                if name not in {"uid", "summary", "dtstart", "dtend", "sequence",
+                                "status", "transp", "rrule"}:
+                    continue
+                if name in fields or not value or len(value) > 512:
+                    return None
+                if name in ("dtstart", "dtend"):
+                    if not re.fullmatch(r"\d{8}(?:T\d{6}Z?)?", value):
+                        return None
+                    for param in key.split(";")[1:]:
+                        if param.lower().startswith("tzid="):
+                            zone = param[5:].strip('"')
+                            if fields.setdefault("tzid", zone) != zone:
+                                return None
+                if name == "uid":
+                    value = hashlib.sha256(value.encode()).hexdigest()
+                fields[name] = value[:160] if name == "summary" else value
+        if inside or "uid" not in fields or method not in ("REQUEST", "CANCEL"):
+            return None
+        if method == "CANCEL":
+            fields["status"] = "CANCELLED"
+        elif "dtstart" not in fields:
+            return None
+        encoded = json.dumps(fields, sort_keys=True)
+        return encoded if len(encoded) <= 2048 else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _calendar_invite(msg):
+    """Index one small text/calendar request or cancellation, never a free-text guess."""
     for part in msg.walk():
         if part.get_content_type() != "text/calendar":
             continue
         try:
             raw = part.get_payload(decode=True)
-            if not raw or len(raw) > 65536:
-                return None
-            text = re.sub(r"\r?\n[ \t]", "", raw.decode("utf-8-sig"))
-            if text.upper().count("BEGIN:VEVENT") != 1:
-                return None
-            method = str(part.get_param("method") or "").upper()
-            fields = {}
-            inside = False
-            for line in text.splitlines():
-                key, _, value = line.partition(":")
-                name = key.partition(";")[0].lower()
-                if name == "method":
-                    method = value.upper()
-                elif line.upper() == "BEGIN:VEVENT":
-                    inside = True
-                elif line.upper() == "END:VEVENT":
-                    inside = False
-                    break
-                elif inside:
-                    if name in ("recurrence-id", "exdate", "rdate", "exrule", "duration", "begin"):
-                        return None
-                    if name not in {"uid", "summary", "dtstart", "dtend", "sequence",
-                                    "status", "transp", "rrule"}:
-                        continue
-                    if name in fields or not value or len(value) > 512:
-                        return None
-                    if name in ("dtstart", "dtend"):
-                        if not re.fullmatch(r"\d{8}(?:T\d{6}Z?)?", value):
-                            return None
-                        for param in key.split(";")[1:]:
-                            if param.lower().startswith("tzid="):
-                                zone = param[5:].strip('"')
-                                if fields.setdefault("tzid", zone) != zone:
-                                    return None
-                    if name == "uid":
-                        value = hashlib.sha256(value.encode()).hexdigest()
-                    fields[name] = value[:160] if name == "summary" else value
-            if inside or "uid" not in fields or method not in ("REQUEST", "CANCEL"):
-                return None
-            if method == "CANCEL":
-                fields["status"] = "CANCELLED"
-            elif "dtstart" not in fields:
-                return None
-            encoded = json.dumps(fields, sort_keys=True)
-            return encoded if len(encoded) <= 2048 else None
         except (ValueError, TypeError, AttributeError):
             return None
+        return _parse_calendar_invite_bytes(raw, method_param=part.get_param("method"))
+    return None
+
+
+def _extract_attachment_text(ext, payload_bytes, attachment_text_limit):
+    extracted_text = ""
+    try:
+        if ext == 'txt':
+            extracted_text = payload_bytes.decode(errors='ignore')
+        elif ext == 'pdf':
+            pdf_file = io.BytesIO(payload_bytes)
+            extracted_text = _extract_pdf_text(pdf_file, attachment_text_limit)
+        elif ext == 'docx':
+            docx_file = io.BytesIO(payload_bytes)
+            extracted_text = docx2txt.process(docx_file)
+    except Exception:
+        pass
+    return extracted_text
+
+
+def _lookup_section_payload(section_row, section, encoding):
+    raw = mime_structure.lookup_fetch_item(
+        section_row,
+        f"BODY[{section}]".encode("ascii"),
+        f"BODY[{section}]",
+        f"BODY.PEEK[{section}]".encode("ascii"),
+        f"BODY.PEEK[{section}]",
+    )
+    if raw is None:
+        raise mime_structure.BodyStructureFallback(f"missing fetched section {section}")
+    return mime_structure.decode_section_payload(raw, encoding)
+
+
+def _assemble_selective_email(summary, plan, section_row, attachment_text_limit):
+    """Assemble the parsed email dict from Phase 1 headers and selectively fetched sections."""
+    subject = summary.get("subject", "No Subject")
+    from_ = summary["_raw_from"] if "_raw_from" in summary else summary.get("from")
+    to_ = summary["_raw_to"] if "_raw_to" in summary else summary.get("to")
+    date_ = str(summary.get("date", ""))
+    message_id = summary.get("message_id", "")
+    thread_headers = {
+        key: summary[key]
+        for key in ("in_reply_to", "references_ids", "sent_at_epoch", "thread_headers_version")
+        if key in summary
+    }
+
+    invite = None
+    if plan.calendar_part is not None:
+        cal = plan.calendar_part
+        cal_bytes = _lookup_section_payload(section_row, cal["section"], cal["encoding"])
+        invite = _parse_calendar_invite_bytes(
+            cal_bytes,
+            method_param=cal["body_params"].get("method", ""),
+        )
+
+    body = ""
+    attachments = []
+    if plan.is_multipart:
+        for part in plan.parts:
+            role = part["role"]
+            if role in ("indexed_attachment", "unindexed_attachment", "unnamed_attachment"):
+                filename_str = part["decoded_filename"]
+                if filename_str:
+                    attachments.append(filename_str)
+                    if role != "indexed_attachment":
+                        continue
+                    payload_bytes = _lookup_section_payload(
+                        section_row, part["section"], part["encoding"]
+                    )
+                    if payload_bytes:
+                        extracted_text = _extract_attachment_text(
+                            part["extension"], payload_bytes, attachment_text_limit
+                        )
+                        if extracted_text.strip():
+                            body += f"\n\n--- Attachment Content: {filename_str} ---\n"
+                            body += extracted_text[:attachment_text_limit]
+                            body += "\n--- End Attachment ---"
+                continue
+
+            if role == "primary_body" and not body:
+                decoded_bytes = _lookup_section_payload(
+                    section_row, part["section"], part["encoding"]
+                )
+                try:
+                    text = decoded_bytes.decode(errors='ignore')
+                except Exception:
+                    text = ""
+                if not text and plan.has_alternate_body:
+                    raise mime_structure.BodyStructureFallback(
+                        "selected primary body decoded empty with alternate body present"
+                    )
+                if part["content_type"] == "text/html":
+                    body = clean_text(text)
+                else:
+                    body = text
+    else:
+        if plan.parts:
+            only_part = plan.parts[0]
+            decoded_bytes = _lookup_section_payload(
+                section_row, only_part["section"], only_part["encoding"]
+            )
+            try:
+                body = decoded_bytes.decode(errors='ignore')
+            except Exception:
+                pass
+
+    if attachments:
+        body += "\n\nAttachments: " + ", ".join(attachments)
+
+    return {
+        "subject": subject,
+        "from": from_,
+        "to": to_,
+        "date": date_,
+        "body": body,
+        "message_id": message_id,
+        **({"calendar_invite": invite} if invite else {}),
+        **thread_headers,
+    }
+
+
+def _resolve_uid_email(client, uid, summary, attachment_text_limit, cached_entry=None):
+    """Fetch (if uncached) and parse one UID using selective BODY.PEEK with RFC822 fallback.
+
+    Returns ``("ok", parsed_email)`` or ``("parse_error", error)``.
+    Propagates IMAP transport errors from the fallback ``BODY_FETCH_ITEMS`` fetch.
+    """
+    if isinstance(cached_entry, tuple) and len(cached_entry) >= 2:
+        entry_kind = cached_entry[0]
+        if entry_kind == "selective":
+            _, section_row, plan = cached_entry
+            try:
+                return "ok", _assemble_selective_email(
+                    summary, plan, section_row, attachment_text_limit
+                )
+            except mime_structure.BodyStructureFallback:
+                cached_entry = None
+        elif entry_kind == "rfc822":
+            msg_data = cached_entry[1]
+            try:
+                return "ok", _parse_rfc822_email(msg_data, attachment_text_limit)
+            except Exception as parse_error:
+                return "parse_error", parse_error
+    elif isinstance(cached_entry, dict):
+        try:
+            return "ok", _parse_rfc822_email(cached_entry, attachment_text_limit)
+        except Exception as parse_error:
+            return "parse_error", parse_error
+
+    plan = plan_message_selective_fetch(summary)
+    if plan is not None:
+        try:
+            if plan.sections:
+                fetch_items = [f"BODY.PEEK[{sec}]" for sec in plan.sections]
+                fetched = client.fetch([uid], fetch_items)
+                if not isinstance(fetched, dict) or uid not in fetched or not isinstance(fetched[uid], dict):
+                    raise mime_structure.BodyStructureFallback("selective single-UID fetch missing data")
+                section_row = fetched[uid]
+            else:
+                section_row = {}
+            return "ok", _assemble_selective_email(
+                summary, plan, section_row, attachment_text_limit
+            )
+        except Exception as sel_error:
+            logger.debug(
+                "Selective fetch fallback to RFC822 for UID %s (%s)",
+                uid,
+                type(sel_error).__name__,
+            )
+
+    msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
+    try:
+        return "ok", _parse_rfc822_email(msg_data, attachment_text_limit)
+    except Exception as parse_error:
+        return "parse_error", parse_error
+    finally:
+        msg_data = None
 
 
 def _parse_rfc822_email(msg_data, attachment_text_limit):
@@ -1665,18 +1920,9 @@ def _parse_rfc822_email(msg_data, attachment_text_limit):
 
                     payload_bytes = part.get_payload(decode=True)
                     if payload_bytes:
-                        extracted_text = ""
-                        try:
-                            if ext == 'txt':
-                                extracted_text = payload_bytes.decode(errors='ignore')
-                            elif ext == 'pdf':
-                                pdf_file = io.BytesIO(payload_bytes)
-                                extracted_text = _extract_pdf_text(pdf_file, attachment_text_limit)
-                            elif ext == 'docx':
-                                docx_file = io.BytesIO(payload_bytes)
-                                extracted_text = docx2txt.process(docx_file)
-                        except Exception:
-                            pass
+                        extracted_text = _extract_attachment_text(
+                            ext, payload_bytes, attachment_text_limit
+                        )
 
                         if extracted_text.strip():
                             body += f"\n\n--- Attachment Content: {filename_str} ---\n"
@@ -2415,13 +2661,18 @@ def process_account(account, settings):
                                 else:
                                     # Earlier duplicate permanently failed; fetch and push this copy synchronously.
                                     try:
-                                        msg_data = body_cache.pop(uid, None)
-                                        if msg_data is None:
-                                            msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                                        try:
-                                            parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
-                                        finally:
-                                            msg_data = None
+                                        cached_entry = body_cache.pop(uid, None)
+                                        status, result_or_err = _resolve_uid_email(
+                                            client,
+                                            uid,
+                                            candidate["summary"],
+                                            settings["attachment_text_limit"],
+                                            cached_entry=cached_entry,
+                                        )
+                                        cached_entry = None
+                                        if status == "parse_error":
+                                            raise result_or_err
+                                        parsed_email = result_or_err
                                         push_result = _normalize_push_result(
                                             push_to_memory(build_push_payload(candidate, parsed_email))
                                         )
@@ -2549,13 +2800,18 @@ def process_account(account, settings):
                                     pending_items.popleft()
                                     # Earlier duplicate permanently failed; fetch and push this copy synchronously.
                                     try:
-                                        msg_data = body_cache.pop(uid, None)
-                                        if msg_data is None:
-                                            msg_data = client.fetch([uid], BODY_FETCH_ITEMS)[uid]
-                                        try:
-                                            parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
-                                        finally:
-                                            msg_data = None
+                                        cached_entry = body_cache.pop(uid, None)
+                                        status, result_or_err = _resolve_uid_email(
+                                            client,
+                                            uid,
+                                            candidate["summary"],
+                                            settings["attachment_text_limit"],
+                                            cached_entry=cached_entry,
+                                        )
+                                        cached_entry = None
+                                        if status == "parse_error":
+                                            raise result_or_err
+                                        parsed_email = result_or_err
                                         push_result = _normalize_push_result(
                                             push_to_memory(build_push_payload(candidate, parsed_email))
                                         )
@@ -2688,9 +2944,11 @@ def process_account(account, settings):
 
                         # Collect a contiguous chunk of candidates for this folder up to
                         # DEFAULT_BODY_FETCH_CHUNK_SIZE unique body fetches and the configured
-                        # RFC822.SIZE byte budget (always allowing at least one message).
+                        # byte budget (using selected BODYSTRUCTURE part sizes when available,
+                        # falling back to RFC822.SIZE, always allowing at least one message).
                         chunk_candidates = []
                         chunk_uids = []
+                        chunk_plans = {}
                         chunk_bytes = 0
                         planned_keys = set()
                         scan_idx = normal_idx
@@ -2717,11 +2975,16 @@ def process_account(account, settings):
                             if len(chunk_uids) >= DEFAULT_BODY_FETCH_CHUNK_SIZE:
                                 break
                             if upcoming_uid not in body_cache:
-                                # An unknown size counts as 0, leaving only the count limit.
-                                upcoming_size = upcoming["summary"].get("rfc822_size") or 0
+                                upcoming_plan = plan_message_selective_fetch(upcoming["summary"])
+                                if upcoming_plan is not None:
+                                    upcoming_size = upcoming_plan.estimated_fetch_bytes
+                                else:
+                                    # An unknown size counts as 0, leaving only the count limit.
+                                    upcoming_size = upcoming["summary"].get("rfc822_size") or 0
                                 if chunk_uids and chunk_bytes + upcoming_size > DEFAULT_BODY_FETCH_CHUNK_MAX_BYTES:
                                     break
                                 chunk_uids.append(upcoming_uid)
+                                chunk_plans[upcoming_uid] = upcoming_plan
                                 chunk_bytes += upcoming_size
                             if upcoming_key:
                                 planned_keys.add(upcoming_key)
@@ -2732,7 +2995,7 @@ def process_account(account, settings):
 
                         if len(chunk_uids) > 1 and folder_name not in batch_disabled:
                             try:
-                                fetched_bodies = fetch_message_bodies(client, chunk_uids)
+                                fetched_bodies = fetch_selective_message_bodies(client, chunk_plans)
                                 if isinstance(fetched_bodies, dict):
                                     body_cache.update(fetched_bodies)
                                 fetched_bodies = None
@@ -2766,16 +3029,19 @@ def process_account(account, settings):
                                 prepared_items.append(("duplicate", chunk_candidate, c_key))
                                 continue
                             try:
-                                msg_data = body_cache.pop(c_uid, None)
-                                if msg_data is None:
-                                    msg_data = client.fetch([c_uid], BODY_FETCH_ITEMS)[c_uid]
-                                try:
-                                    parsed_email = _parse_rfc822_email(msg_data, settings["attachment_text_limit"])
-                                except Exception as parse_error:
-                                    prepared_items.append(("parse_error", chunk_candidate, parse_error))
+                                cached_entry = body_cache.pop(c_uid, None)
+                                status, result_or_err = _resolve_uid_email(
+                                    client,
+                                    c_uid,
+                                    chunk_candidate["summary"],
+                                    settings["attachment_text_limit"],
+                                    cached_entry=cached_entry,
+                                )
+                                cached_entry = None
+                                if status == "parse_error":
+                                    prepared_items.append(("parse_error", chunk_candidate, result_or_err))
                                     continue
-                                finally:
-                                    msg_data = None
+                                parsed_email = result_or_err
                                 effective_key = c_key or parsed_email["message_id"]
                                 if effective_key and (
                                     effective_key in seen_message_ids
@@ -4388,6 +4654,7 @@ def replay_dead_letters(
                             header_map = {}
                             header_parse_errors = {}
                             fetched_bodies = {}
+                            replay_headers = {}
                             try:
                                 if chunk_is_delete:
                                     if fetch_message_headers is _DEFAULT_FETCH_MESSAGE_HEADERS:
@@ -4402,11 +4669,48 @@ def replay_dead_letters(
                                             f"Expected dict from fetch_message_headers, got {type(header_map).__name__}"
                                         )
                                 else:
-                                    fetched_bodies = fetch_message_bodies(client, chunk_uids)
-                                    if not isinstance(fetched_bodies, dict):
+                                    raw_headers_map = client.fetch(chunk_uids, HEADER_FETCH_ITEMS)
+                                    if not isinstance(raw_headers_map, dict):
                                         raise TypeError(
-                                            f"Expected dict from fetch_message_bodies, got {type(fetched_bodies).__name__}"
+                                            f"Expected dict from replay header fetch, got {type(raw_headers_map).__name__}"
                                         )
+                                    replay_plans = {}
+                                    for r_uid in chunk_uids:
+                                        if r_uid not in raw_headers_map:
+                                            continue
+                                        hdr_row = raw_headers_map[r_uid]
+                                        if isinstance(hdr_row, dict):
+                                            try:
+                                                r_summary = parse_message_headers(r_uid, hdr_row)
+                                            except Exception:
+                                                r_summary = None
+                                                r_plan = None
+                                            else:
+                                                r_plan = plan_message_selective_fetch(r_summary)
+                                        else:
+                                            r_summary = None
+                                            r_plan = None
+                                        replay_headers[r_uid] = r_summary
+                                        replay_plans[r_uid] = r_plan
+                                    if replay_plans:
+                                        try:
+                                            fetched_bodies = fetch_selective_message_bodies(client, replay_plans)
+                                        except Exception:
+                                            if len(chunk_entries) == 1 and any(
+                                                plan is not None for plan in replay_plans.values()
+                                            ):
+                                                fallback_raw = fetch_message_bodies(client, list(replay_plans.keys()))
+                                                if not isinstance(fallback_raw, dict):
+                                                    raise TypeError(
+                                                        f"Expected dict from fetch_message_bodies, got {type(fallback_raw).__name__}"
+                                                    )
+                                                fetched_bodies = {
+                                                    r_uid: ("rfc822", fallback_raw[r_uid])
+                                                    for r_uid in replay_plans
+                                                    if r_uid in fallback_raw
+                                                }
+                                            else:
+                                                raise
                             except Exception as error:
                                 if len(chunk_entries) > 1:
                                     batch_disabled = True
@@ -4516,8 +4820,9 @@ def replay_dead_letters(
                                         "reason": "quarantine folder",
                                     }))
                                 else:
-                                    msg_data = fetched_bodies.pop(uid, None)
-                                    if msg_data is None:
+                                    cached_entry = fetched_bodies.pop(uid, None)
+                                    r_summary = replay_headers.pop(uid, None)
+                                    if cached_entry is None:
                                         logger.warning(
                                             "Replay: UID %s not found in %s/%s under UIDVALIDITY %s; pruning expunged entry",
                                             uid,
@@ -4530,7 +4835,27 @@ def replay_dead_letters(
                                         )
                                         continue
                                     try:
-                                        parsed_email = _parse_rfc822_email(msg_data, attachment_text_limit)
+                                        if isinstance(cached_entry, tuple) and cached_entry[0] == "selective":
+                                            _, section_row, plan = cached_entry
+                                            try:
+                                                parsed_email = _assemble_selective_email(
+                                                    r_summary, plan, section_row, attachment_text_limit
+                                                )
+                                            except mime_structure.BodyStructureFallback:
+                                                fallback_row = client.fetch([uid], BODY_FETCH_ITEMS).get(uid)
+                                                if fallback_row is None:
+                                                    raise KeyError("RFC822")
+                                                parsed_email = _parse_rfc822_email(
+                                                    fallback_row, attachment_text_limit
+                                                )
+                                        elif isinstance(cached_entry, tuple) and cached_entry[0] == "rfc822":
+                                            parsed_email = _parse_rfc822_email(
+                                                cached_entry[1], attachment_text_limit
+                                            )
+                                        else:
+                                            parsed_email = _parse_rfc822_email(
+                                                cached_entry, attachment_text_limit
+                                            )
                                     except Exception as error:
                                         logger.warning(
                                             "Replay: failed to parse email UID %s in %s/%s (%s)",
@@ -4555,7 +4880,7 @@ def replay_dead_letters(
                                         stats["permanent_failures"] += 1
                                         continue
                                     finally:
-                                        msg_data = None
+                                        cached_entry = None
                                     result = _normalize_push_result(push_to_memory({
                                         "account_name": acct_name,
                                         "uid": uid,

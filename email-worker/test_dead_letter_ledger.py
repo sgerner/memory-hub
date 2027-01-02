@@ -1101,10 +1101,15 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             self.assertEqual(stats["transient_failures"], 2)
             self.assertEqual(stats["remaining"], 3)
             # BrokenFetch tried batched [10, 11], fell back to single-UID [10] and aborted without
-            # attempting UID 11, then Healthy UID 20 succeeded.
+            # attempting UID 11, then Healthy UID 20 fetched headers (BODYSTRUCTURE) + fallback body.
             self.assertEqual(
                 fetched_uids,
-                [("BrokenFetch", [10, 11]), ("BrokenFetch", [10]), ("Healthy", [20])],
+                [
+                    ("BrokenFetch", [10, 11]),
+                    ("BrokenFetch", [10]),
+                    ("Healthy", [20]),
+                    ("Healthy", [20]),
+                ],
             )
 
             persisted = json.loads(dl_path.read_text(encoding="utf-8"))
@@ -2626,12 +2631,17 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
             self.assertEqual(stats["removed"], 34)
             self.assertEqual(stats["remaining"], 0)
 
-            # Expect 4 chunks: [1..20] ingest, [21..25] ingest, [26..30] delete, [31..34] ingest
-            self.assertEqual(len(fetch_calls), 4)
-            self.assertEqual(fetch_calls[0], (list(range(1, 21)), worker.BODY_FETCH_ITEMS))
-            self.assertEqual(fetch_calls[1], (list(range(21, 26)), worker.BODY_FETCH_ITEMS))
-            self.assertEqual(fetch_calls[2], (list(range(26, 31)), worker.HEADER_FETCH_ITEMS))
-            self.assertEqual(fetch_calls[3], (list(range(31, 35)), worker.BODY_FETCH_ITEMS))
+            # Expect 4 chunks: [1..20] ingest, [21..25] ingest, [26..30] delete, [31..34] ingest.
+            # Each ingest chunk fetches HEADER_FETCH_ITEMS (for BODYSTRUCTURE) then falls back
+            # to BODY_FETCH_ITEMS when BODYSTRUCTURE is omitted by MultiFolderFakeIMAPClient.
+            self.assertEqual(len(fetch_calls), 7)
+            self.assertEqual(fetch_calls[0], (list(range(1, 21)), worker.HEADER_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[1], (list(range(1, 21)), worker.BODY_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[2], (list(range(21, 26)), worker.HEADER_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[3], (list(range(21, 26)), worker.BODY_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[4], (list(range(26, 31)), worker.HEADER_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[5], (list(range(31, 35)), worker.HEADER_FETCH_ITEMS))
+            self.assertEqual(fetch_calls[6], (list(range(31, 35)), worker.BODY_FETCH_ITEMS))
             self.assertTrue(any(len(uids) > 1 for uids, _ in fetch_calls))
             self.assertEqual(max(len(uids) for uids, _ in fetch_calls), worker.DEFAULT_BODY_FETCH_CHUNK_SIZE)
 
@@ -2703,7 +2713,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                  ) as spy_prune:
                 stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
 
-            self.assertEqual(fake_client.fetch_calls, [[1, 2, 3, 4]])
+            self.assertEqual(fake_client.fetch_calls, [[1, 2, 3, 4], [1, 2, 3, 4]])
             self.assertEqual(fake_client.select_calls, 2)
             self.assertEqual(stats["attempted"], 0)
             self.assertEqual(stats["replayed"], 0)
@@ -2791,10 +2801,14 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                 [
                     ("NoBatch", [1, 2, 3]),
                     ("NoBatch", [1]),
+                    ("NoBatch", [1]),
                     ("NoBatch", [2]),
+                    ("NoBatch", [2]),
+                    ("NoBatch", [3]),
                     ("NoBatch", [3]),
                     ("Broken", [10, 11]),
                     ("Broken", [10]),
+                    ("Healthy", [20, 21]),
                     ("Healthy", [20, 21]),
                 ],
             )
@@ -3099,8 +3113,11 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                 fetch_calls,
                 [
                     list(range(1, 21)),
+                    [uid for uid in range(1, 21) if uid not in (2, 19)],
+                    [2],
                     [2],
                     [19],
+                    [21, 22],
                     [21, 22],
                 ],
             )
@@ -3241,7 +3258,7 @@ class DeadLetterAndClassificationTests(unittest.TestCase):
                  patch.object(worker, "push_to_memory", return_value=worker.PushResult(worker.PUSH_OK)):
                 stats = worker.replay_dead_letters(dead_letter_path=str(dl_path))
 
-            self.assertEqual(fetch_calls, [[1, 2], [1], [2]])
+            self.assertEqual(fetch_calls, [[1, 2], [1], [1], [2], [2]])
             self.assertEqual(stats["replayed"], 2)
             self.assertEqual(stats["pruned"], 0)
             self.assertEqual(stats["remaining"], 0)
