@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import logging
-import threading
 import time
 import requests
 from requests.adapters import HTTPAdapter
@@ -87,37 +86,6 @@ def close_http_session():
 
 
 atexit.register(close_http_session)
-
-
-worker_executor = None
-_worker_executor_lock = threading.Lock()
-
-
-def create_worker_executor(max_workers=None):
-    return ThreadPoolExecutor(
-        max_workers=_resolve_update_concurrency(max_workers),
-        thread_name_prefix="reflection-worker",
-    )
-
-
-def get_worker_executor(max_workers=None):
-    global worker_executor
-    with _worker_executor_lock:
-        if worker_executor is None:
-            worker_executor = create_worker_executor(max_workers)
-        return worker_executor
-
-
-def close_worker_executor():
-    global worker_executor
-    with _worker_executor_lock:
-        executor = worker_executor
-        worker_executor = None
-    if executor is not None:
-        executor.shutdown(wait=True)
-
-
-atexit.register(close_worker_executor)
 
 
 def get_memories(
@@ -229,15 +197,15 @@ async def mark_memories_reflected(memory_ids, concurrency=None, session=None):
     limit = _resolve_update_concurrency(concurrency)
     semaphore = asyncio.Semaphore(limit)
     loop = asyncio.get_running_loop()
-    executor = get_worker_executor()
 
-    async def _mark_one(memory_id):
-        async with semaphore:
-            if session is None:
-                return await loop.run_in_executor(executor, mark_memory_reflected, memory_id)
-            return await loop.run_in_executor(executor, mark_memory_reflected, memory_id, session)
+    with ThreadPoolExecutor(max_workers=min(limit, len(ids))) as executor:
+        async def _mark_one(memory_id):
+            async with semaphore:
+                if session is None:
+                    return await loop.run_in_executor(executor, mark_memory_reflected, memory_id)
+                return await loop.run_in_executor(executor, mark_memory_reflected, memory_id, session)
 
-    return await asyncio.gather(*(_mark_one(memory_id) for memory_id in ids))
+        return await asyncio.gather(*(_mark_one(memory_id) for memory_id in ids))
 
 
 def store_reflection(content, related_to, project, session=None):
@@ -321,17 +289,17 @@ async def check_memories_synthesis_status(memory_ids, concurrency=None, session=
     limit = _resolve_update_concurrency(concurrency)
     semaphore = asyncio.Semaphore(limit)
     loop = asyncio.get_running_loop()
-    executor = get_worker_executor()
 
-    async def _check_one(memory_id):
-        async with semaphore:
-            if session is None:
-                return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id)
-            return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id, session)
+    with ThreadPoolExecutor(max_workers=min(limit, len(ids))) as executor:
+        async def _check_one(memory_id):
+            async with semaphore:
+                if session is None:
+                    return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id)
+                return await loop.run_in_executor(executor, check_memory_synthesis_status, memory_id, session)
 
-    results = await asyncio.gather(
-        *(_check_one(memory_id) for memory_id in ids), return_exceptions=True
-    )
+        results = await asyncio.gather(
+            *(_check_one(memory_id) for memory_id in ids), return_exceptions=True
+        )
 
     # One memory whose lookup always fails must not abort the pass and pin the
     # cursor forever; skip it. If a group's worth of lookups all fail, treat it
@@ -784,5 +752,4 @@ async def worker_loop(complete):
                 logger.warning("Reflection request failed: %s", type(exc).__name__)
             await asyncio.sleep(3600)
     finally:
-        close_worker_executor()
         close_http_session()

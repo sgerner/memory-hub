@@ -15,10 +15,8 @@ import reflection_worker as worker
 @pytest.fixture(autouse=True)
 def _reset_worker_cursor():
     worker.reset_candidate_cursor()
-    worker.close_worker_executor()
     yield
     worker.reset_candidate_cursor()
-    worker.close_worker_executor()
 
 
 _RELATED_URL_RE = re.compile(r"/memories/agent/([^/]+)/related$")
@@ -1570,67 +1568,3 @@ def test_reflection_pass_falls_back_to_related_when_prefetch_fails(caplog):
 
     assert len(related_calls) == 5
     assert any("prefetch failed" in rec.message.lower() for rec in caplog.records)
-
-
-def test_shared_worker_executor_is_reused_across_chunks_and_closed_on_shutdown():
-    created_executors = []
-    real_tpe = worker.ThreadPoolExecutor
-
-    def tracking_tpe(*args, **kwargs):
-        executor = real_tpe(*args, **kwargs)
-        created_executors.append(executor)
-        return executor
-
-    candidates = [
-        {"id": i, "document": f"doc {i}", "metadata": {"project": "alpha"}}
-        for i in range(45, 0, -1)
-    ]
-
-    def fake_get(url, params=None, headers=None, timeout=30):
-        if (params or {}).get("source") == "reflection_worker":
-            return _mock_response(200, {"memories": []})
-        return _mock_response(200, {"memories": candidates})
-
-    def fake_post(url, json=None, headers=None, timeout=30):
-        return _mock_response(200, {"success": True})
-
-    with (
-        patch.object(worker, "ThreadPoolExecutor", side_effect=tracking_tpe),
-        patch.object(worker.http_session, "get", side_effect=fake_get),
-        patch.object(worker.http_session, "post", side_effect=fake_post),
-        patch.object(worker, "synthesize_memories", AsyncMock(return_value="summary")),
-    ):
-        # 45 memories -> 3 chunks (20, 20, 5) + second pass + fallback check call -> still 1 executor.
-        asyncio.run(worker.reflection_pass())
-        asyncio.run(worker.reflection_pass())
-        with patch.object(
-            worker.http_session,
-            "get",
-            return_value=_mock_response(200, {"referenced_by": [], "truncated": False}),
-        ):
-            asyncio.run(worker.check_memories_synthesis_status([1, 2, 3]))
-
-    assert len(created_executors) == 1
-    shared_executor = created_executors[0]
-    assert worker.worker_executor is shared_executor
-
-    # Verify worker_loop closes the shared executor on shutdown and a new one can be created lazily.
-    shutdown_spy = MagicMock(wraps=shared_executor.shutdown)
-
-    async def cancel_on_sleep(_seconds):
-        raise asyncio.CancelledError()
-
-    with (
-        patch.object(shared_executor, "shutdown", shutdown_spy),
-        patch.object(worker, "reflection_pass", AsyncMock(return_value=None)),
-        patch.object(worker, "prune_status_notes"),
-        patch.object(worker.asyncio, "sleep", side_effect=cancel_on_sleep),
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            asyncio.run(worker.worker_loop(AsyncMock()))
-
-    shutdown_spy.assert_called_once_with(wait=True)
-    assert worker.worker_executor is None
-    recreated = worker.get_worker_executor()
-    assert isinstance(recreated, real_tpe)
-    assert recreated is not shared_executor
