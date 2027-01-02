@@ -1,3 +1,4 @@
+import atexit
 import base64
 from collections import deque
 import concurrent.futures
@@ -357,18 +358,68 @@ def _pending_sidecar_path():
     return os.path.join(state_dir, "state.pending") if state_dir else "state.pending"
 
 
+_sidecar_lock = threading.Lock()
+_sidecar_handle = None
+_sidecar_handle_path = None
+_sidecar_seq = 0
+
+
+def _close_pending_sidecar_handle_locked():
+    global _sidecar_handle, _sidecar_handle_path
+    handle = _sidecar_handle
+    _sidecar_handle = None
+    _sidecar_handle_path = None
+    if handle is not None:
+        try:
+            handle.close()
+        except OSError as exc:
+            logger.warning("Could not close pending sidecar handle: %s", exc)
+
+
+def _close_pending_sidecar_handle():
+    with _sidecar_lock:
+        _close_pending_sidecar_handle_locked()
+
+
+def _get_pending_sidecar_seq():
+    with _sidecar_lock:
+        return _sidecar_seq
+
+
+atexit.register(_close_pending_sidecar_handle)
+
+
+def _open_pending_sidecar_handle_locked(sidecar):
+    global _sidecar_handle, _sidecar_handle_path
+    if _sidecar_handle is not None and (
+        _sidecar_handle.closed or _sidecar_handle_path != sidecar
+    ):
+        _close_pending_sidecar_handle_locked()
+    if _sidecar_handle is None:
+        try:
+            _sidecar_handle = open(sidecar, "a", encoding="utf-8")
+        except FileNotFoundError:
+            sidecar_dir = os.path.dirname(sidecar)
+            if sidecar_dir:
+                os.makedirs(sidecar_dir, exist_ok=True)
+            _sidecar_handle = open(sidecar, "a", encoding="utf-8")
+        _sidecar_handle_path = sidecar
+    return _sidecar_handle
+
+
 def _append_pending_key(key):
+    global _sidecar_seq
     sidecar = _pending_sidecar_path()
     line = f"{json.dumps(key)}\n"
-    try:
-        with open(sidecar, "a", encoding="utf-8") as handle:
+    with _sidecar_lock:
+        try:
+            handle = _open_pending_sidecar_handle_locked(sidecar)
             handle.write(line)
-    except FileNotFoundError:
-        sidecar_dir = os.path.dirname(sidecar)
-        if sidecar_dir:
-            os.makedirs(sidecar_dir, exist_ok=True)
-        with open(sidecar, "a", encoding="utf-8") as handle:
-            handle.write(line)
+            handle.flush()
+            _sidecar_seq += 1
+        except OSError:
+            _close_pending_sidecar_handle_locked()
+            raise
 
 
 def _load_pending_sidecar():
@@ -397,14 +448,19 @@ def _load_pending_sidecar():
     return pending_keys
 
 
-def _clear_pending_sidecar():
+def _clear_pending_sidecar(expected_seq=None):
     sidecar = _pending_sidecar_path()
-    try:
-        os.remove(sidecar)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        logger.warning("Could not remove pending sidecar %s: %s", sidecar, exc)
+    with _sidecar_lock:
+        if expected_seq is not None and _sidecar_seq != expected_seq:
+            return False
+        _close_pending_sidecar_handle_locked()
+        try:
+            os.remove(sidecar)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("Could not remove pending sidecar %s: %s", sidecar, exc)
+        return True
 
 
 def _pending_entry_for_key(key):
@@ -474,33 +530,67 @@ class StateCheckpointer:
         self.dirty_count = 0
         self.last_flush_monotonic = time.monotonic()
         self._lock = lock if lock is not None else threading.RLock()
+        self._flush_lock = threading.Lock()
+        self._generation = 0
+        self._flushed_generation = 0
+
+    def record_pending(self):
+        with self._lock:
+            self._generation += 1
+            return self._generation
+
+    def record_dirty(self, count=1):
+        with self._lock:
+            self._generation += 1
+            self.dirty_count += count
+            return self._should_flush_locked()
 
     def mark_dirty(self, count=1):
-        with self._lock:
-            self.dirty_count += count
-            if self.should_flush():
-                self.flush()
+        if self.record_dirty(count=count):
+            self.flush()
+
+    def _should_flush_locked(self):
+        if self.dirty_count <= 0:
+            return False
+        if self.dirty_count >= self.flush_interval:
+            return True
+        if (time.monotonic() - self.last_flush_monotonic) >= self.flush_max_seconds:
+            return True
+        return False
 
     def should_flush(self):
         with self._lock:
-            if self.dirty_count <= 0:
-                return False
-            if self.dirty_count >= self.flush_interval:
-                return True
-            if (time.monotonic() - self.last_flush_monotonic) >= self.flush_max_seconds:
-                return True
-            return False
+            return self._should_flush_locked()
 
     def flush(self, force=False):
-        with self._lock:
-            if self.dirty_count <= 0 and not force:
-                return False
-            save_state(self.state)
-            self.dirty_count = 0
-            self.last_flush_monotonic = time.monotonic()
+        if force:
+            self._flush_lock.acquire()
+        elif not self._flush_lock.acquire(blocking=False):
+            return False
+        try:
+            pre_sidecar_seq = _get_pending_sidecar_seq()
+            with self._lock:
+                if self.dirty_count <= 0 and not force:
+                    return False
+                snapshot_gen = self._generation
+                if snapshot_gen < self._flushed_generation:
+                    return False
+                snapshot = dict(self.state)
+                flushed_dirty = self.dirty_count
+            save_state(snapshot)
+            with self._lock:
+                if snapshot_gen > self._flushed_generation:
+                    self._flushed_generation = snapshot_gen
+                self.dirty_count = max(0, self.dirty_count - flushed_dirty)
+                self.last_flush_monotonic = time.monotonic()
             if self.on_flush is not None:
-                self.on_flush()
+                if self.on_flush is _clear_pending_sidecar:
+                    _clear_pending_sidecar(expected_seq=pre_sidecar_seq)
+                else:
+                    self.on_flush()
             return True
+        finally:
+            self._flush_lock.release()
 
 
 def state_marker(entry, key):
@@ -919,15 +1009,16 @@ def index_repo_content(
     def mark_pending_for(key):
         with active_state_lock:
             state[key] = {"sha": None, "memory_id": None, "pending": True}
-            try:
-                _append_pending_key(key)
-            except OSError as exc:
-                logger.warning(
-                    "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
-                    key,
-                    exc,
-                )
-                active_checkpointer.flush(force=True)
+            active_checkpointer.record_pending()
+        try:
+            _append_pending_key(key)
+        except OSError as exc:
+            logger.warning(
+                "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
+                key,
+                exc,
+            )
+            active_checkpointer.flush(force=True)
 
     def apply_push_outcome(path, sha, file_state_key, raw_result):
         nonlocal files_indexed, scan_complete
@@ -941,18 +1032,23 @@ def index_repo_content(
                 files_indexed += 1
                 if progress is not None:
                     progress["files_indexed"] = progress.get("files_indexed", 0) + 1
-                active_checkpointer.mark_dirty()
+                should_flush = active_checkpointer.record_dirty()
+            if should_flush:
+                active_checkpointer.flush()
             return None
         if result.status == PERMANENT_FAILURE:
             scan_complete = False
+            should_flush = False
             with active_state_lock:
                 if state_is_pending(state.get(file_state_key)):
                     state.pop(file_state_key, None)
-                    active_checkpointer.mark_dirty()
+                    should_flush = active_checkpointer.record_dirty()
                 if failed_items is not None:
                     failed_items.append(
                         {"key": file_state_key, "repo": repo_name, "path": path, "error": result.error}
                     )
+            if should_flush:
+                active_checkpointer.flush()
             logger.error(
                 "Skipping file %s in %s after permanent backend error: %s",
                 path,
@@ -1189,14 +1285,16 @@ def index_repo_content(
                 raise first_transient_error
 
         if scan_complete:
+            should_flush = False
             with active_state_lock:
                 if state.get(f"repo_meta_{repo_id}") != last_pushed:
                     state[f"repo_meta_{repo_id}"] = last_pushed
-                    active_checkpointer.mark_dirty()
+                    should_flush = active_checkpointer.record_dirty()
+            if should_flush:
+                active_checkpointer.flush()
         return files_indexed
     finally:
-        with active_state_lock:
-            active_checkpointer.flush()
+        active_checkpointer.flush()
 
 
 def index_issues_and_prs(
@@ -1273,15 +1371,16 @@ def index_issues_and_prs(
     def mark_pending_for(key):
         with active_state_lock:
             state[key] = {"updated_at": None, "memory_id": None, "pending": True}
-            try:
-                _append_pending_key(key)
-            except OSError as exc:
-                logger.warning(
-                    "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
-                    key,
-                    exc,
-                )
-                active_checkpointer.flush(force=True)
+            active_checkpointer.record_pending()
+        try:
+            _append_pending_key(key)
+        except OSError as exc:
+            logger.warning(
+                "Could not append pending key %s to sidecar (%s); falling back to immediate state flush",
+                key,
+                exc,
+            )
+            active_checkpointer.flush(force=True)
 
     def apply_push_outcome(issue_id, issue_number, type_str, updated_at, raw_result):
         nonlocal indexed, scan_complete
@@ -1295,18 +1394,23 @@ def index_issues_and_prs(
                 indexed += 1
                 if progress is not None:
                     progress["discussions_indexed"] = progress.get("discussions_indexed", 0) + 1
-                active_checkpointer.mark_dirty()
+                should_flush = active_checkpointer.record_dirty()
+            if should_flush:
+                active_checkpointer.flush()
             return None
         if result.status == PERMANENT_FAILURE:
             scan_complete = False
+            should_flush = False
             with active_state_lock:
                 if state_is_pending(state.get(issue_id)):
                     state.pop(issue_id, None)
-                    active_checkpointer.mark_dirty()
+                    should_flush = active_checkpointer.record_dirty()
                 if failed_items is not None:
                     failed_items.append(
                         {"key": issue_id, "repo": repo_name, "number": issue_number, "error": result.error}
                     )
+            if should_flush:
+                active_checkpointer.flush()
             logger.error(
                 "Skipping %s #%s in %s after permanent backend error: %s",
                 type_str,
@@ -1515,17 +1619,20 @@ def index_issues_and_prs(
         if _stop_requested() or not pagination_status.get("complete", False):
             scan_complete = False
 
+        should_flush = False
         with active_state_lock:
             if scan_complete and highest_updated_at and state.get(watermark_key) != highest_updated_at:
                 state[watermark_key] = highest_updated_at
-                active_checkpointer.mark_dirty()
+                should_flush = active_checkpointer.record_dirty() or should_flush
 
             response_etag = pagination_status.get("etag")
             if scan_complete and response_etag:
                 new_etag_entry = {"url": issues_url, "etag": response_etag}
                 if state.get(etag_key) != new_etag_entry:
                     state[etag_key] = new_etag_entry
-                    active_checkpointer.mark_dirty()
+                    should_flush = active_checkpointer.record_dirty() or should_flush
+        if should_flush:
+            active_checkpointer.flush()
 
         return indexed
     except TransientWorkerError:
@@ -1536,8 +1643,7 @@ def index_issues_and_prs(
         stop_pushing.set()
         if push_pool is not None:
             push_pool.shutdown(wait=True)
-        with active_state_lock:
-            active_checkpointer.flush()
+        active_checkpointer.flush()
 
 
 def run_cycle(settings=None, token=None):
@@ -1738,6 +1844,8 @@ def run_cycle(settings=None, token=None):
             checkpointer.flush(force=True)
         except OSError as save_exc:
             logger.error("Failed to save partial state on deferral: %s", save_exc)
+        finally:
+            _close_pending_sidecar_handle()
         finished_at = utc_now()
         files_indexed = progress["files_indexed"]
         discussions_indexed = progress["discussions_indexed"]
@@ -1761,7 +1869,10 @@ def run_cycle(settings=None, token=None):
         })
         return "deferred"
 
-    checkpointer.flush()
+    try:
+        checkpointer.flush()
+    finally:
+        _close_pending_sidecar_handle()
 
     finished_at = utc_now()
     files_indexed = progress["files_indexed"]
@@ -1795,13 +1906,16 @@ def run_cycle(settings=None, token=None):
 
 def main():
     _install_signal_handlers()
-    while not _shutdown_requested:
-        settings = load_settings()
-        run_cycle(settings=settings)
-        if _shutdown_requested:
-            break
-        logger.info("Sleeping for %s seconds...", settings["sleep_interval"])
-        _sleep_interruptible(settings["sleep_interval"])
+    try:
+        while not _shutdown_requested:
+            settings = load_settings()
+            run_cycle(settings=settings)
+            if _shutdown_requested:
+                break
+            logger.info("Sleeping for %s seconds...", settings["sleep_interval"])
+            _sleep_interruptible(settings["sleep_interval"])
+    finally:
+        _close_pending_sidecar_handle()
 
 
 if __name__ == "__main__":

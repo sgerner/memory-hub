@@ -1435,6 +1435,126 @@ class ObsidianWorkerTests(unittest.TestCase):
         self.assertEqual((result.status, result.memory_id), (worker.PUSH_OK, "42"))
         post.assert_called_once()
 
+    def test_mark_pending_during_active_flush_survives_sidecar_rotation_and_reloads(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            pending_sidecar = state_path.parent / "state.pending"
+            state = {"/data/obsidian/committed.md": {"mtime": 100.0, "id": "note-1"}}
+            state_lock = threading.RLock()
+            checkpointer = worker.StateCheckpointer(
+                state,
+                flush_interval=1,
+                flush_max_seconds=60.0,
+                on_flush=worker._clear_pending_sidecar,
+                lock=state_lock,
+            )
+
+            flush_entered = threading.Event()
+            allow_flush_finish = threading.Event()
+            real_save_state = worker.save_state
+            save_calls = {"count": 0}
+
+            def paused_save_state(snapshot):
+                save_calls["count"] += 1
+                if save_calls["count"] == 1:
+                    flush_entered.set()
+                    self.assertTrue(allow_flush_finish.wait(timeout=5.0))
+                return real_save_state(snapshot)
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "save_state", side_effect=paused_save_state),
+            ):
+                worker._append_pending_path("/data/obsidian/committed.md")
+                checkpointer.record_dirty()
+
+                flush_thread = threading.Thread(target=checkpointer.flush)
+                flush_thread.start()
+                self.assertTrue(flush_entered.wait(timeout=5.0))
+
+                acquired = state_lock.acquire(blocking=False)
+                self.assertTrue(acquired, "state_lock should not be held during save_state")
+                try:
+                    state["/data/obsidian/in_flight.md"] = {"mtime": 0, "id": None, "pending": True}
+                    checkpointer.record_pending()
+                finally:
+                    state_lock.release()
+
+                worker._append_pending_path("/data/obsidian/in_flight.md")
+                allow_flush_finish.set()
+                flush_thread.join(timeout=5.0)
+                self.assertFalse(flush_thread.is_alive())
+
+                self.assertTrue(pending_sidecar.exists())
+                reloaded = worker.load_state()
+                self.assertEqual(reloaded["/data/obsidian/in_flight.md"], {"mtime": 0, "id": None, "pending": True})
+                self.assertEqual(reloaded["/data/obsidian/committed.md"], {"mtime": 0, "id": None, "pending": True})
+
+                checkpointer.record_dirty()
+                self.assertTrue(checkpointer.flush())
+                self.assertFalse(pending_sidecar.exists())
+                worker._close_pending_sidecar_handle()
+
+    def test_concurrent_flushes_coalesce_and_preserve_higher_generation_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {"/data/obsidian/note.md": {"mtime": 100.0, "id": "gen-1"}}
+            state_lock = threading.RLock()
+            checkpointer = worker.StateCheckpointer(
+                state,
+                flush_interval=1,
+                flush_max_seconds=60.0,
+                on_flush=worker._clear_pending_sidecar,
+                lock=state_lock,
+            )
+
+            first_save_entered = threading.Event()
+            release_first_save = threading.Event()
+            real_save_state = worker.save_state
+            save_calls = {"count": 0}
+
+            def staged_save_state(snapshot):
+                save_calls["count"] += 1
+                if save_calls["count"] == 1:
+                    first_save_entered.set()
+                    self.assertTrue(release_first_save.wait(timeout=5.0))
+                return real_save_state(snapshot)
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "save_state", side_effect=staged_save_state),
+            ):
+                checkpointer.record_dirty()
+                t1 = threading.Thread(target=checkpointer.flush, kwargs={"force": True})
+                t1.start()
+                self.assertTrue(first_save_entered.wait(timeout=5.0))
+
+                with state_lock:
+                    state["/data/obsidian/note.md"] = {"mtime": 200.0, "id": "gen-2"}
+                    checkpointer.record_dirty()
+
+                self.assertFalse(checkpointer.flush(force=False))
+
+                t2_result = {}
+
+                def run_forced_flush():
+                    t2_result["flushed"] = checkpointer.flush(force=True)
+
+                t2 = threading.Thread(target=run_forced_flush)
+                t2.start()
+
+                release_first_save.set()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                self.assertFalse(t1.is_alive())
+                self.assertFalse(t2.is_alive())
+                self.assertTrue(t2_result.get("flushed"))
+
+                saved = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["/data/obsidian/note.md"], {"mtime": 200.0, "id": "gen-2"})
+                self.assertEqual(save_calls["count"], 2)
+                worker._close_pending_sidecar_handle()
+
 
 if __name__ == "__main__":
     unittest.main()
