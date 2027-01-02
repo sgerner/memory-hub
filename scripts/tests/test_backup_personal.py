@@ -671,5 +671,3 @@ def test_pull_personal_backup_restores_once_for_new_and_existing_snapshots(tmp_p
     assert second_restores[0].endswith("/restore")
     second_scps = [ln for ln in ssh_scp_log.read_text().splitlines() if ln.startswith("scp ")]
     assert len(second_scps) == 0
-
-
