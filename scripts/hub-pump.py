@@ -42,6 +42,9 @@ MAX_WORKERS = 6
 MAX_ATLAS_INGEST_ITEMS = 100
 MAX_ATLAS_INGEST_BYTES = 400 * 1024
 _ATLAS_INGEST_ENVELOPE_BYTES = len(b'{"action": "ingest", "args": {"items": []}}')
+MAX_ATLAS_FORGET_ITEMS = 100
+MAX_ATLAS_FORGET_BYTES = 400 * 1024
+_ATLAS_FORGET_ENVELOPE_BYTES = len(b'{"action": "forget", "args": {"items": []}}')
 MAX_RADAR_SCAN_ITEMS = 100
 MAX_RADAR_SCAN_BYTES = 400 * 1024
 _RADAR_SCAN_ENVELOPE_BYTES = len(b'{"action": "scan", "args": {"items": []}}')
@@ -587,6 +590,22 @@ def _chunk_atlas_items(
     )
 
 
+def _chunk_atlas_forgets(
+    pending_forgets,
+    *,
+    max_items=MAX_ATLAS_FORGET_ITEMS,
+    max_bytes=MAX_ATLAS_FORGET_BYTES,
+):
+    """Pack (index, ref) tuples into count- and byte-bounded Atlas forget chunks."""
+    return _chunk_payload_items(
+        pending_forgets,
+        lambda entry: entry[1],
+        max_items=max_items,
+        max_bytes=max_bytes,
+        envelope_bytes=_ATLAS_FORGET_ENVELOPE_BYTES,
+    )
+
+
 def _chunk_radar_items(
     pending_items,
     *,
@@ -861,24 +880,55 @@ def process(limit):
             radar_item = item
         pending_ingests.append((idx, source, radar_item))
 
-    def _run_forget(entry):
+    def _run_radar_forget(entry):
         idx, ref = entry
         try:
-            for tool in ("radar", "atlas"):
-                call(tool, "forget", **ref)
+            call("radar", "forget", **ref)
         except delivery_errors:
-            return idx, "failed"
-        return idx, "succeeded"
+            return idx, ref, False
+        return idx, ref, True
 
+    pending_atlas_forgets = []
     if pending_forgets:
         if len(pending_forgets) == 1:
-            idx, status = _run_forget(pending_forgets[0])
-            outcomes[idx] = status
+            idx, ref, ok = _run_radar_forget(pending_forgets[0])
+            if ok:
+                pending_atlas_forgets.append((idx, ref))
+            else:
+                outcomes[idx] = "failed"
         else:
             workers = min(MAX_WORKERS, len(pending_forgets))
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                for idx, status in pool.map(_run_forget, pending_forgets):
-                    outcomes[idx] = status
+                for idx, ref, ok in pool.map(_run_radar_forget, pending_forgets):
+                    if ok:
+                        pending_atlas_forgets.append((idx, ref))
+                    else:
+                        outcomes[idx] = "failed"
+
+    if pending_atlas_forgets:
+        for chunk in _chunk_atlas_forgets(pending_atlas_forgets):
+            if len(chunk) == 1:
+                idx, ref = chunk[0]
+                try:
+                    call("atlas", "forget", **ref)
+                except delivery_errors:
+                    outcomes[idx] = "failed"
+                else:
+                    outcomes[idx] = "succeeded"
+                continue
+            try:
+                call("atlas", "forget", items=[ref for _, ref in chunk])
+            except delivery_errors:
+                for idx, ref in chunk:
+                    try:
+                        call("atlas", "forget", **ref)
+                    except delivery_errors:
+                        outcomes[idx] = "failed"
+                    else:
+                        outcomes[idx] = "succeeded"
+            else:
+                for idx, _ref in chunk:
+                    outcomes[idx] = "succeeded"
 
     def _record_ingest_ok(idx, radar_item):
         if radar_item is not None:
