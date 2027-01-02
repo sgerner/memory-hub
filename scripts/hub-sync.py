@@ -23,16 +23,21 @@ MAX_INGEST_BYTES = 400 * 1024
 _INGEST_ENVELOPE_BYTES = len(
     json.dumps({"action": "ingest", "args": {"items": []}}, ensure_ascii=False).encode("utf-8")
 )
+_FORGET_ENVELOPE_BYTES = len(
+    json.dumps({"action": "forget", "args": {"items": []}}, ensure_ascii=False).encode("utf-8")
+)
 
 
-def _ingest_batches(pending, max_items=None, max_bytes=None):
+def _ingest_batches(pending, max_items=None, max_bytes=None, envelope_bytes=None):
     if max_items is None:
         max_items = MAX_INGEST_ITEMS
     if max_bytes is None:
         max_bytes = MAX_INGEST_BYTES
+    if envelope_bytes is None:
+        envelope_bytes = _INGEST_ENVELOPE_BYTES
     batch_items = []
     batch_rows = []
-    batch_bytes = _INGEST_ENVELOPE_BYTES
+    batch_bytes = envelope_bytes
     for item, row in pending:
         item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
         added_bytes = item_bytes + (2 if batch_items else 0)
@@ -40,13 +45,22 @@ def _ingest_batches(pending, max_items=None, max_bytes=None):
             yield batch_items, batch_rows
             batch_items = []
             batch_rows = []
-            batch_bytes = _INGEST_ENVELOPE_BYTES
+            batch_bytes = envelope_bytes
             added_bytes = item_bytes
         batch_items.append(item)
         batch_rows.append(row)
         batch_bytes += added_bytes
     if batch_items:
         yield batch_items, batch_rows
+
+
+def _forget_batches(pending, max_items=None, max_bytes=None):
+    return _ingest_batches(
+        pending,
+        max_items=max_items,
+        max_bytes=max_bytes,
+        envelope_bytes=_FORGET_ENVELOPE_BYTES,
+    )
 
 
 def digest(value):
@@ -162,21 +176,33 @@ def sync(db, source, content, prune, send=post):
                 continue
             pending_ingests.append((item, (source, *key, checksum)))
 
-    def forget(pending):
+    def delete_checkpoint(rows):
         nonlocal changes
-        deleted_rows = []
-        try:
-            for ref, row in pending:
-                send("forget", ref)
-                deleted_rows.append(row)
-                changes += 1
-        finally:
-            if deleted_rows:
-                db.executemany(
-                    "DELETE FROM exports WHERE source=? AND category=? AND id=?",
-                    deleted_rows,
-                )
-                db.commit()
+        db.executemany(
+            "DELETE FROM exports WHERE source=? AND category=? AND id=?",
+            rows,
+        )
+        db.commit()
+        changes += len(rows)
+
+    def forget(pending):
+        for batch_items, batch_rows in _forget_batches(pending):
+            if len(batch_items) == 1:
+                send("forget", batch_items[0])
+                delete_checkpoint(batch_rows)
+                continue
+            try:
+                send("forget", {"items": batch_items})
+            except HubError as exc:
+                if exc.status != 422:
+                    raise
+                # One invalid item or an older gateway rejects the batch. Send
+                # singly so succeeded items are still checkpointed.
+                for ref, row in zip(batch_items, batch_rows):
+                    send("forget", ref)
+                    delete_checkpoint([row])
+            else:
+                delete_checkpoint(batch_rows)
 
     def checkpoint(rows):
         nonlocal changes

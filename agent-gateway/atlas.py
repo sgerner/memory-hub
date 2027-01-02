@@ -813,6 +813,46 @@ def ingest_batch(path, actor, items):
             _ingest(db, actor, item)
 
 
+def _forget(db, item):
+    category, sid = item.get("category"), item.get("id")
+    if not isinstance(category, str) or not isinstance(sid, str):
+        raise ValueError("category and id are required strings")
+    derived_entities = [
+        r[0]
+        for r in db.execute(
+            "SELECT DISTINCT re.entity_id FROM record_entities re JOIN records r ON r.id=re.record_id WHERE r.source_category=? AND r.source_id=?",
+            (category, sid),
+        )
+    ]
+    db.execute(
+        "DELETE FROM records WHERE source_category=? AND source_id=?",
+        (category, sid),
+    )
+    deleted = db.execute(
+        "DELETE FROM sources WHERE category=? AND id=?", (category, sid)
+    ).rowcount
+    # Drop history and links derived from the deleted source, then clean up orphaned entities
+    # that were created solely while ingesting it.
+    for entity_id in derived_entities:
+        db.execute(
+            "DELETE FROM aliases WHERE entity_id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=?) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=?)",
+            (entity_id, entity_id, entity_id),
+        )
+        db.execute(
+            "DELETE FROM entities WHERE id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=entities.id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=entities.id)",
+            (entity_id,),
+        )
+    db.execute(
+        "DELETE FROM aliases WHERE entity_id IN (SELECT id FROM entities WHERE created_from_category=? AND created_from_id=?) AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=aliases.entity_id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=aliases.entity_id)",
+        (category, sid),
+    )
+    db.execute(
+        "DELETE FROM entities WHERE created_from_category=? AND created_from_id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=entities.id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=entities.id)",
+        (category, sid),
+    )
+    return bool(deleted), category, sid
+
+
 def run(path, actor, action, args):
     """Run an Atlas operation. Data is shared by all actors using the same DB path."""
     if not isinstance(args, dict):
@@ -846,43 +886,27 @@ def run(path, actor, action, args):
             }
 
         if action == "forget":
-            category, sid = args.get("category"), args.get("id")
-            if not isinstance(category, str) or not isinstance(sid, str):
-                raise ValueError("category and id are required strings")
-            derived_entities = [
-                r[0]
-                for r in db.execute(
-                    "SELECT DISTINCT re.entity_id FROM record_entities re JOIN records r ON r.id=re.record_id WHERE r.source_category=? AND r.source_id=?",
-                    (category, sid),
-                )
-            ]
-            db.execute(
-                "DELETE FROM records WHERE source_category=? AND source_id=?",
-                (category, sid),
-            )
-            deleted = db.execute(
-                "DELETE FROM sources WHERE category=? AND id=?", (category, sid)
-            ).rowcount
-            # Drop history and links derived from the deleted source, then clean up orphaned entities
-            # that were created solely while ingesting it.
-            for entity_id in derived_entities:
-                db.execute(
-                    "DELETE FROM aliases WHERE entity_id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=?) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=?)",
-                    (entity_id, entity_id, entity_id),
-                )
-                db.execute(
-                    "DELETE FROM entities WHERE id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=entities.id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=entities.id)",
-                    (entity_id,),
-                )
-            db.execute(
-                "DELETE FROM aliases WHERE entity_id IN (SELECT id FROM entities WHERE created_from_category=? AND created_from_id=?) AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=aliases.entity_id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=aliases.entity_id)",
-                (category, sid),
-            )
-            db.execute(
-                "DELETE FROM entities WHERE created_from_category=? AND created_from_id=? AND NOT EXISTS (SELECT 1 FROM source_entities WHERE entity_id=entities.id) AND NOT EXISTS (SELECT 1 FROM record_entities WHERE entity_id=entities.id)",
-                (category, sid),
-            )
-            return {"forgotten": bool(deleted), "category": category, "id": sid}
+            if "items" in args:
+                items = args["items"]
+                if not isinstance(items, list) or len(items) > MAX_INGEST_ITEMS:
+                    raise ValueError(
+                        f"items must be a list of at most {MAX_INGEST_ITEMS} objects"
+                    )
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ValueError("each item must be an object")
+                    if not isinstance(item.get("category"), str) or not isinstance(
+                        item.get("id"), str
+                    ):
+                        raise ValueError("category and id are required strings")
+                forgotten = 0
+                for item in items:
+                    deleted, _, _ = _forget(db, item)
+                    if deleted:
+                        forgotten += 1
+                return {"requested": len(items), "forgotten": forgotten}
+            deleted, category, sid = _forget(db, args)
+            return {"forgotten": deleted, "category": category, "id": sid}
 
         if action == "sources":
             clauses = []
