@@ -628,6 +628,15 @@ def test_proactive_lock_released_before_reply_dispatch(
         assert len(expected_non_reply) == 7
         assert {group for group, _ in calls} == expected_non_reply
 
+        # The in-flight dispatch owns the replies feed: overlapping ticks must not
+        # publish "already running" coverage, or (passive) report claimed jobs as
+        # unconfirmed drafts.
+        for argv in (["--force"], ["--force", "--no-drafts"]):
+            assert runner["main"](argv) == 0
+            report = get("summary")
+            assert "replies" not in {c["feed"] for c in report["coverage"]}
+            assert "reply" not in json.dumps(get("list", all=True)["items"])
+
         # Concurrent --pump-failed --no-drafts must quarantine all indexed feeds immediately.
         assert runner["main"](["--pump-failed", "--no-drafts"]) == 0
         coverage = {c["feed"]: c["state"] for c in get("summary")["coverage"]}

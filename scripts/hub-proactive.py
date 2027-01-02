@@ -200,6 +200,9 @@ def tick(
             interval = min(interval, 120)
         if not (force or disrupted or changed) and 0 <= stamp - previous < interval:
             continue
+        # Publishing now would report its claimed jobs as unconfirmed.
+        if name == "replies" and not disrupted and hub_replies.in_flight(home):
+            continue
         due.append((feeds, name, disrupted))
 
     phase1 = []

@@ -277,6 +277,18 @@ def _snapshot(db, boxes, stamp, metrics):
                 metrics=metrics, items=items[:500])
 
 
+def in_flight(home: Path):
+    """True while another process is dispatching and will publish the result."""
+    try:
+        with (Path(home) / ".replies.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
 def collect(home: Path, *, now: datetime, sql, dispatch: bool = True):
     """Return one bounded snapshot. Passive calls never advance intake."""
     if now.tzinfo is None:
