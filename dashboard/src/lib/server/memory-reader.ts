@@ -27,7 +27,11 @@ import {
 import { formatMemoryDate, parseMemoryDate } from '../provenance.ts';
 import { validateMemoryReference } from './memory-reference.ts';
 
-export type GatewayGet = <T>(path: string) => Promise<T>;
+export type GatewayGetOptions = {
+	signal?: AbortSignal;
+};
+
+export type GatewayGet = <T>(path: string, options?: GatewayGetOptions) => Promise<T>;
 
 export type ThreadLoadResult = {
 	thread: ThreadPage | null;
@@ -107,6 +111,8 @@ export type MemoryReaderControlsOptions = {
 	 * do not force parent layout loaders to re-run.
 	 */
 	memory?: ReaderMemory | (() => Promise<ReaderMemory>);
+	/** Optional AbortSignal forwarded to control gateway requests so callers can cancel them. */
+	signal?: AbortSignal;
 };
 
 const enc = (value: string): string => encodeURIComponent(String(value));
@@ -240,13 +246,16 @@ export async function loadMemoryReaderControls(
 	const related = options.related ?? true;
 	const offset = parseThreadOffset(searchParams);
 	const isEmail = category === 'emails';
+	const requestOptions = options.signal ? { signal: options.signal } : undefined;
 
 	let threadStream: Promise<ThreadLoadResult> | null = null;
 	if (isEmail) {
 		const threadPath = `/v1/memories/emails/${enc(id)}/thread?limit=${THREAD_LIMIT}&offset=${offset}`;
 		threadStream = (async (): Promise<ThreadLoadResult> => {
 			try {
-				const rawThread = await get<unknown>(threadPath);
+				const rawThread = await (requestOptions
+					? get<unknown>(threadPath, requestOptions)
+					: get<unknown>(threadPath));
 				return {
 					thread: normalizeThread(rawThread, offset, THREAD_LIMIT, id),
 					threadUnavailable: false
@@ -268,7 +277,9 @@ export async function loadMemoryReaderControls(
 		: relatedBasePath;
 	const loadRelated = async (): Promise<RelatedLoadResult> => {
 		try {
-			const rawRelated = await get<unknown>(relatedPath);
+			const rawRelated = await (requestOptions
+				? get<unknown>(relatedPath, requestOptions)
+				: get<unknown>(relatedPath));
 			return {
 				related: normalizeRelatedMemories(rawRelated),
 				relatedUnavailable: false
@@ -289,9 +300,10 @@ export async function loadMemoryReaderControls(
 		const supersedes = supersessionTarget(memory, 'supersedes');
 		if (supersedes) {
 			try {
-				const rawPrevious = await get<unknown>(
-					`/v1/memories/${enc(supersedes.category)}/${enc(supersedes.id)}`
-				);
+				const previousPath = `/v1/memories/${enc(supersedes.category)}/${enc(supersedes.id)}`;
+				const rawPrevious = await (requestOptions
+					? get<unknown>(previousPath, requestOptions)
+					: get<unknown>(previousPath));
 				const previous = normalizeMemory(rawPrevious, supersedes.category, supersedes.id);
 				if (previous.category !== supersedes.category || previous.id !== supersedes.id) {
 					previousComparison = {

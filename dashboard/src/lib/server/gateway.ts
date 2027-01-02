@@ -42,10 +42,12 @@ async function requestJson<T>(
 	if (fetchOptions.body !== undefined && !headers.has('Content-Type')) {
 		headers.set('Content-Type', 'application/json');
 	}
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const response = await fetch(`${gatewayUrl}${path}`, {
 		...fetchOptions,
 		redirect: 'error',
-		signal: signal ?? AbortSignal.timeout(timeoutMs),
+		signal: requestSignal,
 		headers
 	});
 	if (!response.ok) {
