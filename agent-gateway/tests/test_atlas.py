@@ -1345,4 +1345,156 @@ def test_run_ingest_batch_items_is_atomic_and_idempotent(tmp_path):
         )
 
 
+def test_run_forget_batch_items_is_atomic_and_matches_single_item_semantics(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "atlas.sqlite"
+    # Seed three sources: two to forget in a batch, one to keep.
+    atlas.run(
+        path,
+        "operator",
+        "ingest",
+        {
+            "items": [
+                {
+                    "category": "calendar",
+                    "id": "ev-1",
+                    "title": "Alpha Review",
+                    "text": "UniqueTokenAlpha with SharedPerson",
+                    "occurred_at": "2026-03-01T00:00:00Z",
+                    "people": ["SharedPerson", "OrphanOne"],
+                    "projects": ["OrphanProj"],
+                },
+                {
+                    "category": "calendar",
+                    "id": "ev-2",
+                    "title": "Beta Review",
+                    "text": "UniqueTokenBeta with OrphanTwo",
+                    "occurred_at": "2026-03-02T00:00:00Z",
+                    "people": ["OrphanTwo"],
+                },
+                {
+                    "category": "calendar",
+                    "id": "ev-keep",
+                    "title": "Keep Meeting",
+                    "text": "UniqueTokenKeep with SharedPerson",
+                    "occurred_at": "2026-03-03T00:00:00Z",
+                    "people": ["SharedPerson"],
+                },
+            ]
+        },
+    )
+    # Add a derived record referencing a derived-only entity on ev-1.
+    atlas.run(
+        path,
+        "operator",
+        "record",
+        {
+            "kind": "fact",
+            "title": "Derived owner",
+            "text": "DerivedOnly owns ev-1",
+            "source": {"category": "calendar", "id": "ev-1"},
+            "people": ["DerivedOnly"],
+        },
+    )
+
+    # Single-item forget backwards compatibility (missing item returns forgotten=False).
+    missing_single = atlas.run(
+        path, "operator", "forget", {"category": "calendar", "id": "no-such-id"}
+    )
+    assert missing_single == {
+        "forgotten": False,
+        "category": "calendar",
+        "id": "no-such-id",
+    }
+
+    # Empty batch is a clean no-op.
+    assert atlas.run(path, "operator", "forget", {"items": []}) == {
+        "requested": 0,
+        "forgotten": 0,
+    }
+
+    # Over-limit (> MAX_INGEST_ITEMS), non-list, non-dict, and invalid items are rejected atomically.
+    with pytest.raises(ValueError):
+        atlas.run(path, "operator", "forget", {"items": "not-a-list"})
+    with pytest.raises(ValueError):
+        atlas.run(path, "operator", "forget", {"items": ["not-a-dict"]})
+    with pytest.raises(ValueError):
+        atlas.run(
+            path,
+            "operator",
+            "forget",
+            {
+                "items": [{"category": "calendar", "id": "ev-1"}]
+                * (atlas.MAX_INGEST_ITEMS + 1)
+            },
+        )
+    # Invalid second item must roll back and leave ev-1 and its derived record intact.
+    with pytest.raises(ValueError):
+        atlas.run(
+            path,
+            "operator",
+            "forget",
+            {
+                "items": [
+                    {"category": "calendar", "id": "ev-1"},
+                    {"category": "calendar", "id": 123},
+                ]
+            },
+        )
+    assert len(atlas.run(path, "operator", "sources", {})["items"]) == 3
+    assert len(atlas.run(path, "operator", "facts", {})["items"]) == 1
+
+    # Batched forget with mixed existing, missing, and duplicate IDs.
+    res = atlas.run(
+        path,
+        "operator",
+        "forget",
+        {
+            "items": [
+                {"category": "calendar", "id": "ev-1"},
+                {"category": "calendar", "id": "missing-id"},
+                {"category": "calendar", "id": "ev-2"},
+                {"category": "calendar", "id": "ev-1"},
+            ]
+        },
+    )
+    assert res == {"requested": 4, "forgotten": 2}
+
+    # Verify remaining sources, derived records, entities, aliases, and sources_fts.
+    assert [s["id"] for s in atlas.run(path, "operator", "sources", {})["items"]] == [
+        "ev-keep"
+    ]
+    assert atlas.run(path, "operator", "facts", {})["items"] == []
+    assert [p["name"] for p in atlas.run(path, "operator", "people", {})["items"]] == [
+        "SharedPerson"
+    ]
+    assert atlas.run(path, "operator", "projects", {})["items"] == []
+
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM source_entities").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM aliases").fetchone()[0] == 1
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM sources_fts WHERE sources_fts MATCH 'UniqueTokenAlpha'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM sources_fts WHERE sources_fts MATCH 'UniqueTokenBeta'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM sources_fts WHERE sources_fts MATCH 'UniqueTokenKeep'"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+
 

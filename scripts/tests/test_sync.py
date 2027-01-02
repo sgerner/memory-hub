@@ -253,36 +253,40 @@ def test_sync_commits_per_batch_and_deduplicates_retries(tmp_path):
 
 def test_sync_prune_commits_per_item_on_failure(tmp_path):
     db_path = tmp_path / "exports.sqlite"
-    initial = _card("u1", "One") + _card("u2", "Two") + _card("u3", "Three")
+    initial = "".join(_card(f"u{i}", f"User {i}") for i in range(105))
     with sqlite3.connect(db_path) as db:
-        assert sync(db, "contacts", initial, False, lambda action, args: None) == 3
+        assert sync(db, "contacts", initial, False, lambda action, args: None) == 105
 
     pruned_calls = []
 
-    def fail_on_second_forget(action, args):
+    def fail_on_second_forget_batch(action, args):
         pruned_calls.append((action, args))
         if action == "forget" and len(pruned_calls) == 2:
             raise RuntimeError("prune rpc failed")
 
-    remaining = _card("u1", "One")
+    remaining = _card("u0", "User 0")
     with pytest.raises(RuntimeError, match="prune rpc failed"):
         with sqlite3.connect(db_path) as db:
-            sync(db, "contacts", remaining, True, fail_on_second_forget)
+            sync(db, "contacts", remaining, True, fail_on_second_forget_batch)
 
     assert len(pruned_calls) == 2
-    first_forgotten_id = pruned_calls[0][1]["id"]
-    second_failed_id = pruned_calls[1][1]["id"]
+    first_batch_ids = {item["id"] for item in pruned_calls[0][1]["items"]}
+    second_batch_ids = {item["id"] for item in pruned_calls[1][1]["items"]}
+    assert len(first_batch_ids) == 100
+    assert len(second_batch_ids) == 4
     with sqlite3.connect(db_path) as db:
         remaining_ids = {row[0] for row in db.execute("SELECT id FROM exports WHERE source=?", ("contacts",))}
-        assert first_forgotten_id not in remaining_ids
-        assert second_failed_id in remaining_ids
-        assert len(remaining_ids) == 2
+        assert first_batch_ids.isdisjoint(remaining_ids)
+        assert second_batch_ids.issubset(remaining_ids)
+        assert len(remaining_ids) == 5
 
     retry_calls = []
     with sqlite3.connect(db_path) as db:
-        assert sync(db, "contacts", remaining, True, lambda action, args: retry_calls.append((action, args))) == 1
+        assert sync(db, "contacts", remaining, True, lambda action, args: retry_calls.append((action, args))) == 4
 
-    assert retry_calls == [("forget", {"category": "contacts", "id": second_failed_id})]
+    assert len(retry_calls) == 1
+    assert retry_calls[0][0] == "forget"
+    assert {item["id"] for item in retry_calls[0][1]["items"]} == second_batch_ids
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT COUNT(*) FROM exports WHERE source=?", ("contacts",)).fetchone()[0] == 1
 
@@ -398,10 +402,10 @@ def test_sync_partial_batch_retry_recovers_from_middle_batch(tmp_path):
 
 def test_sync_forget_batches_commits_and_flushes_on_cancelled_failure(tmp_path):
     db_path = tmp_path / "exports.sqlite"
-    active = "".join(_event(f"ev-{i}", f"Meeting {i}") for i in range(3))
-    cancelled = "".join(_event(f"ev-{i}", f"Meeting {i}", status="CANCELLED") for i in range(3))
+    active = "".join(_event(f"ev-{i}", f"Meeting {i}") for i in range(105))
+    cancelled = "".join(_event(f"ev-{i}", f"Meeting {i}", status="CANCELLED") for i in range(105))
     with sqlite3.connect(db_path) as db:
-        assert sync(db, "cal", active, False, lambda a, x: None) == 3
+        assert sync(db, "cal", active, False, lambda a, x: None) == 105
 
     failed_attempt = []
 
@@ -414,19 +418,21 @@ def test_sync_forget_batches_commits_and_flushes_on_cancelled_failure(tmp_path):
         with sqlite3.connect(db_path) as db:
             sync(db, "cal", cancelled, False, fail_on_second)
 
-    first_id = failed_attempt[0][1]["id"]
+    first_batch_ids = {item["id"] for item in failed_attempt[0][1]["items"]}
+    assert len(first_batch_ids) == 100
     with sqlite3.connect(db_path) as db:
         remaining = {row[0] for row in db.execute("SELECT id FROM exports WHERE source=?", ("cal",))}
-        assert first_id not in remaining
-        assert len(remaining) == 2
+        assert first_batch_ids.isdisjoint(remaining)
+        assert len(remaining) == 5
 
     retry_calls = []
     with sqlite3.connect(db_path) as raw_db:
         db = _CountingDB(raw_db)
-        assert sync(db, "cal", cancelled, False, lambda a, x: retry_calls.append((a, x))) == 2
+        assert sync(db, "cal", cancelled, False, lambda a, x: retry_calls.append((a, x))) == 5
         assert db.commits == 1
-    assert len(retry_calls) == 2
-    assert all(action == "forget" for action, _ in retry_calls)
+    assert len(retry_calls) == 1
+    assert retry_calls[0][0] == "forget"
+    assert len(retry_calls[0][1]["items"]) == 5
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT COUNT(*) FROM exports WHERE source=?", ("cal",)).fetchone()[0] == 0
 
@@ -475,3 +481,97 @@ def test_rejected_item_does_not_block_good_items_or_cancellations(tmp_path):
             mod["sync"](db, "s", content, False, send)
         assert len(stored) == 1 and not stored & gone
         assert db.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 1
+
+
+def test_sync_chunks_multi_batch_forgets_and_commits_per_batch(tmp_path):
+    db_path = tmp_path / "exports.sqlite"
+    # 1) 250 pruned items -> 3 batched forget calls (100, 100, 50) and 3 commits.
+    initial = _card("keep", "Keep Me") + "".join(_card(f"p{i}", f"Prune {i}") for i in range(250))
+    with sqlite3.connect(db_path) as db:
+        assert sync(db, "contacts", initial, False, lambda a, x: None) == 251
+
+    prune_calls = []
+    with sqlite3.connect(db_path) as raw_db:
+        db = _CountingDB(raw_db)
+        assert sync(db, "contacts", _card("keep", "Keep Me"), True, lambda a, x: prune_calls.append((a, x))) == 250
+        assert db.commits == 3
+
+    assert [action for action, _ in prune_calls] == ["forget", "forget", "forget"]
+    assert all("items" in args for _, args in prune_calls)
+    assert [len(args["items"]) for _, args in prune_calls] == [100, 100, 50]
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM exports WHERE source=?", ("contacts",)).fetchone()[0] == 1
+
+    # 2) 250 cancelled events -> 3 batched forget calls (100, 100, 50) and 3 commits.
+    active = "".join(_event(f"c{i}", f"Cancel {i}") for i in range(250))
+    cancelled = "".join(_event(f"c{i}", f"Cancel {i}", status="CANCELLED") for i in range(250))
+    with sqlite3.connect(db_path) as db:
+        assert sync(db, "cal", active, False, lambda a, x: None) == 250
+
+    cancel_calls = []
+    with sqlite3.connect(db_path) as raw_db:
+        db = _CountingDB(raw_db)
+        assert sync(db, "cal", cancelled, False, lambda a, x: cancel_calls.append((a, x))) == 250
+        assert db.commits == 3
+
+    assert [action for action, _ in cancel_calls] == ["forget", "forget", "forget"]
+    assert all("items" in args for _, args in cancel_calls)
+    assert [len(args["items"]) for _, args in cancel_calls] == [100, 100, 50]
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM exports WHERE source=?", ("cal",)).fetchone()[0] == 0
+
+
+def test_sync_forget_falls_back_to_single_items_on_422_and_preserves_progress(tmp_path):
+    mod = runpy.run_path(str(Path(__file__).parents[1] / "hub-sync.py"))
+    db_path = tmp_path / "exports.sqlite"
+    active = "".join(_event(f"ev-{i}", f"Event {i}") for i in range(3))
+    cancelled = "".join(_event(f"ev-{i}", f"Event {i}", status="CANCELLED") for i in range(3))
+    with sqlite3.connect(db_path) as db:
+        assert mod["sync"](db, "cal", active, False, lambda a, x: None) == 3
+
+    # Older gateway / 422 on batched forget: falls back to single-item forgets;
+    # if the 2nd single-item call fails, the 1st item stays checkpointed.
+    calls = []
+    single_seen = 0
+
+    def send_422_then_fail_second(action, args):
+        nonlocal single_seen
+        calls.append((action, args))
+        if action == "forget" and "items" in args:
+            raise mod["HubError"]("Upstream HTTP 422", status=422)
+        if action == "forget":
+            single_seen += 1
+            if single_seen == 2:
+                raise mod["HubError"]("Upstream HTTP 422", status=422)
+
+    with pytest.raises(mod["HubError"]):
+        with sqlite3.connect(db_path) as db:
+            mod["sync"](db, "cal", cancelled, False, send_422_then_fail_second)
+
+    assert len(calls) == 3
+    assert "items" in calls[0][1] and len(calls[0][1]["items"]) == 3
+    assert "items" not in calls[1][1]
+    assert "items" not in calls[2][1]
+    first_deleted_id = calls[1][1]["id"]
+
+    with sqlite3.connect(db_path) as db:
+        remaining = {row[0] for row in db.execute("SELECT id FROM exports WHERE source=?", ("cal",))}
+        assert first_deleted_id not in remaining
+        assert len(remaining) == 2
+
+    # Retry succeeds via 422 fallback for the remaining 2 items.
+    retry_calls = []
+
+    def send_422_batch_only(action, args):
+        retry_calls.append((action, args))
+        if action == "forget" and "items" in args:
+            raise mod["HubError"]("Upstream HTTP 422", status=422)
+
+    with sqlite3.connect(db_path) as db:
+        assert mod["sync"](db, "cal", cancelled, False, send_422_batch_only) == 2
+
+    assert len(retry_calls) == 3
+    assert "items" in retry_calls[0][1] and len(retry_calls[0][1]["items"]) == 2
+    assert all("items" not in args for _, args in retry_calls[1:])
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM exports WHERE source=?", ("cal",)).fetchone()[0] == 0

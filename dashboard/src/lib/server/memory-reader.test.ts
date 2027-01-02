@@ -930,3 +930,47 @@ test('loadMemoryDocument and loadMemoryReaderControls preserve degraded error fl
 	assert.equal(controls.previousComparison?.previous, null);
 	assert.equal(controls.previousComparison?.diff, null);
 });
+
+test('loadMemoryReaderControls forwards options.signal to /thread and /related and catches AbortError cleanly', async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on('unhandledRejection', onUnhandled);
+
+	try {
+		const controller = new AbortController();
+		const receivedSignals = new Map<string, AbortSignal | undefined>();
+		const get: GatewayGet = <T>(path: string, options?: { signal?: AbortSignal }): Promise<T> => {
+			receivedSignals.set(path, options?.signal);
+			return new Promise<T>((_resolve, reject) => {
+				const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+				if (options?.signal?.aborted) {
+					onAbort();
+					return;
+				}
+				options?.signal?.addEventListener('abort', onAbort, { once: true });
+			});
+		};
+
+		const controls = await loadMemoryReaderControls(get, 'emails', 'e-abort', params(), {
+			related: true,
+			signal: controller.signal
+		});
+
+		assert.equal(
+			receivedSignals.get('/v1/memories/emails/e-abort/thread?limit=10&offset=0'),
+			controller.signal
+		);
+		assert.equal(receivedSignals.get('/v1/memories/emails/e-abort/related'), controller.signal);
+
+		controller.abort();
+
+		assert.deepEqual(await controls.threadStream, { thread: null, threadUnavailable: true });
+		assert.deepEqual(await controls.relatedStream, { related: null, relatedUnavailable: true });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off('unhandledRejection', onUnhandled);
+	}
+});

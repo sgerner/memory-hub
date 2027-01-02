@@ -162,21 +162,36 @@ def sync(db, source, content, prune, send=post):
                 continue
             pending_ingests.append((item, (source, *key, checksum)))
 
-    def forget(pending):
+    def delete_checkpoint(rows):
         nonlocal changes
-        deleted_rows = []
-        try:
-            for ref, row in pending:
-                send("forget", ref)
-                deleted_rows.append(row)
-                changes += 1
-        finally:
-            if deleted_rows:
-                db.executemany(
-                    "DELETE FROM exports WHERE source=? AND category=? AND id=?",
-                    deleted_rows,
-                )
-                db.commit()
+        db.executemany(
+            "DELETE FROM exports WHERE source=? AND category=? AND id=?",
+            rows,
+        )
+        db.commit()
+        changes += len(rows)
+
+    def forget(pending):
+        # Refs are tiny, so the item cap alone keeps a batch under the byte limit.
+        for start in range(0, len(pending), MAX_INGEST_ITEMS):
+            batch_items, batch_rows = zip(*pending[start:start + MAX_INGEST_ITEMS])
+            batch_items = list(batch_items)
+            if len(batch_items) == 1:
+                send("forget", batch_items[0])
+                delete_checkpoint(batch_rows)
+                continue
+            try:
+                send("forget", {"items": batch_items})
+            except HubError as exc:
+                if exc.status != 422:
+                    raise
+                # One invalid item or an older gateway rejects the batch. Send
+                # singly so succeeded items are still checkpointed.
+                for ref, row in zip(batch_items, batch_rows):
+                    send("forget", ref)
+                    delete_checkpoint([row])
+            else:
+                delete_checkpoint(batch_rows)
 
     def checkpoint(rows):
         nonlocal changes

@@ -1782,3 +1782,101 @@ def test_categories_include_custom_ones(tmp_path, monkeypatch, environ, dotenv, 
     monkeypatch.setitem(pump["load_categories"].__globals__, "ENV_FILE", tmp_path / ".env")
     monkeypatch.setenv("MEMORY_CATEGORIES", environ)
     assert pump["load_categories"]() == ("agent", "emails", "documents", "obsidian", "code", *custom)
+
+
+def test_process_batches_atlas_forgets_after_radar(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["process"].__globals__
+    events = [
+        dict(category="agent", source_id=i, revision=i, historical=True)
+        for i in range(1, 152)
+    ]
+    call_log = []
+    written = []
+
+    def fake_sql(statement):
+        if "hub_pending p" in statement:
+            return list(map(json.dumps, events))
+        if "pg_attribute" in statement:
+            return ["agent|created_at", "agent|lifecycle_status"]
+        if "FROM memory_agent" in statement:
+            # Return empty so every event is treated as deleted and forgotten.
+            return []
+        written.append(statement)
+        return []
+
+    def fake_call(tool, action, **args):
+        assert action == "forget"
+        if tool == "radar" and args.get("id") == "50":
+            raise pump["HubError"]("radar forget failed", status=503)
+        call_log.append((tool, args))
+        return {"ok": True}
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "call", fake_call)
+
+    assert pump["process"](151) == {"processed": 151, "failed": 1}
+
+    radar_indices = [i for i, (tool, _) in enumerate(call_log) if tool == "radar"]
+    atlas_indices = [i for i, (tool, _) in enumerate(call_log) if tool == "atlas"]
+    assert len(radar_indices) == 150
+    assert len(atlas_indices) == 2
+    # Every radar.forget completes before any atlas.forget is issued.
+    assert max(radar_indices) < min(atlas_indices)
+
+    atlas_batches = [call_log[i][1]["items"] for i in atlas_indices]
+    assert [len(batch) for batch in atlas_batches] == [100, 50]
+    forgotten_atlas_ids = {ref["id"] for batch in atlas_batches for ref in batch}
+    # Failed radar.forget (id 50) must never be sent to atlas.forget.
+    assert "50" not in forgotten_atlas_ids
+    assert len(forgotten_atlas_ids) == 150
+    assert "WHERE revision IN (50)" in written[0]
+
+
+def test_process_atlas_forget_chunk_failure_falls_back_per_item(monkeypatch):
+    pump = runpy.run_path(str(Path(__file__).parents[1] / "hub-pump.py"))
+    env = pump["process"].__globals__
+    events = [
+        dict(category="agent", source_id=i, revision=i, historical=True)
+        for i in range(1, 6)
+    ]
+    atlas_calls = []
+    radar_calls = []
+    written = []
+
+    def fake_sql(statement):
+        if "hub_pending p" in statement:
+            return list(map(json.dumps, events))
+        if "pg_attribute" in statement:
+            return ["agent|created_at", "agent|lifecycle_status"]
+        if "FROM memory_agent" in statement:
+            return []
+        written.append(statement)
+        return []
+
+    def fake_call(tool, action, **args):
+        assert action == "forget"
+        if tool == "radar":
+            radar_calls.append(args)
+            return {"ok": True}
+        atlas_calls.append(args)
+        if "items" in args:
+            raise pump["HubError"]("Upstream HTTP 422", status=422)
+        if args.get("id") in ("2", "4"):
+            raise pump["HubError"]("Upstream HTTP 503", status=503)
+        return {"ok": True}
+
+    monkeypatch.setitem(env, "sql", fake_sql)
+    monkeypatch.setitem(env, "call", fake_call)
+
+    assert pump["process"](5) == {"processed": 5, "failed": 2}
+    assert len(radar_calls) == 5
+    # 1 failed batch call + 5 per-item fallback calls.
+    assert len(atlas_calls) == 6
+    assert "items" in atlas_calls[0] and len(atlas_calls[0]["items"]) == 5
+    assert [c["id"] for c in atlas_calls[1:]] == ["1", "2", "3", "4", "5"]
+    assert written == [
+        "DELETE FROM hub_pending WHERE revision IN (1,3,5);\n"
+        "UPDATE hub_pending SET attempts=attempts+1, due=now()+interval '1 minute' * (1 << least(attempts,10)) WHERE revision IN (2,4)"
+    ]
+

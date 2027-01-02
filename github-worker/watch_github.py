@@ -1,6 +1,7 @@
 import base64
 from collections import deque
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
@@ -69,6 +70,9 @@ STATE_FLUSH_MAX_SECONDS = _parse_non_negative_float_env("STATE_FLUSH_MAX_SECONDS
 GITHUB_REPO_CONCURRENCY = _parse_positive_int_env("GITHUB_REPO_CONCURRENCY", 4)
 GITHUB_INDEX_CONCURRENCY = _parse_positive_int_env("GITHUB_INDEX_CONCURRENCY", 4)
 GITHUB_MEMORY_PUSH_CONCURRENCY = _parse_optional_positive_int_env("GITHUB_MEMORY_PUSH_CONCURRENCY")
+GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
+GITHUB_GRAPHQL_BATCH_SIZE = 50
+GITHUB_GRAPHQL_MAX_BATCH_BYTES = 2 * 1024 * 1024
 _shutdown_requested = False
 
 
@@ -695,6 +699,77 @@ def github_api_get(url, token):
     return payload
 
 
+def _is_graphql_rate_limit_error(errors):
+    if not isinstance(errors, list):
+        return False
+    for err in errors:
+        if not isinstance(err, dict):
+            continue
+        err_type = str(err.get("type") or "").strip().upper()
+        extensions = err.get("extensions")
+        ext_code = str(extensions.get("code") or "").strip().upper() if isinstance(extensions, dict) else ""
+        message = str(err.get("message") or "").lower()
+        if err_type == "RATE_LIMITED" or ext_code == "RATE_LIMITED" or "rate limit" in message:
+            return True
+    return False
+
+
+def github_graphql_post(query, variables, token):
+    """Return the GraphQL payload, or None so the caller falls back to REST. Only rate limits raise."""
+    try:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        response = github_session.post(
+            GITHUB_GRAPHQL_URL,
+            headers=headers,
+            json={"query": query, "variables": variables},
+            timeout=30,
+        )
+        status_code = getattr(response, "status_code", 200)
+        response_headers = {
+            str(k).lower(): str(v)
+            for k, v in (getattr(response, "headers", None) or {}).items()
+        }
+        body_text = getattr(response, "text", "") or ""
+        if status_code == 429 or (
+            status_code == 403
+            and (
+                "rate limit" in body_text.lower()
+                or "abuse detection" in body_text.lower()
+                or response_headers.get("x-ratelimit-remaining") == "0"
+                or "retry-after" in response_headers
+            )
+        ):
+            detail = _response_error_detail(response, status_code)
+            logger.warning("GitHub GraphQL rate limit hit: %s", detail)
+            raise GitHubRateLimitError(f"GitHub GraphQL rate limit hit: {detail}")
+        if status_code >= 400:
+            # Large batches can time out (502) deterministically, so never abort the repo here.
+            logger.warning("GitHub GraphQL error: %s", _response_error_detail(response, status_code))
+            return None
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
+        payload = response.json()
+        if isinstance(payload, dict) and _is_graphql_rate_limit_error(payload.get("errors")):
+            first_msg = ""
+            for err in payload.get("errors") or []:
+                if isinstance(err, dict) and err.get("message"):
+                    first_msg = str(err["message"])
+                    break
+            detail = first_msg or "RATE_LIMITED"
+            logger.warning("GitHub GraphQL rate limit hit: %s", detail)
+            raise GitHubRateLimitError(f"GitHub GraphQL rate limit hit: {detail}")
+        return payload
+    except GitHubRateLimitError:
+        raise
+    except Exception as exc:
+        logger.warning("GitHub GraphQL error: %s", exc)
+        return None
+
+
 _ORIGINAL_GITHUB_API_GET = github_api_get
 
 
@@ -867,6 +942,132 @@ def _filter_tree_candidates(tree_items, repo_id, state):
     return candidates
 
 
+def _partition_blob_batches(candidates, size_by_path, max_batch_size, max_batch_bytes):
+    batch_limit = max(1, int(max_batch_size))
+    byte_limit = max(1, int(max_batch_bytes))
+    batches = []
+    current_batch = []
+    current_bytes = 0
+
+    for candidate in candidates:
+        path = candidate[0]
+        raw_size = size_by_path.get(path, 0) if size_by_path else 0
+        estimated_size = raw_size if isinstance(raw_size, int) and raw_size > 0 else 0
+        if current_batch and (
+            len(current_batch) >= batch_limit or (current_bytes + estimated_size) > byte_limit
+        ):
+            batches.append(current_batch)
+            current_batch = []
+            current_bytes = 0
+        current_batch.append(candidate)
+        current_bytes += estimated_size
+
+    if current_batch:
+        batches.append(current_batch)
+    return batches
+
+
+def _build_blob_batch_query(owner, name, batch):
+    var_defs = ["$owner: String!", "$name: String!"]
+    selections = []
+    variables = {"owner": owner, "name": name}
+    sha_to_alias = {}
+
+    for candidate in batch:
+        sha = candidate[1]
+        if sha in sha_to_alias:
+            continue
+        idx = len(sha_to_alias)
+        alias = f"b{idx}"
+        var_name = f"sha{idx}"
+        sha_to_alias[sha] = alias
+        var_defs.append(f"${var_name}: GitObjectID!")
+        variables[var_name] = sha
+        selections.append(
+            f"{alias}: object(oid: ${var_name}) {{ ... on Blob {{ text }} }}"
+        )
+
+    query = (
+        f"query FetchBlobs({', '.join(var_defs)}) {{\n"
+        f"  repository(owner: $owner, name: $name) {{\n"
+        f"    " + "\n    ".join(selections) + "\n"
+        f"  }}\n"
+        f"}}"
+    )
+    return query, variables, sha_to_alias
+
+
+def _extract_graphql_alias_errors(errors, alias_set):
+    failed_aliases = set()
+    if not isinstance(errors, list):
+        return failed_aliases
+    for err in errors:
+        if not isinstance(err, dict):
+            continue
+        err_path = err.get("path")
+        if not isinstance(err_path, list):
+            continue
+        for segment in err_path:
+            if isinstance(segment, str) and segment in alias_set:
+                failed_aliases.add(segment)
+                break
+    return failed_aliases
+
+
+def _git_blob_sha(text):
+    data = text.encode("utf-8", errors="surrogatepass")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def _fetch_blob_batch_graphql(owner, name, batch, token):
+    if not batch:
+        return [], []
+
+    query, variables, sha_to_alias = _build_blob_batch_query(owner, name, batch)
+    payload = github_graphql_post(query, variables, token)
+    if not isinstance(payload, dict):
+        return [], list(batch)
+
+    data = payload.get("data")
+    repo_data = data.get("repository") if isinstance(data, dict) else None
+    if not isinstance(repo_data, dict):
+        return [], list(batch)
+
+    errors = payload.get("errors")
+    alias_set = set(sha_to_alias.values())
+    failed_aliases = _extract_graphql_alias_errors(errors, alias_set)
+
+    fetched = []
+    fallback = []
+    for candidate in batch:
+        path, sha, _file_state_key, _previous_memory_id = candidate
+        alias = sha_to_alias[sha]
+        if alias in failed_aliases:
+            logger.warning(
+                "GraphQL partial error for %s (%s/%s); falling back to REST blob fetch",
+                path,
+                owner,
+                name,
+            )
+            fallback.append(candidate)
+            continue
+
+        blob_obj = repo_data.get(alias)
+        if not isinstance(blob_obj, dict):
+            fallback.append(candidate)
+            continue
+
+        # Blob.text is not always the file: GitHub transcodes non-UTF-8, truncates at
+        # 512000 bytes and returns null for binary. Accept it only if it hashes to the blob.
+        text = blob_obj.get("text")
+        if isinstance(text, str) and _git_blob_sha(text) == sha:
+            fetched.append((candidate, text))
+        else:
+            fallback.append(candidate)
+
+    return fetched, fallback
+
+
 def index_repo_content(
     repo,
     state,
@@ -964,9 +1165,8 @@ def index_repo_content(
             result.error or f"Transient memory backend error while indexing {path}"
         )
 
-    def decode_blob(path, sha, file_data):
-        raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
-        metadata = {
+    def build_metadata(path, sha):
+        return {
             "repo": repo_name,
             "repo_id": repo_id,
             "path": path,
@@ -974,7 +1174,10 @@ def index_repo_content(
             "language": repo.get('language'),
             "type": "source_code",
         }
-        return raw_content, metadata
+
+    def decode_blob(path, sha, file_data):
+        raw_content = base64.b64decode(file_data['content']).decode('utf-8', errors='ignore')
+        return raw_content, build_metadata(path, sha)
 
     try:
         with active_state_lock:
@@ -983,49 +1186,115 @@ def index_repo_content(
             scan_complete = False
             return files_indexed
 
+        size_by_path = {}
+        if isinstance(tree_items, list):
+            for item in tree_items:
+                if isinstance(item, dict) and item.get("type") == "blob" and "path" in item:
+                    raw_size = item.get("size")
+                    if isinstance(raw_size, int) and raw_size > 0:
+                        size_by_path[item["path"]] = raw_size
+
         blob_concurrency = max(1, int(GITHUB_INDEX_CONCURRENCY))
         push_concurrency = _effective_push_concurrency()
+        graphql_batch_size = max(0, int(GITHUB_GRAPHQL_BATCH_SIZE))
+        graphql_max_bytes = max(1, int(GITHUB_GRAPHQL_MAX_BATCH_BYTES))
+        use_graphql = graphql_batch_size > 0 and "/" in repo_name
+        repo_owner, repo_short_name = repo_name.split("/", 1) if use_graphql else (None, None)
 
-        if len(candidates) <= 1 or (blob_concurrency == 1 and push_concurrency == 1):
-            for path, sha, file_state_key, previous_memory_id in candidates:
-                if _stop_requested():
-                    scan_complete = False
-                    break
-
-                try:
-                    file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
-                except TransientWorkerError:
+        def push_candidate_content(path, sha, file_state_key, previous_memory_id, raw_content, metadata):
+            nonlocal scan_complete
+            try:
+                raw_result = push_to_memory(
+                    f"{repo_id}_{sha}",
+                    f"File: {path} ({repo_name})",
+                    raw_content,
+                    MEMORY_CATEGORY,
+                    metadata,
+                    settings["content_limit"],
+                    memory_id=previous_memory_id,
+                    on_before_remember=lambda key=file_state_key: mark_pending_for(key),
+                )
+                transient_err = apply_push_outcome(path, sha, file_state_key, raw_result)
+                if transient_err is not None:
                     if stop_event is not None:
                         stop_event.set()
-                    raise
+                    raise transient_err
+            except TransientWorkerError:
+                if stop_event is not None:
+                    stop_event.set()
+                raise
+            except Exception as exc:
+                scan_complete = False
+                logger.error("Error decoding/pushing %s: %s", path, exc)
 
-                if file_data and 'content' in file_data:
+        def fetch_and_push_rest(path, sha, file_state_key, previous_memory_id):
+            nonlocal scan_complete
+            try:
+                file_data = github_api_get(f"https://api.github.com/repos/{repo_name}/git/blobs/{sha}", token)
+            except TransientWorkerError:
+                if stop_event is not None:
+                    stop_event.set()
+                raise
+
+            if file_data and 'content' in file_data:
+                try:
+                    raw_content, metadata = decode_blob(path, sha, file_data)
+                except Exception as exc:
+                    scan_complete = False
+                    logger.error("Error decoding/pushing %s: %s", path, exc)
+                    return
+                push_candidate_content(path, sha, file_state_key, previous_memory_id, raw_content, metadata)
+            else:
+                scan_complete = False
+
+        if len(candidates) <= 1 or (blob_concurrency == 1 and push_concurrency == 1):
+            if use_graphql:
+                batches = _partition_blob_batches(
+                    candidates, size_by_path, graphql_batch_size, graphql_max_bytes
+                )
+                for batch in batches:
+                    if _stop_requested():
+                        scan_complete = False
+                        break
                     try:
-                        raw_content, metadata = decode_blob(path, sha, file_data)
-                        raw_result = push_to_memory(
-                            f"{repo_id}_{sha}",
-                            f"File: {path} ({repo_name})",
-                            raw_content,
-                            MEMORY_CATEGORY,
-                            metadata,
-                            settings["content_limit"],
-                            memory_id=previous_memory_id,
-                            on_before_remember=lambda key=file_state_key: mark_pending_for(key),
+                        fetched, fallback = _fetch_blob_batch_graphql(
+                            repo_owner, repo_short_name, batch, token
                         )
-                        transient_err = apply_push_outcome(path, sha, file_state_key, raw_result)
-                        if transient_err is not None:
-                            if stop_event is not None:
-                                stop_event.set()
-                            raise transient_err
                     except TransientWorkerError:
                         if stop_event is not None:
                             stop_event.set()
                         raise
-                    except Exception as exc:
+
+                    for candidate, raw_content in fetched:
+                        if _stop_requested():
+                            scan_complete = False
+                            break
+                        path, sha, file_state_key, previous_memory_id = candidate
+                        push_candidate_content(
+                            path,
+                            sha,
+                            file_state_key,
+                            previous_memory_id,
+                            raw_content,
+                            build_metadata(path, sha),
+                        )
+
+                    if _stop_requested():
                         scan_complete = False
-                        logger.error("Error decoding/pushing %s: %s", path, exc)
-                else:
-                    scan_complete = False
+                        break
+
+                    for candidate in fallback:
+                        if _stop_requested():
+                            scan_complete = False
+                            break
+                        path, sha, file_state_key, previous_memory_id = candidate
+                        fetch_and_push_rest(path, sha, file_state_key, previous_memory_id)
+            else:
+                for path, sha, file_state_key, previous_memory_id in candidates:
+                    if _stop_requested():
+                        scan_complete = False
+                        break
+                    fetch_and_push_rest(path, sha, file_state_key, previous_memory_id)
         else:
             def fetch_blob_task(candidate):
                 path, sha, _file_state_key, _previous_memory_id = candidate
@@ -1045,6 +1314,24 @@ def index_repo_content(
                 except Exception as exc:
                     logger.error("Error decoding/pushing %s: %s", path, exc)
                     return (None, None)
+
+            def fetch_batch_task(batch):
+                if stop_fetching.is_set() or _stop_requested():
+                    return (_TASK_CANCELLED, None)
+                try:
+                    fetched, fallback = _fetch_blob_batch_graphql(
+                        repo_owner, repo_short_name, batch, token
+                    )
+                except TransientWorkerError:
+                    stop_fetching.set()
+                    if stop_event is not None:
+                        stop_event.set()
+                    raise
+                ready_items = [
+                    (candidate, raw_content, build_metadata(candidate[0], candidate[1]))
+                    for candidate, raw_content in fetched
+                ]
+                return (ready_items, fallback)
 
             def push_memory_task(candidate, raw_content, metadata):
                 path, sha, file_state_key, previous_memory_id = candidate
@@ -1068,13 +1355,29 @@ def index_repo_content(
                         stop_event.set()
                 return raw_result
 
-            candidate_iter = iter(candidates)
+            if use_graphql:
+                batch_iter = iter(
+                    _partition_blob_batches(
+                        candidates, size_by_path, graphql_batch_size, graphql_max_bytes
+                    )
+                )
+                candidate_iter = None
+                max_pipeline_items = max(
+                    blob_concurrency + push_concurrency,
+                    graphql_batch_size * blob_concurrency,
+                )
+            else:
+                batch_iter = None
+                candidate_iter = iter(candidates)
+                max_pipeline_items = blob_concurrency + push_concurrency
+
             exhausted = False
+            batch_futures = {}
             blob_futures = {}
             push_futures = {}
             ready_to_push = deque()
+            fallback_candidates = deque()
             first_transient_error = None
-            max_pipeline_items = blob_concurrency + push_concurrency
 
             with (
                 concurrent.futures.ThreadPoolExecutor(max_workers=blob_concurrency) as blob_pool,
@@ -1100,21 +1403,41 @@ def index_repo_content(
                         push_futures[fut] = candidate
 
                     while (
-                        not exhausted
+                        fallback_candidates
                         and not stop_fetching.is_set()
                         and not _stop_requested()
-                        and len(blob_futures) < blob_concurrency
+                        and (len(blob_futures) + len(batch_futures)) < blob_concurrency
                         and (len(blob_futures) + len(ready_to_push) + len(push_futures)) < max_pipeline_items
                     ):
-                        try:
-                            candidate = next(candidate_iter)
-                        except StopIteration:
-                            exhausted = True
-                            break
+                        candidate = fallback_candidates.popleft()
                         fut = blob_pool.submit(fetch_blob_task, candidate)
                         blob_futures[fut] = candidate
 
-                    active_futures = set(blob_futures) | set(push_futures)
+                    while (
+                        not exhausted
+                        and not stop_fetching.is_set()
+                        and not _stop_requested()
+                        and (len(blob_futures) + len(batch_futures)) < blob_concurrency
+                        and (len(blob_futures) + len(ready_to_push) + len(push_futures)) < max_pipeline_items
+                    ):
+                        if use_graphql:
+                            try:
+                                batch = next(batch_iter)
+                            except StopIteration:
+                                exhausted = True
+                                break
+                            fut = blob_pool.submit(fetch_batch_task, batch)
+                            batch_futures[fut] = batch
+                        else:
+                            try:
+                                candidate = next(candidate_iter)
+                            except StopIteration:
+                                exhausted = True
+                                break
+                            fut = blob_pool.submit(fetch_blob_task, candidate)
+                            blob_futures[fut] = candidate
+
+                    active_futures = set(batch_futures) | set(blob_futures) | set(push_futures)
                     if not active_futures:
                         break
 
@@ -1124,7 +1447,40 @@ def index_repo_content(
                     )
 
                     for fut in done:
-                        if fut in blob_futures:
+                        if fut in batch_futures:
+                            batch_futures.pop(fut)
+                            try:
+                                ready_items, fallback = fut.result()
+                            except TransientWorkerError as exc:
+                                stop_fetching.set()
+                                if stop_event is not None:
+                                    stop_event.set()
+                                scan_complete = False
+                                if first_transient_error is None:
+                                    first_transient_error = exc
+                                continue
+                            except Exception as exc:
+                                scan_complete = False
+                                logger.error("Error fetching GraphQL blob batch for %s: %s", repo_name, exc)
+                                continue
+
+                            if ready_items is _TASK_CANCELLED:
+                                scan_complete = False
+                                continue
+
+                            if stop_pushing.is_set() or _shutdown_requested:
+                                if ready_items or fallback:
+                                    scan_complete = False
+                                continue
+
+                            if ready_items:
+                                ready_to_push.extend(ready_items)
+                            if fallback:
+                                if stop_fetching.is_set() or _stop_requested():
+                                    scan_complete = False
+                                else:
+                                    fallback_candidates.extend(fallback)
+                        elif fut in blob_futures:
                             candidate = blob_futures.pop(fut)
                             path = candidate[0]
                             try:
@@ -1183,7 +1539,14 @@ def index_repo_content(
                                 if first_transient_error is None:
                                     first_transient_error = transient_err
 
-            if stop_fetching.is_set() or stop_pushing.is_set() or _stop_requested() or ready_to_push or not exhausted:
+            if (
+                stop_fetching.is_set()
+                or stop_pushing.is_set()
+                or _stop_requested()
+                or ready_to_push
+                or fallback_candidates
+                or not exhausted
+            ):
                 scan_complete = False
             if first_transient_error is not None:
                 raise first_transient_error

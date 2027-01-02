@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { error as kitError } from '@sveltejs/kit';
 import { createServer, type ViteDevServer } from 'vite';
 
 type LayoutLoadFn = (event: {
@@ -818,5 +819,182 @@ describe('memory reader route +layout.server.ts and +page.server.ts load', () =>
 		assert.match(String(warnResult.message), /agent\/99/);
 		assert.match(String(warnResult.message), /agent\/104/);
 		assert.match(String(warnResult.message), /more may exist/);
+	});
+
+	it('starts /thread and /related before parent() settles on SSR (!isDataRequest)', async () => {
+		const requested: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			requested.push(urlStr);
+			if (urlStr.includes('/thread')) {
+				return json({
+					total: 1,
+					partial: false,
+					messages: [{ id: 'e2', document: 'Reply', metadata: { subject: 'Re: Overlap' } }]
+				});
+			}
+			if (urlStr.includes('/related')) {
+				return json({ related_to: [], referenced_by: [], truncated: false });
+			}
+			return json({ detail: `Unexpected endpoint: ${urlStr}` }, 404);
+		}) as typeof fetch;
+
+		let resolveParent!: (value: Record<string, unknown>) => void;
+		let parentCalls = 0;
+		const parentDeferred = new Promise<Record<string, unknown>>((resolve) => {
+			resolveParent = resolve;
+		});
+
+		let settled = false;
+		const pagePromise = pageLoad({
+			params: { category: 'emails', id: 'e-overlap' },
+			url: new URL('http://localhost/memories/emails/e-overlap'),
+			isDataRequest: false,
+			parent: () => {
+				parentCalls += 1;
+				return parentDeferred;
+			}
+		}).then((result) => {
+			settled = true;
+			return result;
+		});
+
+		// Yield microtasks so loadMemoryReaderControls can initiate fetches while parent() is still pending.
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		assert.equal(settled, false, 'pageLoad must still wait for parent() before resolving SSR shell');
+		assert.deepEqual(
+			requested.sort(),
+			[
+				'http://gateway.test/v1/memories/emails/e-overlap/related',
+				'http://gateway.test/v1/memories/emails/e-overlap/thread?limit=10&offset=0'
+			],
+			'/thread and /related must start while parent() is still pending'
+		);
+
+		resolveParent({
+			memory: {
+				category: 'emails',
+				id: 'e-overlap',
+				document: 'Primary body',
+				metadata: { subject: 'Overlap' }
+			}
+		});
+
+		const data = await pagePromise;
+		assert.equal(parentCalls, 1);
+		const threadResult = await (data.threadStream as Promise<{
+			thread: { total: number } | null;
+			threadUnavailable: boolean;
+		}>);
+		const relatedResult = await (data.relatedStream as Promise<{
+			related: { relatedTo: unknown[] } | null;
+			relatedUnavailable: boolean;
+		}>);
+		assert.equal(threadResult.threadUnavailable, false);
+		assert.equal(threadResult.thread?.total, 1);
+		assert.equal(relatedResult.relatedUnavailable, false);
+	});
+
+	it('aborts in-flight /thread and /related fetches and avoids unhandled rejections when parent() rejects with 404 or 502', async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on('unhandledRejection', onUnhandled);
+
+		try {
+			const runFailureCase = async (rejectParent: () => Promise<Record<string, unknown>>, expectedStatus: number) => {
+				const signals = new Map<string, AbortSignal>();
+				globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+					const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+					const signal = init?.signal;
+					assert.ok(signal, `Expected AbortSignal for ${urlStr}`);
+					signals.set(urlStr, signal);
+					return new Promise<Response>((_resolve, reject) => {
+						const onAbort = () => {
+							reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+						};
+						if (signal.aborted) {
+							onAbort();
+							return;
+						}
+						signal.addEventListener('abort', onAbort, { once: true });
+					});
+				}) as typeof fetch;
+
+				await assert.rejects(
+					pageLoad({
+						params: { category: 'emails', id: 'e-missing' },
+						url: new URL('http://localhost/memories/emails/e-missing'),
+						isDataRequest: false,
+						parent: rejectParent
+					}),
+					(cause: unknown) => (cause as { status?: number }).status === expectedStatus
+				);
+
+				const threadSignal = signals.get('http://gateway.test/v1/memories/emails/e-missing/thread?limit=10&offset=0');
+				const relatedSignal = signals.get('http://gateway.test/v1/memories/emails/e-missing/related');
+				assert.ok(threadSignal, 'Expected /thread fetch to have started');
+				assert.ok(relatedSignal, 'Expected /related fetch to have started');
+				assert.equal(threadSignal.aborted, true, '/thread signal must be aborted on parent failure');
+				assert.equal(relatedSignal.aborted, true, '/related signal must be aborted on parent failure');
+			};
+
+			await runFailureCase(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				kitError(404, 'Memory not found');
+			}, 404);
+
+			await runFailureCase(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				throw new Error('upstream gateway connection reset');
+			}, 502);
+
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.deepEqual(unhandled, []);
+		} finally {
+			process.off('unhandledRejection', onUnhandled);
+		}
+	});
+
+	it('enforces timeoutMs in gateway() even when a non-aborted caller AbortSignal is passed', async () => {
+		const { gateway } = (await vite.ssrLoadModule('/src/lib/server/gateway.ts')) as {
+			gateway: <T>(path: string, options?: RequestInit & { timeoutMs?: number }) => Promise<T>;
+		};
+
+		let observedSignal: AbortSignal | null | undefined;
+		globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+			observedSignal = init?.signal;
+			return new Promise<Response>((_resolve, reject) => {
+				const signal = init?.signal;
+				const onAbort = () => reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+				if (signal?.aborted) {
+					onAbort();
+					return;
+				}
+				signal?.addEventListener('abort', onAbort, { once: true });
+			});
+		}) as typeof fetch;
+
+		const callerController = new AbortController();
+		await assert.rejects(
+			gateway('/v1/memories/agent/42', {
+				signal: callerController.signal,
+				timeoutMs: 25
+			}),
+			(cause: unknown) => (cause as { name?: string })?.name === 'TimeoutError'
+		);
+		assert.equal(callerController.signal.aborted, false, 'caller signal itself remains non-aborted');
+		assert.equal(observedSignal?.aborted, true, 'composed fetch signal must abort on timeout');
+
+		// Also verify caller abort cancels immediately even with a long timeoutMs.
+		const cancelController = new AbortController();
+		const pending = gateway('/v1/memories/agent/42', {
+			signal: cancelController.signal,
+			timeoutMs: 15_000
+		});
+		cancelController.abort(new DOMException('Caller cancelled', 'AbortError'));
+		await assert.rejects(pending, (cause: unknown) => (cause as { name?: string })?.name === 'AbortError');
 	});
 });

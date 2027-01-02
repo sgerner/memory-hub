@@ -16,16 +16,18 @@ import { loadMemoryReaderControls } from '$lib/server/memory-reader';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ params, url, request, parent, isDataRequest }) => {
-	const get = async <T>(path: string): Promise<T> => gateway<T>(path);
+	const get = async <T>(path: string, options?: { signal?: AbortSignal }): Promise<T> =>
+		gateway<T>(path, options);
+	const controller = isDataRequest ? undefined : new AbortController();
+	let parentPromise: ReturnType<typeof parent> | null = null;
+	const getParent = () => (parentPromise ??= parent());
 	try {
 		const method = request?.method ?? 'GET';
 		const isRead = method === 'GET' || method === 'HEAD';
-		// On full HTML SSR (!isDataRequest), await parent() before starting streamed
-		// control promises so a layout 404/502 propagates its HTTP status instead of
-		// flushing a 200 streaming response. On client-side __data.json navigations,
-		// resolve parent() lazily only when ?compare=previous needs the loaded memory
-		// so query-only navigations never re-run +layout.server.ts.
-		const parentMemory = isDataRequest ? async () => (await parent()).memory : (await parent()).memory;
+		// Start streamed control fetches immediately so SSR overlaps /thread and
+		// /related with +layout.server.ts's primary document fetch. Resolve parent()
+		// lazily via getParent so client-side __data.json navigations never re-run
+		// +layout.server.ts unless ?compare=previous needs the loaded memory.
 		// Form posts cannot stream, so skip the optional related lookup rather than wait for it.
 		const controls = await loadMemoryReaderControls(
 			get,
@@ -34,15 +36,23 @@ export const load: PageServerLoad = async ({ params, url, request, parent, isDat
 			url.searchParams,
 			{
 				related: isRead,
-				memory: parentMemory
+				memory: async () => (await getParent()).memory,
+				signal: controller?.signal
 			}
 		);
+		// On full HTML SSR (!isDataRequest), await parent() before returning streamed
+		// control promises so a layout 404/502 propagates its HTTP status instead of
+		// flushing a 200 streaming response, and abort in-flight control fetches on failure.
+		if (!isDataRequest) {
+			await getParent();
+		}
 		if (isRead) {
 			return controls;
 		}
 		const threadStream = await controls.threadStream;
 		return { ...controls, threadStream };
 	} catch (cause) {
+		controller?.abort();
 		// Gateway errors (e.g. 404 for an unknown memory) keep their status.
 		if (isHttpError(cause)) throw cause;
 		throw error(502, 'This memory is temporarily unavailable. Please try again in a moment.');

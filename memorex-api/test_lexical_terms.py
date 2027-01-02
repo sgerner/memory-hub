@@ -920,6 +920,43 @@ class SearchPipelineTests(unittest.TestCase):
         self.assertTrue(plan.run_lexical)
         self.assertIsNotNone(plan.lexical_query)
 
+    def test_iter_lexical_tokens_matches_char_loop_reference(self):
+        def reference_iter_lexical_tokens(text: str) -> list[str]:
+            tokens: list[str] = []
+            start = None
+            for idx, ch in enumerate(text):
+                if ch.isalnum():
+                    if start is None:
+                        start = idx
+                elif start is not None:
+                    tokens.append(text[start:idx])
+                    start = None
+            if start is not None:
+                tokens.append(text[start:])
+            return tokens
+
+        samples = [
+            "",
+            "   \t\n  ",
+            "___",
+            "hello world 123",
+            "snake_case_identifier __dunder__ foo_bar_42",
+            "a.b/c-d:e;f,g!h?i(j)[k]{l}<m>n@o#p$q%r^s&t*u+v=w~x`y|z",
+            "Café naïve résumé Straße",
+            "cafe\u0301 re\u0301sume\u0301",
+            "東京 データベース_検索 ２０２６",
+            "Привет, мир! аутентификация_v2",
+            "مرحبا بالعالم ١٢٣",
+            "emoji🚀test🔥_123—dash…ellipsis",
+            "REFLECTION_WORKER_PLAYBOOK v2.1 (2026-12-21)",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertEqual(
+                    list(main._iter_lexical_tokens(sample)),
+                    reference_iter_lexical_tokens(sample),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

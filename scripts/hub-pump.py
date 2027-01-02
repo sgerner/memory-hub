@@ -861,24 +861,57 @@ def process(limit):
             radar_item = item
         pending_ingests.append((idx, source, radar_item))
 
-    def _run_forget(entry):
+    def _run_radar_forget(entry):
         idx, ref = entry
         try:
-            for tool in ("radar", "atlas"):
-                call(tool, "forget", **ref)
+            call("radar", "forget", **ref)
         except delivery_errors:
-            return idx, "failed"
-        return idx, "succeeded"
+            return idx, ref, False
+        return idx, ref, True
 
+    pending_atlas_forgets = []
     if pending_forgets:
         if len(pending_forgets) == 1:
-            idx, status = _run_forget(pending_forgets[0])
-            outcomes[idx] = status
+            idx, ref, ok = _run_radar_forget(pending_forgets[0])
+            if ok:
+                pending_atlas_forgets.append((idx, ref))
+            else:
+                outcomes[idx] = "failed"
         else:
             workers = min(MAX_WORKERS, len(pending_forgets))
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                for idx, status in pool.map(_run_forget, pending_forgets):
-                    outcomes[idx] = status
+                for idx, ref, ok in pool.map(_run_radar_forget, pending_forgets):
+                    if ok:
+                        pending_atlas_forgets.append((idx, ref))
+                    else:
+                        outcomes[idx] = "failed"
+
+    if pending_atlas_forgets:
+        # Refs are tiny, so the item cap alone keeps a batch under the byte limit.
+        for start in range(0, len(pending_atlas_forgets), MAX_ATLAS_INGEST_ITEMS):
+            chunk = pending_atlas_forgets[start:start + MAX_ATLAS_INGEST_ITEMS]
+            if len(chunk) == 1:
+                idx, ref = chunk[0]
+                try:
+                    call("atlas", "forget", **ref)
+                except delivery_errors:
+                    outcomes[idx] = "failed"
+                else:
+                    outcomes[idx] = "succeeded"
+                continue
+            try:
+                call("atlas", "forget", items=[ref for _, ref in chunk])
+            except delivery_errors:
+                for idx, ref in chunk:
+                    try:
+                        call("atlas", "forget", **ref)
+                    except delivery_errors:
+                        outcomes[idx] = "failed"
+                    else:
+                        outcomes[idx] = "succeeded"
+            else:
+                for idx, _ref in chunk:
+                    outcomes[idx] = "succeeded"
 
     def _record_ingest_ok(idx, radar_item):
         if radar_item is not None:
