@@ -61,7 +61,8 @@ class GitHubWorkerTests(unittest.TestCase):
         for tree, content in [({"truncated": True, "tree": []}, None),
                               ({"tree": [blob]}, None), ({"tree": [blob]}, {"content": "YQ=="})]:
             state = {}
-            with patch.object(worker, "github_api_get", side_effect=[tree, content]), \
+            with patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0), \
+                 patch.object(worker, "github_api_get", side_effect=[tree, content]), \
                  patch.object(worker, "push_to_memory", return_value=None), patch.object(worker, "save_state"):
                 worker.index_repo_content(self._sample_repo(), state, {"content_limit": 1000}, "test")
             self.assertNotIn("repo_meta_101", state)
@@ -135,6 +136,7 @@ class GitHubWorkerTests(unittest.TestCase):
                 patch.object(worker, "STATE_FLUSH_INTERVAL", 1),
                 patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 1),
                 patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", None),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker, "github_api_get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
             ):
@@ -278,6 +280,7 @@ class GitHubWorkerTests(unittest.TestCase):
 
             with (
                 patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker, "github_api_get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
             ):
@@ -641,6 +644,7 @@ class GitHubWorkerTests(unittest.TestCase):
             with (
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker.github_session, "get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post_timeout),
                 patch.object(worker.memory_session, "get", side_effect=fake_memory_get),
@@ -673,6 +677,7 @@ class GitHubWorkerTests(unittest.TestCase):
             with (
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker.github_session, "get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post_cycle2),
                 patch.object(worker.memory_session, "get", side_effect=fake_memory_get),
@@ -711,6 +716,7 @@ class GitHubWorkerTests(unittest.TestCase):
             with (
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker.github_session, "get", side_effect=fake_github_get_v2),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post_cycle2),
                 patch.object(worker.memory_session, "get", side_effect=fake_memory_get),
@@ -764,6 +770,7 @@ class GitHubWorkerTests(unittest.TestCase):
             with (
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker.github_session, "get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
             ):
@@ -829,6 +836,7 @@ class GitHubWorkerTests(unittest.TestCase):
                         patch.object(worker, "STATUS_PATH", str(status_path)),
                         patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 1),
                         patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", None),
+                        patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                         patch.object(worker.github_session, "get", side_effect=fake_github_get),
                         patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
                         patch.object(worker.time, "sleep") as sleep_mock,
@@ -893,6 +901,7 @@ class GitHubWorkerTests(unittest.TestCase):
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATE_FLUSH_INTERVAL", 50),
                 patch.object(worker, "STATE_FLUSH_MAX_SECONDS", 60.0),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker, "github_api_get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
                 patch.object(worker.os, "replace", side_effect=spy_replace),
@@ -1139,6 +1148,7 @@ class GitHubWorkerTests(unittest.TestCase):
             with (
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker.github_session, "get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
             ):
@@ -1250,6 +1260,7 @@ class GitHubWorkerTests(unittest.TestCase):
                     patch.object(worker, "STATE_PATH", str(state_path)),
                     patch.object(worker, "GITHUB_INDEX_CONCURRENCY", blob_cap),
                     patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", push_cap),
+                    patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                     patch.object(worker.github_session, "get", side_effect=fake_github_get),
                     patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
                 ):
@@ -1335,6 +1346,7 @@ class GitHubWorkerTests(unittest.TestCase):
                         patch.object(worker, "STATUS_PATH", str(status_path)),
                         patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 4),
                         patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", 4),
+                        patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                         patch.object(worker.github_session, "get", side_effect=fake_github_get),
                         patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
                         patch.object(worker.time, "sleep") as sleep_mock,
@@ -1424,6 +1436,7 @@ class GitHubWorkerTests(unittest.TestCase):
                 patch.object(worker, "STATUS_PATH", str(status_path)),
                 patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 4),
                 patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", 1),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker.github_session, "get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
                 patch.object(worker.time, "sleep") as sleep_mock,
@@ -1502,6 +1515,7 @@ class GitHubWorkerTests(unittest.TestCase):
                 patch.object(worker, "STATE_PATH", str(state_path)),
                 patch.object(worker, "STATUS_PATH", str(status_path)),
                 patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 4),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker.github_session, "get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
             ):
@@ -1562,6 +1576,7 @@ class GitHubWorkerTests(unittest.TestCase):
                     patch.object(worker, "STATE_PATH", str(state_path)),
                     patch.object(worker, "STATE_FLUSH_INTERVAL", 5),
                     patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 4),
+                    patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                     patch.object(worker.github_session, "get", side_effect=fake_github_get),
                     patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
                 ):
@@ -3081,6 +3096,7 @@ class GitHubWorkerTests(unittest.TestCase):
                 patch.object(worker, "GITHUB_REPO_CONCURRENCY", 4),
                 patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 2),
                 patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", 2),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 0),
                 patch.object(worker.github_session, "get", side_effect=fake_github_get),
                 patch.object(worker.memory_session, "post", side_effect=fake_memory_post),
             ):
@@ -3355,6 +3371,402 @@ class GitHubWorkerTests(unittest.TestCase):
             serial_elapsed * 0.55,
             f"Expected 4 workers ({concurrent_elapsed:.3f}s) to be significantly faster than serial ({serial_elapsed:.3f}s)",
         )
+
+    def _make_graphql_blob_responder(self, blobs_by_sha, *, errors_for_sha=None, binary_shas=None, null_text_shas=None, on_post=None):
+        errors_for_sha = errors_for_sha or {}
+        binary_shas = set(binary_shas or ())
+        null_text_shas = set(null_text_shas or ())
+
+        def fake_graphql_post(url, headers=None, json=None, timeout=30):
+            self.assertEqual(url, worker.GITHUB_GRAPHQL_URL)
+            self.assertTrue((headers or {}).get("Authorization", "").startswith("Bearer "))
+            body = dict(json or {})
+            if on_post is not None:
+                on_post(url, headers, body)
+            variables = body.get("variables") or {}
+            repo_data = {}
+            errors = []
+            for var_name, sha in variables.items():
+                if not var_name.startswith("sha"):
+                    continue
+                idx = var_name[3:]
+                alias = f"b{idx}"
+                if sha in errors_for_sha:
+                    repo_data[alias] = None
+                    errors.append({"path": ["repository", alias], "message": errors_for_sha[sha]})
+                elif sha in binary_shas:
+                    repo_data[alias] = {"text": None, "isBinary": True, "byteSize": 4096}
+                elif sha in null_text_shas:
+                    repo_data[alias] = {"text": None, "isBinary": False, "byteSize": 2000000}
+                else:
+                    text = blobs_by_sha[sha]
+                    repo_data[alias] = {
+                        "text": text,
+                        "isBinary": False,
+                        "byteSize": len(text.encode("utf-8")),
+                    }
+            payload = {"data": {"repository": repo_data}}
+            if errors:
+                payload["errors"] = errors
+            return _FakeResponse(200, payload)
+
+        return fake_graphql_post
+
+    def test_graphql_batch_query_uses_variables_and_aliases(self):
+        candidates = [
+            ("src/a.py", "sha-aaa-111", "file_101_src/a.py", None),
+            ("src/b.py", "sha-bbb-222", "file_101_src/b.py", None),
+            ("src/dup.py", "sha-aaa-111", "file_101_src/dup.py", None),
+        ]
+        owner = 'octo"inject'
+        name = 'demo}inject'
+        query, variables, sha_to_alias = worker._build_blob_batch_query(owner, name, candidates)
+
+        # Untrusted values must only live in variables, never interpolated into query text.
+        self.assertNotIn(owner, query)
+        self.assertNotIn(name, query)
+        self.assertNotIn("sha-aaa-111", query)
+        self.assertNotIn("sha-bbb-222", query)
+        self.assertIn("$owner: String!", query)
+        self.assertIn("$name: String!", query)
+        self.assertIn("object(oid: $sha0)", query)
+        self.assertIn("object(oid: $sha1)", query)
+        self.assertIn("... on Blob { text isBinary byteSize }", query)
+
+        # Duplicate SHA is deduplicated into a single alias.
+        self.assertEqual(sha_to_alias, {"sha-aaa-111": "b0", "sha-bbb-222": "b1"})
+        self.assertEqual(
+            variables,
+            {
+                "owner": owner,
+                "name": name,
+                "sha0": "sha-aaa-111",
+                "sha1": "sha-bbb-222",
+            },
+        )
+
+    def test_graphql_batching_across_multiple_chunks_and_byte_size_splitting(self):
+        # Verify count-based splitting and byte-size splitting.
+        candidates = [
+            (f"src/f_{i}.py", f"sha-{i}", f"file_101_src/f_{i}.py", None)
+            for i in range(5)
+        ]
+        size_by_path = {
+            "src/f_0.py": 600,
+            "src/f_1.py": 600,
+            "src/f_2.py": 300,
+            "src/f_3.py": 300,
+            "src/f_4.py": 1500,  # exceeds byte limit -> singleton batch
+        }
+        batches = worker._partition_blob_batches(candidates, size_by_path, max_batch_size=50, max_batch_bytes=1000)
+        self.assertEqual([[c[0] for c in b] for b in batches], [
+            ["src/f_0.py"],
+            ["src/f_1.py", "src/f_2.py"],
+            ["src/f_3.py"],
+            ["src/f_4.py"],
+        ])
+
+        # Verify end-to-end index_repo_content splits across multiple GraphQL requests.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            tree_items = [
+                {"type": "blob", "path": f"src/f_{i}.py", "sha": f"sha-{i}", "size": size_by_path[f"src/f_{i}.py"]}
+                for i in range(5)
+            ]
+            blobs_by_sha = {f"sha-{i}": f"print({i})" for i in range(5)}
+            graphql_calls = []
+
+            def fake_get(url, headers=None, timeout=20):
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree_items})
+                raise AssertionError(f"Unexpected REST GET: {url}")
+
+            fake_post = self._make_graphql_blob_responder(
+                blobs_by_sha,
+                on_post=lambda _url, _headers, body: graphql_calls.append(body),
+            )
+
+            def fake_mem_post(url, json=None, timeout=35):
+                return _FakeResponse(201, {"memory": {"id": f"mem-{json['metadata']['path']}"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 50),
+                patch.object(worker, "GITHUB_GRAPHQL_MAX_BATCH_BYTES", 1000),
+                patch.object(worker.github_session, "get", side_effect=fake_get),
+                patch.object(worker.github_session, "post", side_effect=fake_post),
+                patch.object(worker.memory_session, "post", side_effect=fake_mem_post),
+            ):
+                indexed = worker.index_repo_content(repo, state, {"content_limit": 100000}, "tok")
+
+            self.assertEqual(indexed, 5)
+            self.assertEqual(len(graphql_calls), 4)
+            self.assertEqual(state["repo_meta_101"], repo["pushed_at"])
+
+    def test_graphql_partial_error_and_null_text_fallback_to_rest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            tree_items = [
+                {"type": "blob", "path": "src/ok.py", "sha": "sha-ok", "size": 50},
+                {"type": "blob", "path": "src/partial_err.py", "sha": "sha-err", "size": 50},
+                {"type": "blob", "path": "src/too_large.py", "sha": "sha-null", "size": 50},
+            ]
+            blobs_by_sha = {"sha-ok": "print('from graphql')"}
+            rest_blob_shas = []
+            pushed_contents = {}
+
+            def fake_get(url, headers=None, timeout=20):
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree_items})
+                if "/git/blobs/" in url:
+                    sha = url.rsplit("/", 1)[-1]
+                    rest_blob_shas.append(sha)
+                    encoded = base64.b64encode(f"rest-{sha}".encode("utf-8")).decode("ascii")
+                    return _FakeResponse(200, {"content": encoded})
+                raise AssertionError(f"Unexpected GET: {url}")
+
+            fake_post = self._make_graphql_blob_responder(
+                blobs_by_sha,
+                errors_for_sha={"sha-err": "Something went wrong on this object"},
+                null_text_shas={"sha-null"},
+            )
+
+            def fake_mem_post(url, json=None, timeout=35):
+                pushed_contents[json["metadata"]["path"]] = json["content"]
+                return _FakeResponse(201, {"memory": {"id": f"mem-{json['metadata']['path']}"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 50),
+                patch.object(worker.github_session, "get", side_effect=fake_get),
+                patch.object(worker.github_session, "post", side_effect=fake_post),
+                patch.object(worker.memory_session, "post", side_effect=fake_mem_post),
+            ):
+                indexed = worker.index_repo_content(repo, state, {"content_limit": 100000}, "tok")
+
+            self.assertEqual(indexed, 3)
+            self.assertEqual(set(rest_blob_shas), {"sha-err", "sha-null"})
+            self.assertIn("print('from graphql')", pushed_contents["src/ok.py"])
+            self.assertIn("rest-sha-err", pushed_contents["src/partial_err.py"])
+            self.assertIn("rest-sha-null", pushed_contents["src/too_large.py"])
+            self.assertEqual(state["repo_meta_101"], repo["pushed_at"])
+
+        # If REST fallback also fails (404/None), scan_complete must stay False.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            tree_items = [
+                {"type": "blob", "path": "src/ok.py", "sha": "sha-ok", "size": 50},
+                {"type": "blob", "path": "src/missing.py", "sha": "sha-missing", "size": 50},
+            ]
+
+            def fake_get_404(url, headers=None, timeout=20):
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree_items})
+                if "/git/blobs/sha-missing" in url:
+                    return _FakeResponse(404, {"message": "Not Found"})
+                raise AssertionError(f"Unexpected GET: {url}")
+
+            fake_post = self._make_graphql_blob_responder(
+                {"sha-ok": "ok"},
+                errors_for_sha={"sha-missing": "Could not resolve object"},
+            )
+
+            def fake_mem_post(url, json=None, timeout=35):
+                return _FakeResponse(201, {"memory": {"id": "mem-ok"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 50),
+                patch.object(worker.github_session, "get", side_effect=fake_get_404),
+                patch.object(worker.github_session, "post", side_effect=fake_post),
+                patch.object(worker.memory_session, "post", side_effect=fake_mem_post),
+            ):
+                indexed = worker.index_repo_content(repo, state, {"content_limit": 100000}, "tok")
+
+            self.assertEqual(indexed, 1)
+            self.assertNotIn("repo_meta_101", state)
+
+    def test_graphql_binary_blob_is_skipped_without_failing_scan(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            tree_items = [
+                {"type": "blob", "path": "src/good.py", "sha": "sha-good", "size": 40},
+                {"type": "blob", "path": "src/binary_blob.json", "sha": "sha-bin", "size": 4096},
+            ]
+            rest_blob_calls = []
+
+            def fake_get(url, headers=None, timeout=20):
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree_items})
+                if "/git/blobs/" in url:
+                    rest_blob_calls.append(url)
+                    return _FakeResponse(200, {"content": ""})
+                raise AssertionError(f"Unexpected GET: {url}")
+
+            fake_post = self._make_graphql_blob_responder(
+                {"sha-good": "x = 42"},
+                binary_shas={"sha-bin"},
+            )
+
+            def fake_mem_post(url, json=None, timeout=35):
+                return _FakeResponse(201, {"memory": {"id": f"mem-{json['metadata']['path']}"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 50),
+                patch.object(worker.github_session, "get", side_effect=fake_get),
+                patch.object(worker.github_session, "post", side_effect=fake_post),
+                patch.object(worker.memory_session, "post", side_effect=fake_mem_post),
+            ):
+                indexed = worker.index_repo_content(repo, state, {"content_limit": 100000}, "tok")
+
+            self.assertEqual(indexed, 1)
+            self.assertEqual(rest_blob_calls, [])
+            self.assertIn("file_101_src/good.py", state)
+            self.assertNotIn("file_101_src/binary_blob.json", state)
+            self.assertEqual(state["repo_meta_101"], repo["pushed_at"])
+
+    def test_graphql_rate_limited_and_http_error_mapping(self):
+        rate_limit_cases = [
+            ("http_429", _FakeResponse(429, {"message": "Too Many Requests"}, text="Too Many Requests")),
+            ("http_403_ratelimit", _FakeResponse(403, {"message": "API rate limit exceeded"}, text="API rate limit exceeded")),
+            ("http_403_header", _FakeResponse(403, {"message": "Forbidden"}, text="Forbidden", headers={"X-RateLimit-Remaining": "0"})),
+            ("graphql_type_rate_limited", _FakeResponse(200, {"errors": [{"type": "RATE_LIMITED", "message": "API rate limit already exceeded"}]})),
+            ("graphql_ext_rate_limited", _FakeResponse(200, {"errors": [{"extensions": {"code": "RATE_LIMITED"}, "message": "Throttled"}]})),
+        ]
+        for name, resp in rate_limit_cases:
+            with self.subTest(case=name):
+                with patch.object(worker.github_session, "post", return_value=resp):
+                    with self.assertRaises(worker.GitHubRateLimitError):
+                        worker.github_graphql_post("query {}", {}, "tok")
+
+        transient_cases = [
+            ("http_401", _FakeResponse(401, {"message": "Bad credentials"}, text="Bad credentials")),
+            ("http_408", _FakeResponse(408, {"message": "Request Timeout"}, text="Request Timeout")),
+            ("http_500", _FakeResponse(500, {"message": "Internal Server Error"}, text="Internal Server Error")),
+            ("http_502", _FakeResponse(502, {"message": "Bad Gateway"}, text="Bad Gateway")),
+            ("http_503", _FakeResponse(503, {"message": "Service Unavailable"}, text="Service Unavailable")),
+        ]
+        for name, resp in transient_cases:
+            with self.subTest(case=name):
+                with patch.object(worker.github_session, "post", return_value=resp):
+                    with self.assertRaises(worker.TransientWorkerError) as ctx:
+                        worker.github_graphql_post("query {}", {}, "tok")
+                    self.assertNotIsInstance(ctx.exception, worker.GitHubRateLimitError)
+
+    def test_graphql_shutdown_and_stop_event_stop_between_batches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            tree_items = [
+                {"type": "blob", "path": f"src/f_{i:02d}.py", "sha": f"sha-{i:02d}", "size": 50}
+                for i in range(15)
+            ]
+            blobs_by_sha = {f"sha-{i:02d}": f"x = {i}" for i in range(15)}
+            stop_event = threading.Event()
+            graphql_calls = []
+
+            def fake_get(url, headers=None, timeout=20):
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree_items})
+                raise AssertionError(f"Unexpected GET: {url}")
+
+            def on_post(_url, _headers, body):
+                graphql_calls.append(body)
+                if len(graphql_calls) == 1:
+                    stop_event.set()
+
+            fake_post = self._make_graphql_blob_responder(blobs_by_sha, on_post=on_post)
+
+            def fake_mem_post(url, json=None, timeout=35):
+                return _FakeResponse(201, {"memory": {"id": f"mem-{json['metadata']['path']}"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 5),
+                patch.object(worker, "GITHUB_INDEX_CONCURRENCY", 1),
+                patch.object(worker, "GITHUB_MEMORY_PUSH_CONCURRENCY", 1),
+                patch.object(worker.github_session, "get", side_effect=fake_get),
+                patch.object(worker.github_session, "post", side_effect=fake_post),
+                patch.object(worker.memory_session, "post", side_effect=fake_mem_post),
+            ):
+                worker.index_repo_content(repo, state, {"content_limit": 100000}, "tok", stop_event=stop_event)
+
+            self.assertEqual(len(graphql_calls), 1)
+            self.assertNotIn("repo_meta_101", state)
+
+    def test_regression_500_file_scan_uses_at_most_11_github_requests(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "config" / "state.json"
+            state = {}
+            repo = self._sample_repo()
+            n_files = 500
+            tree_items = [
+                {"type": "blob", "path": f"src/mod_{i:03d}.py", "sha": f"sha-{i:03d}", "size": 2500}
+                for i in range(n_files)
+            ]
+            # Excluded binary asset and ignored directory must transfer zero bytes.
+            tree_items.extend([
+                {"type": "blob", "path": "assets/large.mp4", "sha": "sha-mp4", "size": 50_000_000},
+                {"type": "blob", "path": "node_modules/pkg/index.js", "sha": "sha-nm", "size": 200_000},
+            ])
+            blobs_by_sha = {f"sha-{i:03d}": f"# module {i}\nval = {i}\n" for i in range(n_files)}
+            lock = threading.Lock()
+            counts = {"get": 0, "post": 0}
+            seen_uids = set()
+
+            def fake_get(url, headers=None, timeout=20):
+                with lock:
+                    counts["get"] += 1
+                if "/git/trees/" in url:
+                    return _FakeResponse(200, {"tree": tree_items, "truncated": False})
+                raise AssertionError(f"Unexpected REST blob call: {url}")
+
+            def on_post(_url, _headers, body):
+                with lock:
+                    counts["post"] += 1
+                variables = body.get("variables") or {}
+                self.assertNotIn("sha-mp4", variables.values())
+                self.assertNotIn("sha-nm", variables.values())
+
+            fake_post = self._make_graphql_blob_responder(blobs_by_sha, on_post=on_post)
+
+            def fake_mem_post(url, json=None, timeout=35):
+                meta = json["metadata"]
+                with lock:
+                    seen_uids.add(meta["uid"])
+                return _FakeResponse(201, {"memory": {"id": f"mem-{meta['uid']}"}})
+
+            with (
+                patch.object(worker, "STATE_PATH", str(state_path)),
+                patch.object(worker, "GITHUB_GRAPHQL_BATCH_SIZE", 50),
+                patch.object(worker.github_session, "get", side_effect=fake_get),
+                patch.object(worker.github_session, "post", side_effect=fake_post),
+                patch.object(worker.memory_session, "post", side_effect=fake_mem_post),
+            ):
+                indexed = worker.index_repo_content(repo, state, {"content_limit": 100000}, "tok")
+
+            total_github_requests = counts["get"] + counts["post"]
+            self.assertEqual(indexed, n_files)
+            self.assertEqual(counts["get"], 1)
+            self.assertEqual(counts["post"], 10)
+            self.assertLessEqual(total_github_requests, 11)
+            self.assertEqual(len(seen_uids), n_files)
+            self.assertEqual(state["repo_meta_101"], repo["pushed_at"])
+            for i in range(n_files):
+                self.assertEqual(
+                    state[f"file_101_src/mod_{i:03d}.py"],
+                    {"sha": f"sha-{i:03d}", "memory_id": f"mem-101_sha-{i:03d}"},
+                )
 
 
 if __name__ == "__main__":
